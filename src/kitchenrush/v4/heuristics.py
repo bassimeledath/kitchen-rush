@@ -331,12 +331,29 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
         if rdy_all and dyn["free_hands"] > 0 and (rdy_all[0]["burn_tick"] - tick) <= 3:
             return [ToolCall("collect_cooked", {"ingredient": rdy_all[0]["ingredient"], "slot_id": rdy_all[0]["slot_id"]})]
 
-        # 8b. Discard deadweight/conflicting unplated items (H4 fix)
+        # 8b. Discard deadweight/conflicting unplated items (H4 & L2 fixes)
         if unp and target_o is None:
             active_ings = {it["ingredient"] for o in active for it in menu[o["recipe_id"]]}
             for h in unp:
                 if h["ingredient"] not in active_ings:
                     return [ToolCall("discard", {"item": h["ingredient"], "state": h["state"]})]
+            # L2 fix: if items that cannot leave hands via `cook` (COOKED or non-cookable) already have
+            # duplicate ingredients or cannot be a compatible subset of any active recipe, discard immediately!
+            stuck = [h for h in unp if h["state"] == "COOKED" or rules[h["ingredient"]]["appliance"] is None]
+            if stuck:
+                stuck_has_dup = len(stuck) != len({h["ingredient"] for h in stuck})
+                stuck_compatible = any(
+                    all(
+                        (h["ingredient"], h["state"]) in {(it["ingredient"], _recipe_target_state(it)) for it in menu[o["recipe_id"]]}
+                        or (h["state"] == "RAW" and any(it["ingredient"] == h["ingredient"] for it in menu[o["recipe_id"]]))
+                        for h in stuck
+                    )
+                    for o in active
+                )
+                if stuck_has_dup or not stuck_compatible:
+                    top_ings = {it["ingredient"] for it in menu[active[0]["recipe_id"]]}
+                    drop = next((h for h in stuck if h["ingredient"] not in top_ings), stuck[0])
+                    return [ToolCall("discard", {"item": drop["ingredient"], "state": drop["state"]})]
             has_cooking = any(sl["status"] == "COOKING" and sl["ready_tick"] > tick for sl in dyn["slots"])
             # Free a hand immediately if hands are full (including to rescue READY items),
             # or break cross-order hand deadlock when nothing is cooking/ready.

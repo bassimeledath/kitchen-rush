@@ -1219,6 +1219,252 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertEqual(env_cl.busy_ticks, 2)  # 1 (collect) + 1 (clamped chop), not 3!
         self.assertIn("interrupted by horizon", out_cl.actions[1].note)
 
+    def test_round4_h1_m2_openrouter_upstream429_big503_and_midgen_choice_error(self) -> None:
+        """Round-4 H1 & M2: live OpenRouter upstream 429, >400B pre-dispatch 503 verify parity, and mid-gen choice.finish_reason=='error'."""
+        import io
+        import urllib.error
+
+        menu = {"R1": Recipe("R1", (RecipeItem("bun", False, None),))}
+        inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 20),), menu=menu)
+        spec = ModelSpec("m:or", "openai/gpt-test", "small", 1.0, 2.0, cache_policy="none", route_order=("OpenAI",))
+
+        def _win_resp() -> tuple[int, dict]:
+            return 200, {
+                "model": "openai/gpt-test",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant", "content": None,
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "collect", "arguments": '{"ingredient":"bun"}'}},
+                            {"id": "c2", "type": "function", "function": {"name": "plate", "arguments": '{"recipe_id":"R1"}'}},
+                            {"id": "c3", "type": "function", "function": {"name": "serve", "arguments": '{"order_id":"O1"}'}},
+                        ],
+                    },
+                }],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 30, "cost": 0.001},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # H1 #1: OpenRouter upstream HTTP 429 ("Provider returned error" + provider_name) -> retries & verifies!
+            calls_429 = {"n": 0}
+            def _t_up429(_p: dict, _t: int) -> tuple[int, dict]:
+                calls_429["n"] += 1
+                if calls_429["n"] == 1:
+                    body = json.dumps({
+                        "error": {"code": 429, "message": "Provider returned error", "metadata": {"provider_name": "Anthropic"}}
+                    }).encode("utf-8")
+                    raise urllib.error.HTTPError("https://openrouter.ai", 429, "Too Many Requests", {}, io.BytesIO(body))
+                return _win_resp()
+
+            ep1 = root / "ep_up429.jsonl"
+            run_episode(
+                episode_id="ep_up429", campaign_id="c4", instance=inst,
+                adapter=OpenRouterToolAdapter(spec, transport=_t_up429, retry_backoff_s=0.0),
+                episode_path=ep1,
+            )
+            v1 = verify_episode(ep1)
+            self.assertTrue(v1["verified"] and v1["scorable"], v1["errors"])
+
+            # H1 #2: >400B pre-dispatch HTTP 503 -> retries & verifies via persisted error_body!
+            calls_503 = {"n": 0}
+            def _t_big503(_p: dict, _t: int) -> tuple[int, dict]:
+                calls_503["n"] += 1
+                if calls_503["n"] == 1:
+                    body = json.dumps({"pad": "x" * 700, "error": {"code": 503, "message": "No endpoints found for model"}}).encode("utf-8")
+                    raise urllib.error.HTTPError("https://openrouter.ai", 503, "Service Unavailable", {}, io.BytesIO(body))
+                return _win_resp()
+
+            ep2 = root / "ep_big503.jsonl"
+            run_episode(
+                episode_id="ep_big503", campaign_id="c4", instance=inst,
+                adapter=OpenRouterToolAdapter(spec, transport=_t_big503, retry_backoff_s=0.0),
+                episode_path=ep2,
+            )
+            v2 = verify_episode(ep2)
+            self.assertTrue(v2["verified"] and v2["scorable"], v2["errors"])
+
+            # M2: OpenRouter mid-generation HTTP 200 with choices[0].finish_reason == "error" -> uncertain runner_error, not winning empty turn
+            def _t_midgen(_p: dict, _t: int) -> tuple[int, dict]:
+                return 200, {
+                    "model": "openai/gpt-test",
+                    "choices": [{"finish_reason": "error", "error": {"code": 502, "message": "Upstream stream dropped"}, "message": {"role": "assistant", "content": ""}}],
+                }
+
+            ep3 = root / "ep_midgen.jsonl"
+            res3 = run_episode(
+                episode_id="ep_midgen", campaign_id="c4", instance=inst,
+                adapter=OpenRouterToolAdapter(spec, transport=_t_midgen, retry_backoff_s=0.0),
+                episode_path=ep3,
+            )
+            self.assertEqual(res3["terminal"], "runner_error")
+            v3 = verify_episode(ep3)
+            self.assertTrue(v3["verified"], v3["errors"])
+            self.assertFalse(v3["scorable"])
+
+    def test_round4_h2_h3_m1_interleaved_intents_filename_binding_and_params_lock(self) -> None:
+        """Round-4 H2 (interleaved intents), H3 (verbatim file copy substitution), M1 (route_order & extra params key)."""
+        menu = {"R1": Recipe("R1", (RecipeItem("bun", False, None),))}
+        inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 20),), menu=menu)
+        spec = ModelSpec("m:lock", "openai/gpt-test", "small", 1.0, 2.0, cache_policy="none", route_order=("OpenAI",))
+
+        def _win(_p: dict, _t: int) -> tuple[int, dict]:
+            return 200, {
+                "model": "openai/gpt-test",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant", "content": None,
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "collect", "arguments": '{"ingredient":"bun"}'}},
+                            {"id": "c2", "type": "function", "function": {"name": "plate", "arguments": '{"recipe_id":"R1"}'}},
+                            {"id": "c3", "type": "function", "function": {"name": "serve", "arguments": '{"order_id":"O1"}'}},
+                        ],
+                    },
+                }],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "cost": 0.001},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ep_p = root / "ep_base.jsonl"
+            run_episode(
+                episode_id="ep_base", campaign_id="c4", instance=inst,
+                adapter=OpenRouterToolAdapter(spec, transport=_win, retry_backoff_s=0.0),
+                episode_path=ep_p,
+            )
+            base_recs = [json.loads(ln) for ln in ep_p.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(verify_episode(ep_p)["verified"])
+
+            # H2: interleaved request_intent(a0) -> request_intent(a1) -> model_response(a0, 400) -> model_response(a1, win)
+            ri_idx = next(i for i, r in enumerate(base_recs) if r["type"] == "request_intent")
+            mr_idx = next(i for i, r in enumerate(base_recs) if r["type"] == "model_response")
+            ri0 = json.loads(json.dumps(base_recs[ri_idx]))
+            ri0["request_id"] = "ep_base:t1:a_pre"
+            mr0 = {
+                "type": "model_response", "turn": 1, "request_id": "ep_base:t1:a_pre",
+                "response": None, "assistant_message_for_history": None, "batch": [],
+                "http_status": 400, "error": "HTTP 400: bad req", "finish_reason": None,
+                "turn_issue": "http_error", "usage": {}, "cost": {"reported_usd": 0.0, "cost_source": "non_billed", "list_usd": None},
+                "timing": {}, "served_by": {}, "uncertain_billing": False, "winning_attempt": False,
+            }
+            interleaved = base_recs[:ri_idx] + [ri0, base_recs[ri_idx], mr0] + base_recs[mr_idx:]
+            p_inter = root / "interleaved.jsonl"
+            p_inter.write_text("\n".join(json.dumps(r) for r in interleaved) + "\n", encoding="utf-8")
+            v_h2 = verify_episode(p_inter)
+            self.assertFalse(v_h2["verified"])
+            self.assertTrue(any("Interleaved" in e or "Out-of-order" in e for e in v_h2["errors"]), v_h2["errors"])
+
+            # M1: injecting extra param key (top_p) into request_intent.request.params must be rejected
+            inj = json.loads(json.dumps(base_recs))
+            inj[ri_idx]["request"]["params"]["top_p"] = 0.5
+            p_inj = root / "inj_param.jsonl"
+            p_inj.write_text("\n".join(json.dumps(r) for r in inj) + "\n", encoding="utf-8")
+            v_m1 = verify_episode(p_inj)
+            self.assertFalse(v_m1["verified"])
+            self.assertTrue(any("params mismatch" in e for e in v_m1["errors"]), v_m1["errors"])
+
+            # H3: verbatim episode copy from ep_easy.jsonl -> ep_hard.jsonl fails verify_campaign!
+            inst_root = root / "instances"
+            inst_a, val_a = generate_kitchen(1, 0.0, 0.0, seed=56001)
+            inst_b, val_b = generate_kitchen(1, 0.0, 0.0, seed=56002)
+            save_instance(inst_root, inst_a, val_a)
+            save_instance(inst_root, inst_b, val_b)
+            cdir = root / "camp_h3"
+            ad = PolicyAdapter(SmartOnlinePolicy())
+            man = create_campaign(cdir, campaign_id="camp_h3", instances=[inst_a, inst_b], adapters=[ad], campaign_cap_usd=0.0)
+            ep_a_id = man["planned_episodes"][0]["episode_id"]
+            ep_b_id = man["planned_episodes"][1]["episode_id"]
+            ep_a_path = cdir / "episodes" / f"{ep_a_id}.jsonl"
+            ep_b_path = cdir / "episodes" / f"{ep_b_id}.jsonl"
+            run_episode(episode_id=ep_a_id, campaign_id="camp_h3", instance=inst_a, adapter=ad, episode_path=ep_a_path)
+            ep_b_path.write_bytes(ep_a_path.read_bytes())  # verbatim substitution!
+            vc = verify_campaign(cdir, instances_root=inst_root, write_reports=False)
+            self.assertEqual(vc["counts"]["verified"], 1)
+            self.assertEqual(vc["counts"]["excluded"], 1)
+
+    def test_round4_m3_m4_l1_l2_l3_savepoint_speculative_nan_policy_and_metrics(self) -> None:
+        """Round-4 M3 (sqlite3.Error savepoint), M4 (speculative rules), L1 (NaN SpendLedger), L2 (cooked conflict while cooking), L3 (per_100)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # L1: SpendLedger rejects NaN/negative without mutating state
+            led = SpendLedger(root / "spend.jsonl", cap_usd=10.0)
+            with self.assertRaises(ValueError):
+                led.reserve(float("nan"), "r_nan")
+            with self.assertRaises(ValueError):
+                led.reserve(-1.0, "r_neg")
+            self.assertEqual(led.committed_usd, 0.0)
+
+            # M3: corrupt episode causing sqlite3.IntegrityError rolls back savepoint & does not crash build_index
+            inst_root = root / "instances"
+            inst_s, val_s = generate_kitchen(1, 0.0, 0.0, seed=57001, allow_speculative_preparation=True)
+            self.assertTrue(inst_s.allow_speculative_preparation)
+            self.assertTrue(val_s["requested"]["allow_speculative_preparation"])
+            save_instance(inst_root, inst_s, val_s)
+
+            # M4: speculative LLM episode uses RULES_TEXT_SPECULATIVE and passes verify_episode
+            cdir = root / "camp_spec"
+            ep_spec = cdir / "episodes" / "ep_spec.jsonl"
+            spec = ModelSpec("m:sp", "openai/gpt-test", "small", 1.0, 2.0, cache_policy="none")
+            run_episode(
+                episode_id="ep_spec", campaign_id="camp_spec", instance=inst_s,
+                adapter=OpenRouterToolAdapter(spec, transport=lambda _p, _t: (200, {
+                    "model": "openai/gpt-test",
+                    "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "w1", "type": "function", "function": {"name": "wait", "arguments": '{"seconds":120}'}}]}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10, "cost": 0.001},
+                }), retry_backoff_s=0.0),
+                episode_path=ep_spec,
+            )
+            vs = verify_episode(ep_spec, instances_root=inst_root)
+            self.assertTrue(vs["verified"], vs["errors"])
+
+            # Add corrupt episode with campaign_id=None (triggers sqlite3.IntegrityError NOT NULL)
+            corrupt_p = cdir / "episodes" / "corrupt_null.jsonl"
+            lines = ep_spec.read_text(encoding="utf-8").splitlines()
+            m0 = json.loads(lines[0])
+            m0["episode_id"] = "corrupt_null"
+            m0["campaign_id"] = None
+            corrupt_p.write_text(json.dumps(m0) + "\n" + lines[1] + "\n", encoding="utf-8")
+            db = build_index([cdir], inst_root, root / "idx.sqlite")
+            summ = summarize_from_db(db)
+            self.assertEqual(len(summ["cells"]), 1)
+            self.assertTrue(summ["cells"][0]["allow_speculative_preparation"])
+            # L3: empty_turns_per_100 and truncated_turns_per_100 present
+            self.assertIn("empty_turns_per_100", summ["cells"][0])
+            self.assertIn("truncated_turns_per_100", summ["cells"][0])
+
+        # L2: SmartOnlinePolicy discards conflicting COOKED items immediately even while another order is COOKING
+        menu = {
+            "R1": Recipe("R1", (RecipeItem("beef", False, "pan"),)),
+            "R2": Recipe("R2", (RecipeItem("egg", False, "pan"),)),
+            "R3": Recipe("R3", (RecipeItem("chicken", False, "oven"),)),
+        }
+        inst_l2 = _make_handcrafted_instance(
+            orders=(Order("O1", "R1", 0, 50), Order("O2", "R2", 0, 50), Order("O3", "R3", 0, 150)),
+            menu=menu,
+            capacities={"pan": 2, "pot": 1, "oven": 1, "grill": 1},
+            rules_override={"chicken": IngredientRule("chicken", "oven", "RAW", 90, 18, False)},
+        )
+        env_l2 = KitchenEnv(inst_l2, early_stop=False)
+        env_l2.step_batch([
+            ToolCall("collect", {"ingredient": "beef"}), ToolCall("cook", {"ingredient": "beef"}),
+            ToolCall("collect", {"ingredient": "egg"}), ToolCall("cook", {"ingredient": "egg"}),
+        ])
+        env_l2.step_batch([
+            ToolCall("collect", {"ingredient": "chicken"}), ToolCall("cook", {"ingredient": "chicken"}),
+        ])
+        env_l2.step_batch([ToolCall("wait", {"seconds": 12})])
+        env_l2.step_batch([
+            ToolCall("collect_cooked", {"ingredient": "beef"}),
+            ToolCall("collect_cooked", {"ingredient": "egg"}),
+        ])
+        # chicken is still COOKING on oven, free_hands == 2, hands hold conflicting cooked beef + egg -> must discard immediately!
+        chosen = SmartOnlinePolicy().choose(env_l2.static_context(), env_l2.dynamic_state())
+        self.assertEqual(chosen[0].name, "discard")
+
 
 if __name__ == "__main__":
     unittest.main()

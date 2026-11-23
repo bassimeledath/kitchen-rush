@@ -94,8 +94,10 @@ def compute_cell_metrics(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         "invalids_per_100": (100.0 * total_invalids / total_actions) if total_actions else 0.0,
         "burns_per_100": (100.0 * total_burns / total_actions) if total_actions else 0.0,
         "combined_reliability_per_100": (100.0 * (non_burn_invalids + total_burns) / total_actions) if total_actions else 0.0,
-        "empty_turns": sum(int(e.get("empty_turns") or 0) for e in scorable),
-        "truncated_turns": sum(int(e.get("truncated_turns") or 0) for e in scorable),
+        "empty_turns": (empty_turns_tot := sum(int(e.get("empty_turns") or 0) for e in scorable)),
+        "truncated_turns": (trunc_turns_tot := sum(int(e.get("truncated_turns") or 0) for e in scorable)),
+        "empty_turns_per_100": (100.0 * empty_turns_tot / total_actions) if total_actions else 0.0,
+        "truncated_turns_per_100": (100.0 * trunc_turns_tot / total_actions) if total_actions else 0.0,
         "reason_counts": dict(sorted(reason_totals.items())),
     }
 

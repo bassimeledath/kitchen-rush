@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import (
-    _UNCERTAIN_HTTP_CODES,
     _classify_error,
     _parse_assistant_message,
+    _reject_nan_constant,
     _safe_nonneg_finite_float,
     _safe_nonneg_int,
     build_followup_delta,
@@ -27,13 +27,13 @@ from .schema import (
     MAX_TURNS,
     PROTOCOL,
     REASON_CODE_VERSION,
-    RULES_TEXT_SHA256,
     STALL_TURNS,
     TOOL_SCHEMAS_SHA256,
     KitchenInstance,
     ToolCall,
     file_sha256,
     frozen_physics_dict,
+    rules_text_for,
     semantic_sha256,
     state_at_tick_sha256,
 )
@@ -68,6 +68,7 @@ def verify_episode(
     manifest: dict[str, Any] | None = None,
     verify_witness: bool = True,
     witness_cache: dict[tuple[str, str], tuple[bool, str | None]] | None = None,
+    expected_episode_id: str | None = None,
 ) -> dict[str, Any]:
     """Independently verify an append-only kr-log-v4.2 episode JSONL file (hardened against C2 loopholes)."""
     errors: list[str] = []
@@ -108,12 +109,12 @@ def verify_episode(
             errors.append(f"Empty line at {i + 1}")
             continue
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, parse_constant=_reject_nan_constant)
             if not isinstance(obj, dict):
                 errors.append(f"Line {i + 1} is not a JSON object")
             else:
                 records.append(obj)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError) as exc:
             errors.append(f"Truncated/invalid JSON on line {i + 1}: {exc}")
 
     if errors or len(records) < 3:
@@ -139,6 +140,7 @@ def verify_episode(
             manifest=manifest,
             verify_witness=verify_witness,
             witness_cache=witness_cache,
+            expected_episode_id=expected_episode_id,
             checks=checks,
         )
     except (KeyError, TypeError, ValueError, RuntimeError, AttributeError, IndexError) as exc:
@@ -164,6 +166,7 @@ def _verify_parsed_records(
     manifest: dict[str, Any] | None,
     verify_witness: bool,
     witness_cache: dict[tuple[str, str], tuple[bool, str | None]] | None,
+    expected_episode_id: str | None,
     checks: dict[str, bool],
 ) -> dict[str, Any]:
     errors: list[str] = []
@@ -201,11 +204,12 @@ def _verify_parsed_records(
         or semantic_sha256(recorded_tool_schemas) != TOOL_SCHEMAS_SHA256
     ):
         errors.append("meta tool_schemas or tool_schemas_sha256 mismatch with canonical v4 TOOL_SCHEMAS")
-    if meta.get("rules_text_sha256") != RULES_TEXT_SHA256:
-        errors.append("meta rules_text_sha256 mismatch with canonical v4 RULES_TEXT")
 
-    # 1. Instance identity & stored kitchen/validation check (C2 & H4 fixes)
+    # 1. Instance identity & stored kitchen/validation check (C2, H4 & M4 fixes)
     instance = KitchenInstance.from_dict(kref["kitchen"])
+    _, expected_rules_sha = rules_text_for(instance.allow_speculative_preparation)
+    if meta.get("rules_text_sha256") != expected_rules_sha:
+        errors.append("meta rules_text_sha256 mismatch with canonical v4 rules text")
     if instance.protocol != PROTOCOL or instance.config_version != CONFIG_VERSION:
         errors.append("instance protocol/config_version mismatch with frozen v4 constants")
     frozen_phys = frozen_physics_dict(allow_speculative_preparation=instance.allow_speculative_preparation)
@@ -324,6 +328,7 @@ def _verify_parsed_records(
     empty_turns = 0
     truncated_turns = 0
 
+    pending_intent_id: str | None = None
     pending_turn_decision: dict[str, Any] | None = None
     pending_turn_changes: list[list[Any]] = []
 
@@ -347,6 +352,8 @@ def _verify_parsed_records(
                 continue
             if env.terminated:
                 errors.append(f"request_intent {rec.get('request_id')} appeared after episode already terminated")
+            if pending_intent_id is not None:
+                errors.append(f"Interleaved request_intent {rec.get('request_id')} while {pending_intent_id} awaits model_response")
             if pending_turn_decision is not None:
                 errors.append(f"New request_intent {rec.get('request_id')} while prior winning response had no turn_result")
             req_id = rec["request_id"]
@@ -362,6 +369,7 @@ def _verify_parsed_records(
                 elif not turn_retry_allowed.get(turn_n, False):
                     errors.append(f"request_intent {req_id} retried turn {turn_n} after non-retryable failure")
             intents_by_id[req_id] = rec
+            pending_intent_id = req_id
             if turn_n != env.turn_count + 1:
                 errors.append(f"request_intent {req_id} turn={turn_n} != expected {env.turn_count + 1}")
             if rec.get("tick") != env.tick or rec.get("state_at_tick_sha256") != env.state_hash():
@@ -395,18 +403,25 @@ def _verify_parsed_records(
 
             cand_messages = logical_messages + delta
             params = dict(req_obj.get("params") or {})
-            if model_meta.get("model_id") is not None and params.get("model") != model_meta.get("model_id"):
-                errors.append(f"request_intent {req_id} params.model mismatch with meta.model_meta.model_id")
-            if model_meta.get("cache_policy") is not None and params.get("cache_policy") != model_meta.get("cache_policy"):
-                errors.append(f"request_intent {req_id} params.cache_policy mismatch with meta.model_meta.cache_policy")
-            if model_meta.get("max_tokens") is not None and params.get("max_tokens") != model_meta.get("max_tokens"):
-                errors.append(f"request_intent {req_id} params.max_tokens mismatch with meta.model_meta.max_tokens")
-            if model_meta.get("tool_choice") is not None and params.get("tool_choice") != model_meta.get("tool_choice"):
-                errors.append(f"request_intent {req_id} params.tool_choice mismatch with meta.model_meta.tool_choice")
-            if params.get("temperature") != model_meta.get("temperature"):
-                errors.append(f"request_intent {req_id} params.temperature mismatch with meta.model_meta.temperature")
-            if params.get("reasoning") != model_meta.get("reasoning"):
-                errors.append(f"request_intent {req_id} params.reasoning mismatch with meta.model_meta.reasoning")
+            # M1 fix: require exact params reconstruction from model_meta (reject extra/injected keys & check route_order)
+            missing_meta_keys = [k for k in ("model_id", "max_tokens", "tool_choice", "cache_policy") if model_meta.get(k) is None]
+            if missing_meta_keys:
+                errors.append(f"meta.model_meta missing required keys: {missing_meta_keys}")
+            else:
+                expected_params: dict[str, Any] = {
+                    "model": model_meta["model_id"],
+                    "max_tokens": model_meta["max_tokens"],
+                    "tool_choice": model_meta["tool_choice"],
+                    "cache_policy": model_meta["cache_policy"],
+                }
+                if model_meta.get("temperature") is not None:
+                    expected_params["temperature"] = model_meta["temperature"]
+                if model_meta.get("reasoning") is not None:
+                    expected_params["reasoning"] = dict(model_meta["reasoning"])
+                if model_meta.get("route_order"):
+                    expected_params["provider"] = {"order": list(model_meta["route_order"])}
+                if params != expected_params:
+                    errors.append(f"request_intent {req_id} params mismatch with meta.model_meta")
 
             logical_payload = build_logical_request_payload(cand_messages, params, recorded_tool_schemas)
             calc_full = semantic_sha256(logical_payload)
@@ -436,7 +451,12 @@ def _verify_parsed_records(
                 errors.append(f"Duplicate model_response request_id {req_id!r}")
                 continue
             responses_by_id[req_id] = rec
+            if pending_intent_id != req_id:
+                errors.append(f"Out-of-order model_response {req_id} (expected in-flight intent {pending_intent_id!r})")
+            pending_intent_id = None
             resp_turn = int(rec["turn"])
+            if resp_turn in turn_won:
+                errors.append(f"model_response {req_id} arrived on turn {resp_turn} after a winning attempt already succeeded")
             turn_attempts[resp_turn] = turn_attempts.get(resp_turn, 0) + 1
             if turn_attempts[resp_turn] > 3:
                 errors.append(f"model_response {req_id} exceeds max 3 attempts on turn {resp_turn}")
@@ -450,8 +470,6 @@ def _verify_parsed_records(
             usage = rec.get("usage") or {}
             cost = rec.get("cost") or {}
             if rec.get("winning_attempt"):
-                if resp_turn in turn_won:
-                    errors.append(f"Duplicate winning model_response {req_id} on turn {resp_turn}")
                 turn_won.add(resp_turn)
                 turn_retry_allowed[resp_turn] = False
                 if rec.get("error") is not None:
@@ -466,10 +484,18 @@ def _verify_parsed_records(
                 if pending_turn_decision is not None:
                     errors.append(f"Winning model_response {req_id} arrived before prior turn_result")
 
-                # C1 & C2 fixes: authenticate batch, assistant_message_for_history, finish_reason, usage, cost against raw response!
+                # C1, C2 & M2 fixes: authenticate batch, assistant_message_for_history, finish_reason, usage, cost against raw response!
                 raw_resp = rec.get("response")
                 raw_choices = raw_resp.get("choices") if isinstance(raw_resp, dict) else None
-                if not isinstance(raw_resp, dict) or raw_resp.get("error") or not isinstance(raw_choices, list) or not raw_choices or not isinstance(raw_choices[0], dict):
+                if (
+                    not isinstance(raw_resp, dict)
+                    or raw_resp.get("error")
+                    or not isinstance(raw_choices, list)
+                    or not raw_choices
+                    or not isinstance(raw_choices[0], dict)
+                    or raw_choices[0].get("error")
+                    or raw_choices[0].get("finish_reason") == "error"
+                ):
                     errors.append(f"Winning model_response {req_id} missing valid error-free raw response.choices[0]")
                 else:
                     choice0 = raw_choices[0]
@@ -529,7 +555,9 @@ def _verify_parsed_records(
                 if asst_msg is not None:
                     logical_messages.append(asst_msg)
                     prev_expected_tool_call_ids = [
-                        tc["id"] for tc in (asst_msg.get("tool_calls") or []) if isinstance(tc, dict) and tc.get("id")
+                        tc["id"]
+                        for tc in (asst_msg.get("tool_calls") or [])
+                        if isinstance(tc, dict) and isinstance(tc.get("id"), str) and tc["id"]
                     ]
                 else:
                     prev_expected_tool_call_ids = []
@@ -537,7 +565,7 @@ def _verify_parsed_records(
                 pending_turn_changes = []
             else:
                 any_failed_response = True
-                # C2 fix: strictly validate non-winning attempt to prevent best-of-N cherry-picking or uncertain-billing suppression
+                # C2, H1, M2 & L1 fixes: strictly validate non-winning attempt using shared _classify_error
                 if rec.get("batch"):
                     errors.append(f"Non-winning model_response {req_id} must have empty batch")
                 if rec.get("assistant_message_for_history") is not None:
@@ -548,27 +576,19 @@ def _verify_parsed_records(
                 hs = rec.get("http_status")
                 rec_unc = bool(rec.get("uncertain_billing"))
                 rec_csrc = cost.get("cost_source")
+                if cost.get("list_usd") is not None:
+                    errors.append(f"Non-winning model_response {req_id} must have list_usd=None")
                 if ti == "http_error":
                     if not isinstance(hs, int):
                         errors.append(f"Non-winning http_error {req_id} missing integer http_status")
                         turn_retry_allowed[resp_turn] = False
                     else:
-                        if hs in _UNCERTAIN_HTTP_CODES:
-                            safe_r, known_nb = False, False
-                        elif hs == 429:
-                            safe_r, known_nb = True, True
-                        elif hs in (400, 401, 402, 403, 404, 422):
-                            safe_r, known_nb = False, True
-                        elif hs == 503:
-                            err_txt = str(rec.get("error") or "")
-                            body_part = err_txt.split(": ", 1)[1] if ": " in err_txt else err_txt
-                            safe_r, known_nb = _classify_error(503, body_part)
-                            # If err_body was truncated at 400B, accept non_billed only if not obviously upstream
-                            if not known_nb and not rec_unc and "upstream" not in body_part.lower() and "provider returned error" not in body_part.lower():
-                                if any(k in body_part.lower() for k in ("no endpoints", "no allowed providers", "model is currently overloaded")):
-                                    safe_r, known_nb = True, True
+                        if "error_body" in rec:
+                            err_payload = rec.get("error_body")
                         else:
-                            safe_r, known_nb = False, False
+                            err_txt = str(rec.get("error") or "")
+                            err_payload = err_txt.split(": ", 1)[1] if ": " in err_txt else err_txt
+                        safe_r, known_nb = _classify_error(hs, err_payload)
                         if rec_unc != (not known_nb):
                             errors.append(f"Non-winning http_error {req_id} uncertain_billing={rec_unc} inconsistent with HTTP {hs}")
                         exp_csrc = "non_billed" if known_nb else "uncertain"
@@ -584,9 +604,19 @@ def _verify_parsed_records(
                     turn_retry_allowed[resp_turn] = not rec_unc
                 elif ti == "provider_json_error":
                     raw_r = rec.get("response")
-                    if not isinstance(raw_r, dict) or not raw_r.get("error"):
+                    raw_cs = raw_r.get("choices") if isinstance(raw_r, dict) else None
+                    choice0_err = (
+                        isinstance(raw_cs, list)
+                        and bool(raw_cs)
+                        and isinstance(raw_cs[0], dict)
+                        and (bool(raw_cs[0].get("error")) or raw_cs[0].get("finish_reason") == "error")
+                    )
+                    if not isinstance(raw_r, dict) or (not raw_r.get("error") and not choice0_err):
                         errors.append(f"Non-winning provider_json_error {req_id} missing raw error response")
-                    _, known_nb = _classify_error(hs if isinstance(hs, int) else None, raw_r)
+                    if choice0_err:
+                        known_nb = False
+                    else:
+                        _, known_nb = _classify_error(hs if isinstance(hs, int) else None, raw_r)
                     if rec_unc != (not known_nb):
                         errors.append(f"Non-winning provider_json_error {req_id} uncertain_billing inconsistent with error payload")
                     exp_csrc = "non_billed" if known_nb else "uncertain"
@@ -600,6 +630,11 @@ def _verify_parsed_records(
                 else:
                     errors.append(f"Non-winning model_response {req_id} has invalid turn_issue={ti!r}")
                     turn_retry_allowed[resp_turn] = False
+
+                if rec_csrc == "non_billed" and cost.get("reported_usd") != 0.0:
+                    errors.append(f"Non-winning non_billed {req_id} must have reported_usd=0.0")
+                elif rec_csrc == "uncertain" and cost.get("reported_usd") is not None:
+                    errors.append(f"Non-winning uncertain {req_id} must have reported_usd=None")
 
             # Accounting checks
             if rec.get("winning_attempt") or (cost.get("cost_source") != "non_billed"):
@@ -656,6 +691,8 @@ def _verify_parsed_records(
             continue
 
         if rtype == "turn_result":
+            if pending_intent_id is not None:
+                errors.append(f"turn_result arrived while request_intent {pending_intent_id} had no model_response")
             if pending_turn_decision is None:
                 errors.append(f"turn_result {rec.get('request_id')} without prior decision record")
                 continue
@@ -737,6 +774,8 @@ def _verify_parsed_records(
             continue
 
         if rtype == "final":
+            if pending_intent_id is not None:
+                errors.append(f"Dangling in-flight request_intent {pending_intent_id} before final")
             if pending_turn_decision is not None:
                 errors.append("Dangling unexecuted decision record before final")
             final_rec = rec
@@ -744,6 +783,8 @@ def _verify_parsed_records(
 
         errors.append(f"Unknown record type {rtype!r}")
 
+    if pending_intent_id is not None:
+        errors.append(f"Dangling in-flight request_intent {pending_intent_id} at EOF")
     if pending_turn_decision is not None:
         errors.append("Dangling unexecuted decision record at EOF")
 
@@ -838,10 +879,14 @@ def _verify_parsed_records(
             if ct.get("reported_usd") is not None or ct.get("list_usd") is not None:
                 errors.append("policy episode final cost_total must be null")
 
-    # 7. Optional manifest eligibility & setup anti-spoofing check (C1 fix)
+    # 7. Optional manifest eligibility, filename binding & setup anti-spoofing check (C1 & H3 fixes)
+    ep_id = meta.get("episode_id")
+    if expected_episode_id is not None and ep_id != expected_episode_id:
+        errors.append(f"meta.episode_id={ep_id!r} != expected_episode_id={expected_episode_id!r}")
     precommitted_primary = True
     if manifest is not None:
-        ep_id = meta.get("episode_id")
+        if ep_id != episode_path.stem:
+            errors.append(f"meta.episode_id={ep_id!r} != episode filename stem {episode_path.stem!r}")
         planned = {e["episode_id"]: e for e in manifest.get("planned_episodes", [])}
         if ep_id not in planned:
             precommitted_primary = False
@@ -927,7 +972,13 @@ def verify_campaign(
             counts["missing"] += 1
             continue
         counts["attempted"] += 1
-        rep = verify_episode(ep_path, instances_root=instances_root, manifest=manifest, witness_cache=witness_cache)
+        rep = verify_episode(
+            ep_path,
+            instances_root=instances_root,
+            manifest=manifest,
+            witness_cache=witness_cache,
+            expected_episode_id=ep_id,
+        )
         reports.append(rep)
         if rep["complete"]:
             counts["complete"] += 1

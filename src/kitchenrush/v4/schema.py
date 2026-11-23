@@ -316,6 +316,16 @@ RULES_TEXT = (
     "are freshly randomized per kitchen. Later orders are hidden until arrival."
 )
 
+RULES_TEXT_SPECULATIVE = RULES_TEXT.replace(
+    "- You have 4 hand slots. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
+    "prepared ingredients for that recipe with NO extra unplated items (already-plated dishes in hand are allowed).\n"
+    "- Certified non-speculative mode: you may only collect, chop, cook, or plate for currently ACTIVE unmatched orders.\n",
+    "- You have 4 hand slots. `plate(recipe_id)` requires holding the exact prepared ingredients for that recipe "
+    "with NO extra unplated items (already-plated dishes in hand are allowed).\n"
+    "- Speculative preparation mode: you may collect, chop, cook, or plate ingredients in advance of future order arrivals; "
+    "you may only serve currently ACTIVE orders.\n",
+)
+
 
 # =============================================================================
 # Core Dataclasses
@@ -507,3 +517,10 @@ def file_sha256(path: Path) -> str:
 
 TOOL_SCHEMAS_SHA256 = semantic_sha256(TOOL_SCHEMAS)
 RULES_TEXT_SHA256 = semantic_sha256(RULES_TEXT)
+RULES_TEXT_SPECULATIVE_SHA256 = semantic_sha256(RULES_TEXT_SPECULATIVE)
+
+
+def rules_text_for(allow_speculative: bool) -> tuple[str, str]:
+    if allow_speculative:
+        return RULES_TEXT_SPECULATIVE, RULES_TEXT_SPECULATIVE_SHA256
+    return RULES_TEXT, RULES_TEXT_SHA256

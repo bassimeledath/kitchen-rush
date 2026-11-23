@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -16,6 +17,7 @@ from .adapters import (
     OpenRouterToolAdapter,
     PolicyAdapter,
     ProviderError,
+    _reject_nan_constant,
 )
 from .env import KitchenEnv
 from .generator import load_instance
@@ -68,8 +70,8 @@ class SpendLedger:
                     break
                 raise ValueError(f"Unterminated spend ledger line {idx + 1} in {self.path}")
             try:
-                row = json.loads(b_line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                row = json.loads(b_line.decode("utf-8"), parse_constant=_reject_nan_constant)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 if is_last:
                     needs_truncate = True
                     break
@@ -121,7 +123,10 @@ class SpendLedger:
 
     def reserve(self, amount_usd: float, request_id: str) -> tuple[bool, str | None, str]:
         with self._lock:
-            amt = round(float(amount_usd), 8)
+            raw_amt = float(amount_usd)
+            if not math.isfinite(raw_amt) or raw_amt < 0.0:
+                raise ValueError(f"Invalid non-finite or negative reservation amount: {amount_usd!r}")
+            amt = round(raw_amt, 8)
             committed = self._committed_usd_unlocked()
             if committed + amt > self.cap_usd + 1e-9:
                 return (
@@ -130,7 +135,7 @@ class SpendLedger:
                     f"cap exceeded: committed=${committed:.4f} + reserve=${amt:.4f} > cap=${self.cap_usd:.4f}",
                 )
             rid = f"res_{uuid.uuid4().hex[:12]}"
-            self.reservations[rid] = amt
+            # L1 fix: persist to disk BEFORE mutating in-memory state
             self._append({
                 "event": "reserve",
                 "reservation_id": rid,
@@ -138,30 +143,36 @@ class SpendLedger:
                 "amount_usd": amt,
                 "wall": round(time.time(), 6),
             })
+            self.reservations[rid] = amt
             return True, rid, "ok"
 
     def settle(self, reservation_id: str | None, actual_usd: float | None, request_id: str) -> None:
         with self._lock:
-            reserved = self.reservations.pop(reservation_id, 0.0) if reservation_id else 0.0
+            actual_val: float | None = None
             if actual_usd is not None:
-                self.settled_usd += float(actual_usd)
-            else:
-                # Unknown billing cost retains conservative reservation as unresolved liability
-                self.uncertain_usd += reserved
+                actual_val = float(actual_usd)
+                if not math.isfinite(actual_val) or actual_val < 0.0:
+                    raise ValueError(f"Invalid non-finite or negative actual_usd: {actual_usd!r}")
+            reserved = self.reservations.get(reservation_id, 0.0) if reservation_id else 0.0
             self._append({
                 "event": "settle",
                 "reservation_id": reservation_id,
                 "request_id": request_id,
-                "actual_usd": actual_usd,
-                "retained_uncertain_usd": 0.0 if actual_usd is not None else round(reserved, 8),
+                "actual_usd": actual_val,
+                "retained_uncertain_usd": 0.0 if actual_val is not None else round(reserved, 8),
                 "wall": round(time.time(), 6),
             })
+            if reservation_id:
+                self.reservations.pop(reservation_id, None)
+            if actual_val is not None:
+                self.settled_usd += actual_val
+            else:
+                # Unknown billing cost retains conservative reservation as unresolved liability
+                self.uncertain_usd += reserved
 
     def release(self, reservation_id: str | None, uncertain_billing: bool, note: str) -> None:
         with self._lock:
-            amt = self.reservations.pop(reservation_id, 0.0) if reservation_id else 0.0
-            if uncertain_billing:
-                self.uncertain_usd += amt
+            amt = self.reservations.get(reservation_id, 0.0) if reservation_id else 0.0
             self._append({
                 "event": "release",
                 "reservation_id": reservation_id,
@@ -170,6 +181,10 @@ class SpendLedger:
                 "note": note[:200],
                 "wall": round(time.time(), 6),
             })
+            if reservation_id:
+                self.reservations.pop(reservation_id, None)
+            if uncertain_billing:
+                self.uncertain_usd += amt
 
 
 def _append_run_ledger(runs_jsonl: Path, event: dict[str, Any]) -> None:

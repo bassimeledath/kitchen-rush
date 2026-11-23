@@ -12,12 +12,12 @@ from .env import BatchOutcome
 from .schema import (
     LOG_SCHEMA,
     REASON_CODE_VERSION,
-    RULES_TEXT_SHA256,
     TOOL_SCHEMAS,
     TOOL_SCHEMAS_SHA256,
     KitchenInstance,
     canonical_json,
     file_sha256,
+    rules_text_for,
 )
 
 
@@ -96,6 +96,7 @@ class EpisodeRecorder:
         source_hash: str = "dev",
         pricing_ref: str | dict[str, Any] | None = None,
     ) -> None:
+        _, rules_sha = rules_text_for(instance.allow_speculative_preparation)
         self._append({
             "type": "meta",
             "log_schema": LOG_SCHEMA,
@@ -113,7 +114,7 @@ class EpisodeRecorder:
             "physics": dict(instance.physics),
             "tool_schemas": TOOL_SCHEMAS,
             "tool_schemas_sha256": TOOL_SCHEMAS_SHA256,
-            "rules_text_sha256": RULES_TEXT_SHA256,
+            "rules_text_sha256": rules_sha,
             "harness_limits": harness_limits,
             "pricing_ref": pricing_ref or {},
             "source_hash": source_hash,
@@ -197,29 +198,30 @@ class EpisodeRecorder:
         served_by: dict[str, Any],
         uncertain_billing: bool = False,
         winning_attempt: bool = True,
+        error_body: str | None = None,
     ) -> None:
         """MUST be called & fsynced AFTER response and BEFORE executing tools."""
-        self._append(
-            {
-                "type": "model_response",
-                "turn": turn,
-                "request_id": request_id,
-                "response": response,
-                "assistant_message_for_history": assistant_message_for_history,
-                "batch": batch,
-                "http_status": http_status,
-                "error": error,
-                "finish_reason": finish_reason,
-                "turn_issue": turn_issue,
-                "usage": usage,
-                "cost": cost,
-                "timing": timing,
-                "served_by": served_by,
-                "uncertain_billing": uncertain_billing,
-                "winning_attempt": winning_attempt,
-            },
-            do_fsync=True,
-        )
+        rec: dict[str, Any] = {
+            "type": "model_response",
+            "turn": turn,
+            "request_id": request_id,
+            "response": response,
+            "assistant_message_for_history": assistant_message_for_history,
+            "batch": batch,
+            "http_status": http_status,
+            "error": error,
+            "finish_reason": finish_reason,
+            "turn_issue": turn_issue,
+            "usage": usage,
+            "cost": cost,
+            "timing": timing,
+            "served_by": served_by,
+            "uncertain_billing": uncertain_billing,
+            "winning_attempt": winning_attempt,
+        }
+        if error_body is not None:
+            rec["error_body"] = error_body
+        self._append(rec, do_fsync=True)
 
     def write_policy_decision(
         self,

@@ -99,6 +99,7 @@ def _build_validation_sidecar(
             "seed": instance.seed,
             "n_orders": n_orders,
             "arrival_profile": arrival_profile,
+            "allow_speculative_preparation": instance.allow_speculative_preparation,
         },
         "accepted_candidate_id": candidate_id,
         "total_candidates_attempted": len(rejections) + 1,
@@ -126,6 +127,7 @@ def generate_kitchen(
     config_version: str = CONFIG_VERSION,
     max_candidates: int = 80,
     time_limit_s: float = 15.0,
+    allow_speculative_preparation: bool = False,
 ) -> tuple[KitchenInstance, dict[str, Any]]:
     """Generate one certified K/P/R KitchenInstance plus its private validation sidecar."""
     _validate_kpr(K, P, R, n_orders)
@@ -156,6 +158,7 @@ def generate_kitchen(
             draft_orders=draft_orders,
             rng_alloc=rng_alloc,
             time_limit_s=time_limit_s,
+            allow_speculative_preparation=allow_speculative_preparation,
         )
         if not cal.accepted or cal.instance is None:
             rejections.append({
@@ -237,6 +240,7 @@ def generate_matched_r_family(
     config_version: str = CONFIG_VERSION,
     max_candidates: int = 80,
     time_limit_s: float = 15.0,
+    allow_speculative_preparation: bool = False,
 ) -> list[tuple[KitchenInstance, dict[str, Any]]]:
     """Generate matched-R instances holding recipes & arrivals fixed while independently certifying every R."""
     if not R_values:
@@ -262,6 +266,7 @@ def generate_matched_r_family(
             cal = calibrate_candidate(
                 K=K, P=P, R=R, seed=seed, rules=rules, menu=menu,
                 draft_orders=draft_orders, rng_alloc=rng_alloc, time_limit_s=time_limit_s,
+                allow_speculative_preparation=allow_speculative_preparation,
             )
             if not cal.accepted or cal.instance is None:
                 rejections.append({

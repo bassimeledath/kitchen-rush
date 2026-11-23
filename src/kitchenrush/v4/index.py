@@ -257,7 +257,6 @@ def build_index(
                             conn.execute("RELEASE SAVEPOINT sp_ep")
                             continue
                         raise ValueError(f"Duplicate episode_id {ep_id!r} with conflicting file hashes")
-                    seen_episodes[ep_id] = ep_sha
 
                     adapter_type = str(meta.get("adapter_type", "llm"))
                     order_status: dict[str, str] = {o["order_id"]: "PENDING" for o in kitchen.get("orders", [])}
@@ -412,8 +411,9 @@ def build_index(
                             "INSERT OR IGNORE INTO orders VALUES (?,?,?,?,?,?,?,?)",
                             (ep_id, oid, rid, n_prep, int(o["arrival_tick"]), int(o["deadline_tick"]), order_status[oid], order_served[oid]),
                         )
+                    seen_episodes[ep_id] = ep_sha
                     conn.execute("RELEASE SAVEPOINT sp_ep")
-                except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
+                except (KeyError, TypeError, ValueError, AttributeError, IndexError, sqlite3.Error) as exc:
                     conn.execute("ROLLBACK TO SAVEPOINT sp_ep")
                     conn.execute("RELEASE SAVEPOINT sp_ep")
                     if "Duplicate episode_id" in str(exc):

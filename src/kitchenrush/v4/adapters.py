@@ -19,10 +19,10 @@ from .heuristics import ReferencePolicy
 from .record import apply_cache_policy, build_logical_request_payload
 from .schema import (
     MAX_BATCH_CALLS,
-    RULES_TEXT,
     TOOL_SCHEMAS,
     ToolCall,
     canonical_json,
+    rules_text_for,
     semantic_sha256,
 )
 
@@ -243,8 +243,8 @@ _UNCERTAIN_HTTP_CODES = frozenset({408, 500, 502, 504, 520, 521, 522, 524})
 
 
 def _classify_error(code: int | None, err_obj: Any) -> tuple[bool, bool]:
-    """Classify provider/HTTP error into (safe_retry, known_non_billed) (H1 & H3 fixes)."""
-    # H3 fix: outer HTTP 408/500/502/504/52x are ALWAYS uncertain billing, never non-billed
+    """Classify provider/HTTP error into (safe_retry, known_non_billed) (shared by adapters & verify: H1 fix)."""
+    # Outer HTTP 408/500/502/504/52x are ALWAYS uncertain billing, never non-billed
     if code in _UNCERTAIN_HTTP_CODES:
         return False, False
 
@@ -269,40 +269,48 @@ def _classify_error(code: int | None, err_obj: Any) -> tuple[bool, bool]:
     elif isinstance(err, str):
         msg = err.lower()
 
+    # Mid-stream / embedded 50x-408 markers are ALWAYS uncertain billing
+    if embedded_code in _UNCERTAIN_HTTP_CODES or any(k in msg for k in ("mid-stream", "stream interrupted")):
+        return False, False
+
+    # Outer HTTP 429 (even when OpenRouter wraps upstream provider 429) -> safe retry, known non-billed
+    if code == 429:
+        return True, True
+
+    # Outer HTTP 400/401/402/403/404/422 -> non-retryable, known non-billed
+    if code in (400, 401, 402, 403, 404, 422):
+        return False, True
+
+    # For 503 / 200 / ambiguous status codes, reject upstream provider dispatch markers as uncertain
     has_upstream_provider = bool(metadata.get("provider_name")) or ("upstream" in str(metadata).lower())
-
-    # Explicitly reject upstream / mid-stream markers -> never retry, uncertain billing
-    if any(k in msg for k in ("provider returned error", "upstream", "mid-stream", "stream interrupted")):
-        return False, False
-    if embedded_code in _UNCERTAIN_HTTP_CODES:
+    if has_upstream_provider or any(k in msg for k in ("provider returned error", "upstream")):
         return False, False
 
-    # Auth / credit / client errors -> never retry, known non-billed
+    # Embedded auth / credit / client errors (only when not upstream) -> non-retryable, known non-billed
     if (
-        code in (400, 401, 402, 403, 404, 422)
-        or embedded_code in (400, 401, 402, 403, 404, 422)
+        embedded_code in (400, 401, 402, 403, 404, 422)
         or any(k in msg for k in ("invalid api key", "insufficient credits", "unauthorized", "forbidden"))
     ):
         return False, True
 
-    # Rate limit (429) -> safe retry (on HTTP 429), known non-billed
-    if code == 429 or embedded_code == 429:
-        return (code == 429), True
+    # Embedded 429 on non-429 status (no auto-retry) -> known non-billed
+    if embedded_code == 429:
+        return False, True
 
-    # Confirmed pre-dispatch 503 (never when upstream metadata.provider_name is present)
+    # Confirmed pre-dispatch 503 (never upstream)
     pre_dispatch_phrases = (
         "no endpoints",
         "no allowed providers",
         "model is currently overloaded",
     )
-    if code == 503 and not has_upstream_provider and any(k in msg for k in pre_dispatch_phrases):
+    if code == 503 and any(k in msg for k in pre_dispatch_phrases):
         return True, True
 
     # Confirmed pre-dispatch HTTP-200 JSON error (non-billed, no auto-retry)
-    if code == 200 and not has_upstream_provider and any(k in msg for k in ("no endpoints", "no allowed providers")):
+    if code == 200 and any(k in msg for k in ("no endpoints", "no allowed providers")):
         return False, True
 
-    # Everything else (unconfirmed 503, upstream 503, unknown HTTP-200 error) -> uncertain billing
+    # Everything else (unconfirmed 503, unknown HTTP-200 error, etc.) -> uncertain billing
     return False, False
 
 
@@ -313,7 +321,8 @@ def _is_confirmed_pre_dispatch_error(err_obj: Any) -> bool:
 
 
 def build_initial_delta(static_ctx: dict[str, Any], dyn_state: dict[str, Any]) -> list[dict[str, Any]]:
-    sys_text = f"{RULES_TEXT}\n\nKITCHEN_SPEC_JSON:\n{canonical_json(static_ctx)}"
+    rules_text, _ = rules_text_for(bool(static_ctx.get("allow_speculative_preparation", False)))
+    sys_text = f"{rules_text}\n\nKITCHEN_SPEC_JSON:\n{canonical_json(static_ctx)}"
     user_text = f"STATE_JSON:\n{canonical_json(dyn_state)}"
     return [
         {"role": "system", "content": sys_text},
@@ -413,6 +422,7 @@ class OpenRouterToolAdapter(AgentAdapter):
             "temperature": self.spec.temperature,
             "cache_policy": self.cache_policy,
             "tool_choice": self.tool_choice,
+            "route_order": list(self.spec.route_order) if self.spec.route_order else None,
             "input_price_per_m": self.spec.input_price_per_m,
             "output_price_per_m": self.spec.output_price_per_m,
         }
@@ -535,11 +545,16 @@ class OpenRouterToolAdapter(AgentAdapter):
             except urllib.error.HTTPError as exc:
                 latency_s = round(time.monotonic() - t0, 4)
                 recv_wall = round(time.time(), 6)
-                # H1 & H3 fixes: guard exc.read() against socket/stream errors; read up to 64 KB for JSON parsing
+                # H1, H3 & L3 fixes: guard exc.read(), always close handle, persist full bounded error_body
                 try:
                     raw_err_body = exc.read(65536).decode("utf-8", errors="replace")
                 except (OSError, TimeoutError, http.client.HTTPException):
                     raw_err_body = ""
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
                 err_body = raw_err_body[:400]
                 code = int(exc.code)
                 safe_retry, known_non_billed = _classify_error(code, raw_err_body)
@@ -553,6 +568,7 @@ class OpenRouterToolAdapter(AgentAdapter):
                     batch=[],
                     http_status=code,
                     error=f"HTTP {code}: {err_body}",
+                    error_body=raw_err_body,
                     finish_reason=None,
                     turn_issue="http_error",
                     usage=empty_usage,
@@ -669,6 +685,30 @@ class OpenRouterToolAdapter(AgentAdapter):
                 raise ProviderError("Empty or malformed choices in response", http_status, uncertain_billing=True, reserved_usd=reserve_usd)
 
             choice = choices[0]
+            # M2 fix: OpenRouter mid-generation error inside choices[0] (error or finish_reason == "error")
+            if choice.get("error") or choice.get("finish_reason") == "error":
+                err_str = str(choice.get("error") or "choice finish_reason=error")[:400]
+                release_attempt(res_id, True, f"Mid-generation provider error: {err_str}")
+                recorder.write_model_response(
+                    turn=turn,
+                    request_id=req_id,
+                    response=raw,
+                    assistant_message_for_history=None,
+                    batch=[],
+                    http_status=http_status,
+                    error=err_str,
+                    finish_reason=choice.get("finish_reason"),
+                    turn_issue="provider_json_error",
+                    usage=empty_usage,
+                    cost={"reported_usd": None, "cost_source": "uncertain", "list_usd": None, "price_id": self.spec.key},
+                    timing={"sent_wall": sent_wall, "received_wall": recv_wall, "latency_s": latency_s},
+                    served_by={"model": raw.get("model") or self.spec.model_id, "provider": raw.get("provider")},
+                    uncertain_billing=True,
+                    winning_attempt=False,
+                )
+                raise ProviderError(
+                    f"Mid-generation provider error: {err_str}", http_status, uncertain_billing=True, reserved_usd=reserve_usd
+                )
             raw_msg = choice.get("message")
             msg = raw_msg if isinstance(raw_msg, dict) else {}
             calls, asst_msg, parse_errors = _parse_assistant_message(msg)
