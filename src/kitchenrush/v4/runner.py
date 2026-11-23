@@ -1,0 +1,518 @@
+"""Crash-safe spend ledger, immutable campaign manifests, resumable runner, and episode executor."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .adapters import (
+    AgentAdapter,
+    CapExceededError,
+    OpenRouterToolAdapter,
+    PolicyAdapter,
+    ProviderError,
+)
+from .env import KitchenEnv
+from .generator import load_instance
+from .record import EpisodeRecorder, compute_episode_file_sha256
+from .schema import (
+    CONFIG_VERSION,
+    LOG_SCHEMA,
+    MAX_ACTIONS,
+    MAX_TURNS,
+    PROTOCOL,
+    STALL_TURNS,
+    KitchenInstance,
+    canonical_json,
+    semantic_sha256,
+)
+from .verify import verify_episode
+
+
+class SpendLedger:
+    """Thread-safe crash-safe append-only JSONL spend ledger with persistent per-attempt reservations."""
+
+    def __init__(self, path: Path, cap_usd: float) -> None:
+        self.path = path
+        self.cap_usd = float(cap_usd)
+        self._lock = threading.Lock()
+        self.settled_usd: float = 0.0
+        self.reservations: dict[str, float] = {}
+        self.uncertain_usd: float = 0.0
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            ev = row.get("event")
+            if ev == "reserve":
+                self.reservations[row["reservation_id"]] = float(row["amount_usd"])
+            elif ev == "settle":
+                amt = self.reservations.pop(row.get("reservation_id"), 0.0)
+                if row.get("actual_usd") is not None:
+                    self.settled_usd += float(row["actual_usd"])
+                else:
+                    # C3 fix: preserve unresolved missing-cost liability across resume!
+                    self.uncertain_usd += float(row.get("retained_uncertain_usd") or amt)
+            elif ev == "release":
+                amt = self.reservations.pop(row.get("reservation_id"), 0.0)
+                if row.get("uncertain_billing"):
+                    self.uncertain_usd += amt
+
+    def _append(self, row: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(canonical_json(row) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    @property
+    def committed_usd(self) -> float:
+        return self.settled_usd + self.uncertain_usd + sum(self.reservations.values())
+
+    def reserve(self, amount_usd: float, request_id: str) -> tuple[bool, str | None, str]:
+        with self._lock:
+            if self.committed_usd + amount_usd > self.cap_usd + 1e-9:
+                return (
+                    False,
+                    None,
+                    f"cap exceeded: committed=${self.committed_usd:.4f} + reserve=${amount_usd:.4f} > cap=${self.cap_usd:.4f}",
+                )
+            rid = f"res_{uuid.uuid4().hex[:12]}"
+            self.reservations[rid] = float(amount_usd)
+            self._append({
+                "event": "reserve",
+                "reservation_id": rid,
+                "request_id": request_id,
+                "amount_usd": round(amount_usd, 6),
+                "wall": round(time.time(), 6),
+            })
+            return True, rid, "ok"
+
+    def settle(self, reservation_id: str | None, actual_usd: float | None, request_id: str) -> None:
+        with self._lock:
+            reserved = self.reservations.pop(reservation_id, 0.0) if reservation_id else 0.0
+            if actual_usd is not None:
+                self.settled_usd += float(actual_usd)
+            else:
+                # Unknown billing cost retains conservative reservation as unresolved liability
+                self.uncertain_usd += reserved
+            self._append({
+                "event": "settle",
+                "reservation_id": reservation_id,
+                "request_id": request_id,
+                "actual_usd": actual_usd,
+                "retained_uncertain_usd": 0.0 if actual_usd is not None else round(reserved, 6),
+                "wall": round(time.time(), 6),
+            })
+
+    def release(self, reservation_id: str | None, uncertain_billing: bool, note: str) -> None:
+        with self._lock:
+            amt = self.reservations.pop(reservation_id, 0.0) if reservation_id else 0.0
+            if uncertain_billing:
+                self.uncertain_usd += amt
+            self._append({
+                "event": "release",
+                "reservation_id": reservation_id,
+                "uncertain_billing": uncertain_billing,
+                "retained_usd": round(amt, 6) if uncertain_billing else 0.0,
+                "note": note[:200],
+                "wall": round(time.time(), 6),
+            })
+
+
+def _append_run_ledger(runs_jsonl: Path, event: dict[str, Any]) -> None:
+    runs_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    rec = dict(event)
+    rec.setdefault("event_id", f"ev_{uuid.uuid4().hex[:12]}")
+    rec.setdefault("wall", round(time.time(), 6))
+    with runs_jsonl.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(canonical_json(rec) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def make_episode_id(campaign_id: str, instance_id: str, model_setup_id: str, attempt: int = 0) -> str:
+    safe_model = model_setup_id.replace(":", "_").replace("/", "_")
+    return f"{campaign_id}__{instance_id}__{safe_model}__r{attempt}"
+
+
+def create_campaign(
+    campaign_dir: Path,
+    *,
+    campaign_id: str,
+    instances: list[KitchenInstance],
+    adapters: list[AgentAdapter],
+    campaign_cap_usd: float = 12.0,
+    pricing_snapshot: dict[str, Any] | None = None,
+    source_hash: str = "dev",
+    split: str = "dev",
+) -> dict[str, Any]:
+    """Create a new immutable campaign manifest & pricing snapshot; refuses accidental overwrite."""
+    manifest_path = campaign_dir / "manifest.json"
+    if manifest_path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing campaign manifest {manifest_path}")
+    campaign_dir.mkdir(parents=True, exist_ok=True)
+    (campaign_dir / "episodes").mkdir(exist_ok=True)
+    (campaign_dir / "verification").mkdir(exist_ok=True)
+
+    planned_episodes: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for inst in instances:
+        for adapter in adapters:
+            pair = (inst.instance_id, adapter.name)
+            if pair in seen_pairs:
+                raise ValueError(f"Duplicate planned (instance_id, model_setup_id) pair: {pair}")
+            seen_pairs.add(pair)
+            ep_id = make_episode_id(campaign_id, inst.instance_id, adapter.name, attempt=0)
+            planned_episodes.append({
+                "episode_id": ep_id,
+                "instance_id": inst.instance_id,
+                "instance_full_sha256": inst.full_sha256,
+                "K": inst.K,
+                "P": inst.P,
+                "R": inst.R,
+                "seed": inst.seed,
+                "split": split,
+                "model_setup_id": adapter.name,
+                "attempt": 0,
+                "primary": True,
+            })
+
+    pricing = pricing_snapshot or {
+        "retrieved_wall": round(time.time(), 6),
+        "models": {
+            a.name: {
+                "input_price_per_m": a.metadata.get("input_price_per_m"),
+                "output_price_per_m": a.metadata.get("output_price_per_m"),
+                "normalization": "openrouter_usage_cost_preferred",
+            }
+            for a in adapters
+        },
+    }
+    pricing_path = campaign_dir / "pricing.json"
+    pricing_path.write_text(json.dumps(pricing, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    manifest = {
+        "campaign_id": campaign_id,
+        "protocol": PROTOCOL,
+        "log_schema": LOG_SCHEMA,
+        "config_version": CONFIG_VERSION,
+        "source_hash": source_hash,
+        "campaign_cap_usd": campaign_cap_usd,
+        "pricing_sha256": semantic_sha256(pricing),
+        "harness_limits": {
+            "max_actions": MAX_ACTIONS,
+            "max_turns": MAX_TURNS,
+            "stall_turns": STALL_TURNS,
+            "early_stop": True,
+        },
+        "model_setups": {a.name: dict(a.metadata) for a in adapters},
+        "planned_episodes": planned_episodes,
+    }
+    with manifest_path.open("x", encoding="utf-8") as f:
+        f.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+    runs_jsonl = campaign_dir / "runs.jsonl"
+    for entry in planned_episodes:
+        _append_run_ledger(runs_jsonl, {"event": "planned", "episode_id": entry["episode_id"], "attempt": 0})
+    return manifest
+
+
+def run_episode(
+    *,
+    episode_id: str,
+    campaign_id: str,
+    instance: KitchenInstance,
+    adapter: AgentAdapter,
+    episode_path: Path,
+    ledger: SpendLedger | None = None,
+    attempt: int = 0,
+    source_hash: str = "dev",
+    early_stop: bool = True,
+) -> dict[str, Any]:
+    """Execute one episode with full kr-log-v4.2 durability and return final summary dict."""
+    adapter.reset()
+    env = KitchenEnv(instance, early_stop=early_stop, max_actions=MAX_ACTIONS, max_turns=MAX_TURNS, stall_turns=STALL_TURNS)
+    static_ctx = env.static_context()
+    harness_limits = {"max_actions": MAX_ACTIONS, "max_turns": MAX_TURNS, "stall_turns": STALL_TURNS, "early_stop": early_stop}
+
+    total_in = 0
+    total_out = 0
+    total_reason = 0
+    total_cache_read = 0
+    total_reported_usd = 0.0
+    total_list_usd = 0.0
+    usage_complete = True
+    cost_complete = True
+    unresolved_usd = 0.0
+    empty_turns = 0
+    truncated_turns = 0
+    runner_error: str | None = None
+
+    with EpisodeRecorder(episode_path) as rec:
+        rec.write_meta(
+            episode_id=episode_id,
+            campaign_id=campaign_id,
+            instance=instance,
+            model_setup_id=adapter.name,
+            attempt=attempt,
+            adapter_type=adapter.adapter_type,
+            model_meta=dict(adapter.metadata),
+            harness_limits=harness_limits,
+            source_hash=source_hash,
+        )
+        rec.write_kitchen_ref(instance)
+        rec.write_initial_state(0, env.initial_flat_state, env.initial_state_hash)
+        rec.write_changes(env.t0_changes, do_fsync=True)
+
+        if isinstance(adapter, PolicyAdapter):
+            while not env.terminated:
+                turn_idx = env.turn_count + 1
+                req_id = f"{episode_id}:t{turn_idx}:a0"
+                obs = env.dynamic_state()
+                calls = adapter.choose(static_ctx, obs)
+                batch_dicts = [{"name": c.name, "arguments": dict(c.arguments), "provider_call_id": c.provider_call_id} for c in calls]
+                rec.write_policy_decision(
+                    turn=turn_idx,
+                    request_id=req_id,
+                    tick=env.tick,
+                    state_hash=env.state_hash(),
+                    observation_sha256=semantic_sha256(obs),
+                    batch=batch_dicts,
+                    policy_name=adapter.name,
+                    clairvoyant=adapter.policy.clairvoyant,
+                )
+                out = env.step_batch(calls)
+                rec.write_turn_result(req_id, out)
+            usage_complete = False
+            cost_complete = False
+        elif isinstance(adapter, OpenRouterToolAdapter):
+            logical_messages: list[dict[str, Any]] = []
+            prev_asst_msg: dict[str, Any] | None = None
+            prev_actions: list[dict[str, Any]] = []
+
+            def _reserve(amt: float, rid: str) -> tuple[bool, str | None, str]:
+                if ledger is None:
+                    return True, None, "no_ledger"
+                return ledger.reserve(amt, rid)
+
+            def _release(res_id: str | None, uncertain: bool, note: str) -> None:
+                if ledger is not None:
+                    ledger.release(res_id, uncertain, note)
+
+            while not env.terminated:
+                turn_idx = env.turn_count + 1
+                obs = env.dynamic_state()
+                obs_sha = semantic_sha256(obs)
+                if turn_idx == 1:
+                    delta = adapter.build_initial_delta(static_ctx, obs)
+                else:
+                    delta = adapter.build_followup_delta(prev_asst_msg, prev_actions, obs)
+
+                try:
+                    attempt_out = adapter.execute_turn(
+                        episode_id=episode_id,
+                        turn=turn_idx,
+                        tick=env.tick,
+                        state_hash=env.state_hash(),
+                        observation_sha256=obs_sha,
+                        logical_messages=logical_messages,
+                        delta=delta,
+                        recorder=rec,
+                        reserve_attempt=_reserve,
+                        release_attempt=_release,
+                    )
+                except CapExceededError as exc:
+                    runner_error = f"cap_exceeded: {exc}"
+                    break
+                except ProviderError as exc:
+                    runner_error = f"provider_error: {exc}"
+                    if exc.uncertain_billing:
+                        cost_complete = False
+                        usage_complete = False
+                        unresolved_usd += exc.reserved_usd
+                    break
+
+                # Settle spend reservation
+                rep_usd = attempt_out.cost.get("reported_usd")
+                csrc = attempt_out.cost.get("cost_source")
+                if ledger is not None:
+                    ledger.settle(attempt_out.reservation_id, rep_usd if csrc == "provider" else None, attempt_out.request_id)
+
+                if csrc == "provider" and rep_usd is not None:
+                    total_reported_usd += float(rep_usd)
+                else:
+                    cost_complete = False
+                if attempt_out.cost.get("list_usd") is not None:
+                    total_list_usd += float(attempt_out.cost["list_usd"])
+
+                u = attempt_out.usage
+                if u.get("input_tokens") is None or u.get("output_tokens") is None:
+                    usage_complete = False
+                else:
+                    total_in += int(u["input_tokens"])
+                    total_out += int(u["output_tokens"])
+                    total_reason += int(u.get("reasoning_tokens") or 0)
+                    total_cache_read += int(u.get("cache_read_tokens") or 0)
+
+                if attempt_out.finish_reason == "length":
+                    truncated_turns += 1
+                if not attempt_out.calls:
+                    empty_turns += 1
+
+                # Advance logical conversation history
+                logical_messages.extend(delta)
+                if attempt_out.assistant_message_for_history is not None:
+                    logical_messages.append(attempt_out.assistant_message_for_history)
+                prev_asst_msg = attempt_out.assistant_message_for_history
+
+                out = env.step_batch(attempt_out.calls)
+                rec.write_turn_result(attempt_out.request_id, out)
+                prev_actions = [
+                    {
+                        "provider_call_id": a.provider_call_id,
+                        "status": a.status,
+                        "reason_code": a.reason_code,
+                        "note": a.note,
+                    }
+                    for a in out.actions
+                ]
+        else:
+            raise TypeError(f"Unsupported adapter class {type(adapter)}")
+
+        terminal = "runner_error" if runner_error is not None else (env.terminal_reason or "partial")
+        usage_total = {
+            "input_tokens": total_in if usage_complete else None,
+            "output_tokens": total_out if usage_complete else None,
+            "reasoning_tokens": total_reason if usage_complete else None,
+            "cache_read_tokens": total_cache_read if usage_complete else None,
+        }
+        cost_total = {
+            "reported_usd": round(total_reported_usd, 8) if (adapter.adapter_type == "llm" and cost_complete) else None,
+            "list_usd": round(total_list_usd, 8) if adapter.adapter_type == "llm" else None,
+        }
+        rec.write_final(
+            terminal=terminal,
+            tick=env.tick,
+            state_hash=env.state_hash(),
+            turns=env.turn_count,
+            tool_calls=env.action_count,
+            served=env.served_count,
+            requested=len(instance.orders),
+            full_clear=env.full_clear,
+            invalids=env.invalid_count,
+            burns=env.burn_count,
+            reason_counts=dict(env.reason_counts),
+            empty_turns=empty_turns,
+            truncated_turns=truncated_turns,
+            usage_total=usage_total,
+            cost_total=cost_total,
+            usage_complete=usage_complete,
+            cost_complete=cost_complete,
+            unresolved_reservations_usd=unresolved_usd,
+        )
+
+    return {
+        "episode_id": episode_id,
+        "terminal": terminal,
+        "served": env.served_count,
+        "requested": len(instance.orders),
+        "full_clear": env.full_clear,
+        "invalids": env.invalid_count,
+        "burns": env.burn_count,
+        "turns": env.turn_count,
+        "actions": env.action_count,
+        "runner_error": runner_error,
+        "file_sha256": compute_episode_file_sha256(episode_path),
+    }
+
+
+def resume_campaign(
+    campaign_dir: Path,
+    *,
+    instances_root: Path,
+    adapters: list[AgentAdapter],
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Resume safely pending work declared in immutable manifest.json without overwriting existing files."""
+    manifest_path = campaign_dir / "manifest.json"
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Campaign manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    by_name = {a.name: a for a in adapters}
+    for m_name in manifest.get("model_setups", {}):
+        if m_name not in by_name:
+            raise ValueError(f"Missing adapter for manifest model_setup {m_name!r}")
+
+    ledger = SpendLedger(campaign_dir / "spend.jsonl", float(manifest.get("campaign_cap_usd", 12.0)))
+    runs_jsonl = campaign_dir / "runs.jsonl"
+    ep_dir = campaign_dir / "episodes"
+    ver_dir = campaign_dir / "verification"
+    ver_dir.mkdir(parents=True, exist_ok=True)
+
+    executed = 0
+    skipped = 0
+    for entry in manifest["planned_episodes"]:
+        ep_id = entry["episode_id"]
+        ep_path = ep_dir / f"{ep_id}.jsonl"
+        if ep_path.exists():
+            # Never overwrite finished or incomplete existing episode files
+            skipped += 1
+            continue
+
+        inst, _ = load_instance(instances_root / entry["instance_id"])
+        if inst.full_sha256 != entry["instance_full_sha256"]:
+            raise ValueError(f"Instance hash mismatch for {entry['instance_id']} vs manifest")
+
+        adapter = by_name[entry["model_setup_id"]]
+        _append_run_ledger(runs_jsonl, {"event": "started", "episode_id": ep_id, "attempt": entry["attempt"]})
+        res = run_episode(
+            episode_id=ep_id,
+            campaign_id=manifest["campaign_id"],
+            instance=inst,
+            adapter=adapter,
+            episode_path=ep_path,
+            ledger=ledger,
+            attempt=int(entry["attempt"]),
+            source_hash=str(manifest.get("source_hash", "dev")),
+        )
+        _append_run_ledger(
+            runs_jsonl,
+            {
+                "event": "finished" if res["runner_error"] is None else "crashed",
+                "episode_id": ep_id,
+                "terminal": res["terminal"],
+                "file_sha256": res["file_sha256"],
+                "error": res["runner_error"],
+            },
+        )
+        ver = verify_episode(ep_path, instances_root=instances_root, manifest=manifest)
+        (ver_dir / f"{ep_id}.json").write_text(json.dumps(ver, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _append_run_ledger(
+            runs_jsonl,
+            {
+                "event": "verified" if ver["verified"] else "verification_failed",
+                "episode_id": ep_id,
+                "scorable": ver["scorable"],
+                "errors": ver["errors"][:5],
+            },
+        )
+        executed += 1
+        if verbose:
+            print(
+                f"  {ep_id}: term={res['terminal']:14s} served={res['served']}/{res['requested']} "
+                f"inv={res['invalids']} burn={res['burns']} acts={res['actions']:2d} verified={ver['verified']}",
+                flush=True,
+            )
+
+    return {"campaign_id": manifest["campaign_id"], "executed": executed, "already_present": skipped}

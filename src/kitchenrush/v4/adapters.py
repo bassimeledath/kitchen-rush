@@ -1,0 +1,621 @@
+"""Unified AgentAdapter interface: zero-API PolicyAdapter and crash-safe OpenRouterToolAdapter."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import socket
+import time
+import urllib.error
+import urllib.request
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .heuristics import ReferencePolicy
+from .record import apply_cache_policy, build_logical_request_payload
+from .schema import (
+    MAX_BATCH_CALLS,
+    RULES_TEXT,
+    TOOL_SCHEMAS,
+    ToolCall,
+    canonical_json,
+    semantic_sha256,
+)
+
+DEFAULT_MAX_TOKENS = 32768
+DEFAULT_REQUEST_TIMEOUT_S = 300
+
+
+class ProviderError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        uncertain_billing: bool = False,
+        reserved_usd: float = 0.0,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.uncertain_billing = uncertain_billing
+        self.reserved_usd = float(reserved_usd)
+
+
+class CapExceededError(RuntimeError):
+    """Raised when a per-attempt spend reservation cannot be granted under the campaign cap."""
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    key: str
+    model_id: str
+    tier: str  # "small" | "medium" | "frontier"
+    input_price_per_m: float
+    output_price_per_m: float
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    reasoning: dict[str, Any] | None = None
+    temperature: float | None = None
+    # "auto" selects provider default; explicit "none" disables caching (M4 fix)
+    cache_policy: str = "auto"
+    route_order: tuple[str, ...] | None = None
+
+
+@dataclass
+class AttemptOutcome:
+    request_id: str
+    winning_attempt: bool
+    calls: list[ToolCall]
+    response: dict[str, Any] | None
+    assistant_message_for_history: dict[str, Any] | None
+    http_status: int | None
+    error: str | None
+    finish_reason: str | None
+    turn_issue: str | None
+    usage: dict[str, Any]
+    cost: dict[str, Any]
+    timing: dict[str, Any]
+    served_by: dict[str, Any]
+    uncertain_billing: bool = False
+    reservation_id: str | None = None
+
+
+class AgentAdapter(ABC):
+    adapter_type: str = "llm"  # "llm" | "policy"
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        ...
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return {}
+
+    def reset(self) -> None:
+        pass
+
+    def max_turn_reserve_usd(self) -> float:
+        return 0.0
+
+
+class PolicyAdapter(AgentAdapter):
+    """Zero-API deterministic policy adapter (shares exact engine, logging, verifier, and metrics)."""
+
+    adapter_type = "policy"
+
+    def __init__(self, policy: ReferencePolicy) -> None:
+        self.policy = policy
+
+    @property
+    def name(self) -> str:
+        return self.policy.name
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "adapter_type": "policy",
+            "policy_name": self.policy.name,
+            "clairvoyant": self.policy.clairvoyant,
+        }
+
+    def reset(self) -> None:
+        self.policy.reset()
+
+    def choose(self, static_ctx: dict[str, Any], dyn_state: dict[str, Any]) -> list[ToolCall]:
+        return self.policy.choose(static_ctx, dyn_state)
+
+
+def _normalize_tool_call(raw_tc: dict[str, Any]) -> tuple[ToolCall, str | None]:
+    """Always return a 1-to-1 ToolCall (name='' if malformed) so tool_call_id replies stay aligned (M4 fix)."""
+    fn = raw_tc.get("function") if isinstance(raw_tc.get("function"), dict) else {}
+    name = fn.get("name")
+    pid = raw_tc.get("id")
+    if not isinstance(name, str) or not name:
+        return ToolCall(name="", arguments={}, provider_call_id=pid), "missing function.name"
+    raw_args = fn.get("arguments", "{}")
+    if isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args) if raw_args.strip() else {}
+        except json.JSONDecodeError as exc:
+            return ToolCall(name=name, arguments={"__raw__": raw_args}, provider_call_id=pid), f"json parse error: {exc}"
+    elif isinstance(raw_args, dict):
+        args = dict(raw_args)
+    else:
+        args = {"__raw__": raw_args}
+
+    # Normalize v3 -> v4 parameter alias at single adapter boundary
+    if name == "plate" and "recipe" in args and "recipe_id" not in args:
+        args["recipe_id"] = args.pop("recipe")
+    return ToolCall(name=name, arguments=args, provider_call_id=pid), None
+
+
+def _parse_assistant_message(msg: dict[str, Any]) -> tuple[list[ToolCall], dict[str, Any], list[str]]:
+    """Parse tool calls (truncated to MAX_BATCH_CALLS) and build exact assistant_message_for_history."""
+    raw_tcs = msg.get("tool_calls")
+    parse_errors: list[str] = []
+    calls: list[ToolCall] = []
+    kept_raw_tcs: list[dict[str, Any]] = []
+
+    if isinstance(raw_tcs, list):
+        for tc in raw_tcs[:MAX_BATCH_CALLS]:
+            if not isinstance(tc, dict):
+                parse_errors.append("non-dict tool_call entry")
+                continue
+            kept_raw_tcs.append(tc)
+            parsed, err = _normalize_tool_call(tc)
+            if err:
+                parse_errors.append(err)
+            calls.append(parsed)
+
+    # Preserve content, tool_calls[:8], and provider reasoning payloads (reasoning_details / thinking)
+    asst_msg: dict[str, Any] = {"role": "assistant", "content": msg.get("content")}
+    if kept_raw_tcs:
+        asst_msg["tool_calls"] = kept_raw_tcs
+    if isinstance(msg.get("reasoning_details"), list) and msg["reasoning_details"]:
+        asst_msg["reasoning_details"] = msg["reasoning_details"]
+    if msg.get("thinking") is not None:
+        asst_msg["thinking"] = msg["thinking"]
+    return calls, asst_msg, parse_errors
+
+
+def _default_cache_policy(model_id: str) -> str:
+    lower = model_id.lower()
+    if lower.startswith("anthropic/"):
+        return "anthropic_ephemeral_latest"
+    if lower.startswith("google/"):
+        return "google_ephemeral_latest"
+    if lower.startswith("openai/"):
+        return "openai_auto"
+    return "none"
+
+
+def load_openrouter_key(env_paths: tuple[Path, ...] | None = None) -> str:
+    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if key:
+        return key
+    candidates = env_paths or (Path(".env"), Path(__file__).resolve().parents[3] / ".env")
+    for p in candidates:
+        if p.exists():
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.startswith("OPENROUTER_API_KEY="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+    raise RuntimeError("OPENROUTER_API_KEY not set in environment or .env")
+
+
+def _is_confirmed_pre_dispatch_error(err_obj: Any) -> bool:
+    """Confirm a 503 or JSON error is a pre-dispatch rejection (never upstream mid-stream drop)."""
+    if isinstance(err_obj, str):
+        try:
+            err_obj = json.loads(err_obj)
+        except json.JSONDecodeError:
+            return False
+    err = err_obj.get("error") if isinstance(err_obj, dict) and "error" in err_obj else err_obj
+    if isinstance(err, dict):
+        msg = str(err.get("message", "")).lower()
+        if any(k in msg for k in ("no endpoints", "rate limit", "overloaded", "unavailable", "capacity", "invalid api key", "insufficient credits")):
+            return True
+    return False
+
+
+class OpenRouterToolAdapter(AgentAdapter):
+    """Native batched tool-calling adapter with strict H3/H4 pre-send retry vs. uncertain billing."""
+
+    ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+    adapter_type = "llm"
+
+    def __init__(
+        self,
+        spec: ModelSpec,
+        *,
+        api_key: str | None = None,
+        timeout: int = DEFAULT_REQUEST_TIMEOUT_S,
+        transport: Callable[[dict[str, Any], int], tuple[int, dict[str, Any]]] | None = None,
+        max_pre_send_retries: int = 2,
+    ) -> None:
+        self.spec = spec
+        self._api_key = api_key
+        self.timeout = timeout
+        self._transport = transport
+        self.max_pre_send_retries = max_pre_send_retries
+        self.cache_policy = _default_cache_policy(spec.model_id) if spec.cache_policy == "auto" else spec.cache_policy
+
+    @property
+    def name(self) -> str:
+        return self.spec.key
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "adapter_type": "llm",
+            "model_id": self.spec.model_id,
+            "tier": self.spec.tier,
+            "max_tokens": self.spec.max_tokens,
+            "reasoning": self.spec.reasoning,
+            "temperature": self.spec.temperature,
+            "cache_policy": self.cache_policy,
+            "tool_choice": "required",
+            "input_price_per_m": self.spec.input_price_per_m,
+            "output_price_per_m": self.spec.output_price_per_m,
+        }
+
+    def max_turn_reserve_usd(self) -> float:
+        return (16000 * 1.25 * self.spec.input_price_per_m + self.spec.max_tokens * self.spec.output_price_per_m) / 1e6
+
+    def build_params(self) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "model": self.spec.model_id,
+            "max_tokens": self.spec.max_tokens,
+            "tool_choice": "required",
+            "cache_policy": self.cache_policy,
+        }
+        if self.spec.temperature is not None:
+            params["temperature"] = self.spec.temperature
+        if self.spec.reasoning is not None:
+            params["reasoning"] = dict(self.spec.reasoning)
+        if self.spec.route_order:
+            params["provider"] = {"order": list(self.spec.route_order)}
+        return params
+
+    def build_initial_delta(self, static_ctx: dict[str, Any], dyn_state: dict[str, Any]) -> list[dict[str, Any]]:
+        sys_text = f"{RULES_TEXT}\n\nKITCHEN_SPEC_JSON:\n{canonical_json(static_ctx)}"
+        user_text = f"STATE_JSON:\n{canonical_json(dyn_state)}"
+        return [
+            {"role": "system", "content": sys_text},
+            {"role": "user", "content": user_text},
+        ]
+
+    def build_followup_delta(
+        self,
+        prev_asst_msg: dict[str, Any] | None,
+        prev_actions: list[dict[str, Any]],
+        dyn_state: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        delta: list[dict[str, Any]] = []
+        by_pid = {a["provider_call_id"]: a for a in prev_actions if a.get("provider_call_id")}
+        raw_tcs = (prev_asst_msg or {}).get("tool_calls") or []
+        for idx, tc in enumerate(raw_tcs):
+            tc_id = tc.get("id")
+            if not tc_id:
+                continue
+            # Prefer exact provider_call_id match; only fallback positionally if provider_call_ids weren't set
+            act = by_pid.get(tc_id)
+            if act is None and not by_pid and idx < len(prev_actions):
+                act = prev_actions[idx]
+            if act is not None:
+                payload = {
+                    "status": act["status"],
+                    "reason_code": act.get("reason_code"),
+                    "note": act.get("note"),
+                }
+            else:
+                payload = {"status": "cancelled", "reason_code": None, "note": "cancelled"}
+            delta.append({"role": "tool", "tool_call_id": tc_id, "content": canonical_json(payload)})
+        delta.append({"role": "user", "content": f"STATE_JSON:\n{canonical_json(dyn_state)}"})
+        return delta
+
+    def estimate_payload_reserve_usd(self, wire_body_bytes: bytes) -> float:
+        est_in_tok = max(1000, len(wire_body_bytes) // 3)
+        return (est_in_tok * 1.25 * self.spec.input_price_per_m + self.spec.max_tokens * self.spec.output_price_per_m) / 1e6
+
+    def _send_http(self, wire_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if self._transport is not None:
+            return self._transport(wire_payload, self.timeout)
+        api_key = self._api_key or load_openrouter_key()
+        http_body = dict(wire_payload["params"])
+        http_body.pop("cache_policy", None)
+        http_body["messages"] = wire_payload["messages"]
+        http_body["tools"] = wire_payload["tools"]
+        body_bytes = canonical_json(http_body).encode("utf-8")
+        req = urllib.request.Request(
+            self.ENDPOINT,
+            data=body_bytes,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://github.com/bassimeledath/kitchen-rush",
+                "X-Title": "Kitchen Rush v4",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return int(resp.status), json.loads(resp.read().decode("utf-8"))
+
+    def execute_turn(
+        self,
+        *,
+        episode_id: str,
+        turn: int,
+        tick: int,
+        state_hash: str,
+        observation_sha256: str,
+        logical_messages: list[dict[str, Any]],
+        delta: list[dict[str, Any]],
+        recorder: Any,
+        reserve_attempt: Callable[[float, str], tuple[bool, str | None, str]],
+        release_attempt: Callable[[str | None, bool, str], None],
+    ) -> AttemptOutcome:
+        """Persist request_intent pre-send, perform H3/H4-compliant retries, persist model_response pre-exec."""
+        params = self.build_params()
+        cand_messages = logical_messages + delta
+        logical_payload = build_logical_request_payload(cand_messages, params, TOOL_SCHEMAS)
+        full_sha = semantic_sha256(logical_payload)
+        wire_payload = apply_cache_policy(logical_payload, self.cache_policy)
+        wire_sha = semantic_sha256(wire_payload)
+        reserve_usd = self.estimate_payload_reserve_usd(canonical_json(wire_payload).encode("utf-8"))
+
+        empty_usage = {
+            "input_tokens": None,
+            "output_tokens": None,
+            "reasoning_tokens": None,
+            "cache_read_tokens": None,
+            "cache_write_tokens": None,
+        }
+
+        last_err: ProviderError | None = None
+        for attempt_idx in range(self.max_pre_send_retries + 1):
+            req_id = f"{episode_id}:t{turn}:a{attempt_idx}"
+            ok_res, res_id, cap_msg = reserve_attempt(reserve_usd, req_id)
+            if not ok_res:
+                raise CapExceededError(cap_msg)
+
+            # 1. FSYNC request_intent BEFORE network send!
+            recorder.write_request_intent(
+                turn=turn,
+                request_id=req_id,
+                tick=tick,
+                state_hash=state_hash,
+                observation_sha256=observation_sha256,
+                delta=delta,
+                params=params,
+                full_sha256=full_sha,
+                wire_sha256=wire_sha,
+                spend_reservation_usd=round(reserve_usd, 6),
+            )
+
+            sent_wall = round(time.time(), 6)
+            t0 = time.monotonic()
+            try:
+                http_status, raw = self._send_http(wire_payload)
+                latency_s = round(time.monotonic() - t0, 4)
+                recv_wall = round(time.time(), 6)
+            except urllib.error.HTTPError as exc:
+                latency_s = round(time.monotonic() - t0, 4)
+                recv_wall = round(time.time(), 6)
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                code = int(exc.code)
+                # H3 & H4 strict classification:
+                # - 429 or confirmed pre-dispatch 503 -> safe non-billed retry
+                # - 400/401/402/403/404/422 -> non-retry non-billed
+                # - 408/500/502/504/52x and unconfirmed 503 -> non-retry UNCERTAIN BILLING
+                safe_retry = (code == 429) or (code == 503 and _is_confirmed_pre_dispatch_error(err_body))
+                known_non_billed = safe_retry or (code in (400, 401, 402, 403, 404, 422))
+                uncertain = not known_non_billed
+                release_attempt(res_id, uncertain, f"HTTP {code}: {err_body}")
+                recorder.write_model_response(
+                    turn=turn,
+                    request_id=req_id,
+                    response=None,
+                    assistant_message_for_history=None,
+                    batch=[],
+                    http_status=code,
+                    error=f"HTTP {code}: {err_body}",
+                    finish_reason=None,
+                    turn_issue="http_error",
+                    usage=empty_usage,
+                    cost={
+                        "reported_usd": 0.0 if known_non_billed else None,
+                        "cost_source": "non_billed" if known_non_billed else "uncertain",
+                        "list_usd": None,
+                        "price_id": self.spec.key,
+                    },
+                    timing={"sent_wall": sent_wall, "received_wall": recv_wall, "latency_s": latency_s},
+                    served_by={"model": self.spec.model_id, "provider": None},
+                    uncertain_billing=uncertain,
+                    winning_attempt=False,
+                )
+                if safe_retry and attempt_idx < self.max_pre_send_retries:
+                    last_err = ProviderError(f"HTTP {code}: {err_body}", code, uncertain_billing=False, reserved_usd=0.0)
+                    continue
+                raise ProviderError(
+                    f"HTTP {code}: {err_body}", code, uncertain_billing=uncertain, reserved_usd=reserve_usd if uncertain else 0.0
+                ) from exc
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+                latency_s = round(time.monotonic() - t0, 4)
+                recv_wall = round(time.time(), 6)
+                pre_send = isinstance(exc, urllib.error.URLError) and isinstance(
+                    exc.reason, (socket.gaierror, ConnectionRefusedError)
+                )
+                uncertain = not pre_send
+                release_attempt(res_id, uncertain, f"Transport/stream error: {exc}")
+                recorder.write_model_response(
+                    turn=turn,
+                    request_id=req_id,
+                    response=None,
+                    assistant_message_for_history=None,
+                    batch=[],
+                    http_status=None,
+                    error=f"Transport/stream error: {exc}",
+                    finish_reason=None,
+                    turn_issue="transport_error",
+                    usage=empty_usage,
+                    cost={
+                        "reported_usd": 0.0 if pre_send else None,
+                        "cost_source": "non_billed" if pre_send else "uncertain",
+                        "list_usd": None,
+                        "price_id": self.spec.key,
+                    },
+                    timing={"sent_wall": sent_wall, "received_wall": recv_wall, "latency_s": latency_s},
+                    served_by={"model": self.spec.model_id, "provider": None},
+                    uncertain_billing=uncertain,
+                    winning_attempt=False,
+                )
+                if pre_send and attempt_idx < self.max_pre_send_retries:
+                    last_err = ProviderError(f"Pre-send transport error: {exc}", uncertain_billing=False, reserved_usd=0.0)
+                    continue
+                raise ProviderError(
+                    f"Transport/stream error: {exc}", uncertain_billing=uncertain, reserved_usd=reserve_usd if uncertain else 0.0
+                ) from exc
+
+            # Check truthy JSON error (H3 fix: ignore `"error": null`, treat upstream errors as uncertain unless confirmed pre-dispatch!)
+            if isinstance(raw, dict) and raw.get("error"):
+                err_str = str(raw["error"])[:400]
+                known_non_billed = _is_confirmed_pre_dispatch_error(raw)
+                uncertain = not known_non_billed
+                release_attempt(res_id, uncertain, f"Provider JSON error: {err_str}")
+                recorder.write_model_response(
+                    turn=turn,
+                    request_id=req_id,
+                    response=raw,
+                    assistant_message_for_history=None,
+                    batch=[],
+                    http_status=http_status,
+                    error=err_str,
+                    finish_reason=None,
+                    turn_issue="provider_json_error",
+                    usage=empty_usage,
+                    cost={
+                        "reported_usd": 0.0 if known_non_billed else None,
+                        "cost_source": "non_billed" if known_non_billed else "uncertain",
+                        "list_usd": None,
+                        "price_id": self.spec.key,
+                    },
+                    timing={"sent_wall": sent_wall, "received_wall": recv_wall, "latency_s": latency_s},
+                    served_by={"model": self.spec.model_id, "provider": raw.get("provider")},
+                    uncertain_billing=uncertain,
+                    winning_attempt=False,
+                )
+                raise ProviderError(
+                    f"Provider JSON error: {err_str}", http_status, uncertain_billing=uncertain, reserved_usd=reserve_usd if uncertain else 0.0
+                )
+
+            choices = raw.get("choices") if isinstance(raw, dict) else None
+            if not choices:
+                release_attempt(res_id, True, "Empty choices in provider response")
+                recorder.write_model_response(
+                    turn=turn,
+                    request_id=req_id,
+                    response=raw if isinstance(raw, dict) else None,
+                    assistant_message_for_history=None,
+                    batch=[],
+                    http_status=http_status,
+                    error="Empty choices",
+                    finish_reason=None,
+                    turn_issue="empty_choices",
+                    usage=empty_usage,
+                    cost={"reported_usd": None, "cost_source": "uncertain", "list_usd": None, "price_id": self.spec.key},
+                    timing={"sent_wall": sent_wall, "received_wall": recv_wall, "latency_s": latency_s},
+                    served_by={"model": self.spec.model_id, "provider": raw.get("provider") if isinstance(raw, dict) else None},
+                    uncertain_billing=True,
+                    winning_attempt=False,
+                )
+                raise ProviderError("Empty choices in response", http_status, uncertain_billing=True, reserved_usd=reserve_usd)
+
+            choice = choices[0]
+            msg = choice.get("message") or {}
+            calls, asst_msg, parse_errors = _parse_assistant_message(msg)
+            usage_raw = raw.get("usage") or {}
+            in_tok = usage_raw.get("prompt_tokens")
+            out_tok = usage_raw.get("completion_tokens")
+            p_det = usage_raw.get("prompt_tokens_details") or {}
+            c_det = usage_raw.get("completion_tokens_details") or {}
+            cache_read = p_det.get("cached_tokens")
+            cache_write = p_det.get("cache_write_tokens")
+            reason_tok = c_det.get("reasoning_tokens")
+
+            list_usd = (
+                (int(in_tok) * self.spec.input_price_per_m + int(out_tok) * self.spec.output_price_per_m) / 1e6
+                if (in_tok is not None and out_tok is not None)
+                else None
+            )
+            raw_cost = usage_raw.get("cost")
+            if raw_cost is not None:
+                reported_usd = float(raw_cost)
+                cost_source = "provider"
+            else:
+                reported_usd = None
+                cost_source = "missing"
+
+            usage_obj = {
+                "input_tokens": int(in_tok) if in_tok is not None else None,
+                "output_tokens": int(out_tok) if out_tok is not None else None,
+                "reasoning_tokens": int(reason_tok) if reason_tok is not None else None,
+                "cache_read_tokens": int(cache_read) if cache_read is not None else None,
+                "cache_write_tokens": int(cache_write) if cache_write is not None else None,
+            }
+            cost_obj = {
+                "reported_usd": reported_usd,
+                "cost_source": cost_source,
+                "list_usd": round(list_usd, 8) if list_usd is not None else None,
+                "price_id": self.spec.key,
+            }
+            timing_obj = {"sent_wall": sent_wall, "received_wall": recv_wall, "latency_s": latency_s}
+            served_by = {"model": raw.get("model") or self.spec.model_id, "provider": raw.get("provider")}
+            batch_dicts = [
+                {"name": c.name, "arguments": dict(c.arguments), "provider_call_id": c.provider_call_id}
+                for c in calls
+            ]
+            turn_issue = "; ".join(parse_errors) if parse_errors else ("empty_batch" if not calls else None)
+
+            # 2. FSYNC model_response BEFORE executing tools!
+            recorder.write_model_response(
+                turn=turn,
+                request_id=req_id,
+                response=raw,
+                assistant_message_for_history=asst_msg,
+                batch=batch_dicts,
+                http_status=http_status,
+                error=None,
+                finish_reason=choice.get("finish_reason"),
+                turn_issue=turn_issue,
+                usage=usage_obj,
+                cost=cost_obj,
+                timing=timing_obj,
+                served_by=served_by,
+                uncertain_billing=False,
+                winning_attempt=True,
+            )
+
+            return AttemptOutcome(
+                request_id=req_id,
+                winning_attempt=True,
+                calls=calls,
+                response=raw,
+                assistant_message_for_history=asst_msg,
+                http_status=http_status,
+                error=None,
+                finish_reason=choice.get("finish_reason"),
+                turn_issue=turn_issue,
+                usage=usage_obj,
+                cost=cost_obj,
+                timing=timing_obj,
+                served_by=served_by,
+                uncertain_billing=False,
+                reservation_id=res_id,
+            )
+
+        raise last_err or ProviderError("Exhausted pre-send retries", uncertain_billing=False, reserved_usd=0.0)
