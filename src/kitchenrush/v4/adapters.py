@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import socket
 import time
@@ -79,6 +80,7 @@ class AttemptOutcome:
     served_by: dict[str, Any]
     uncertain_billing: bool = False
     reservation_id: str | None = None
+    reserved_usd: float = 0.0
 
 
 class AgentAdapter(ABC):
@@ -127,8 +129,32 @@ class PolicyAdapter(AgentAdapter):
         return self.policy.choose(static_ctx, dyn_state)
 
 
+def _reject_nan_constant(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {val}")
+
+
+def _safe_nonneg_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv >= 0 else None
+
+
+def _safe_nonneg_finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if (math.isfinite(fv) and fv >= 0.0) else None
+
+
 def _normalize_tool_call(raw_tc: dict[str, Any]) -> tuple[ToolCall, str | None]:
-    """Always return a 1-to-1 ToolCall (name='' if malformed) so tool_call_id replies stay aligned (M4 fix)."""
+    """Always return a 1-to-1 ToolCall (name='' if malformed) so tool_call_id replies stay aligned (M4 & C2 fixes)."""
     fn = raw_tc.get("function") if isinstance(raw_tc.get("function"), dict) else {}
     name = fn.get("name")
     pid = raw_tc.get("id")
@@ -137,13 +163,20 @@ def _normalize_tool_call(raw_tc: dict[str, Any]) -> tuple[ToolCall, str | None]:
     raw_args = fn.get("arguments", "{}")
     if isinstance(raw_args, str):
         try:
-            args = json.loads(raw_args) if raw_args.strip() else {}
-        except json.JSONDecodeError as exc:
+            args = json.loads(raw_args, parse_constant=_reject_nan_constant) if raw_args.strip() else {}
+        except (json.JSONDecodeError, ValueError) as exc:
             return ToolCall(name=name, arguments={"__raw__": raw_args}, provider_call_id=pid), f"json parse error: {exc}"
+        if not isinstance(args, dict):
+            return ToolCall(name=name, arguments={"__raw__": raw_args}, provider_call_id=pid), "arguments must be a JSON object"
     elif isinstance(raw_args, dict):
+        try:
+            # Verify no NaN/Infinity nested inside dict arguments
+            canonical_json(raw_args)
+        except (TypeError, ValueError) as exc:
+            return ToolCall(name=name, arguments={"__raw__": str(raw_args)}, provider_call_id=pid), f"invalid arguments: {exc}"
         args = dict(raw_args)
     else:
-        args = {"__raw__": raw_args}
+        return ToolCall(name=name, arguments={"__raw__": raw_args}, provider_call_id=pid), "arguments must be a JSON object"
 
     # Normalize v3 -> v4 parameter alias at single adapter boundary
     if name == "plate" and "recipe" in args and "recipe_id" not in args:
@@ -207,19 +240,111 @@ def load_openrouter_key(env_paths: tuple[Path, ...] | None = None) -> str:
     raise RuntimeError("OPENROUTER_API_KEY not set in environment or .env")
 
 
-def _is_confirmed_pre_dispatch_error(err_obj: Any) -> bool:
-    """Confirm a 503 or JSON error is a pre-dispatch rejection (never upstream mid-stream drop)."""
+def _classify_error(code: int | None, err_obj: Any) -> tuple[bool, bool]:
+    """Classify provider/HTTP error into (safe_retry, known_non_billed) (H1 & H3 fixes)."""
+    parsed = err_obj
     if isinstance(err_obj, str):
         try:
-            err_obj = json.loads(err_obj)
+            parsed = json.loads(err_obj)
         except json.JSONDecodeError:
-            return False
-    err = err_obj.get("error") if isinstance(err_obj, dict) and "error" in err_obj else err_obj
+            parsed = None
+
+    err = parsed.get("error") if isinstance(parsed, dict) and "error" in parsed else parsed
+    embedded_code: int | None = None
+    msg = ""
     if isinstance(err, dict):
+        ec = err.get("code")
+        if isinstance(ec, int) and not isinstance(ec, bool):
+            embedded_code = ec
         msg = str(err.get("message", "")).lower()
-        if any(k in msg for k in ("no endpoints", "rate limit", "overloaded", "unavailable", "capacity", "invalid api key", "insufficient credits")):
-            return True
-    return False
+    elif isinstance(err, str):
+        msg = err.lower()
+
+    # Explicitly reject upstream / mid-stream markers -> never retry, uncertain billing
+    if any(k in msg for k in ("provider returned error", "upstream", "mid-stream", "stream interrupted")):
+        return False, False
+    if embedded_code in (408, 500, 502, 504, 520, 521, 522, 524):
+        return False, False
+
+    # Auth / credit / client errors -> never retry, known non-billed
+    if (
+        code in (400, 401, 402, 403, 404, 422)
+        or embedded_code in (400, 401, 402, 403, 404, 422)
+        or any(k in msg for k in ("invalid api key", "insufficient credits", "unauthorized", "forbidden"))
+    ):
+        return False, True
+
+    # Rate limit (429) -> safe retry (on HTTP 429), known non-billed
+    if code == 429 or embedded_code == 429:
+        return (code == 429), True
+
+    # Confirmed pre-dispatch 503 (never upstream)
+    pre_dispatch_phrases = (
+        "no endpoints",
+        "no allowed providers",
+        "capacity",
+        "model is currently overloaded",
+        "temporarily unavailable",
+    )
+    if code == 503 and any(k in msg for k in pre_dispatch_phrases):
+        return True, True
+
+    # Confirmed pre-dispatch HTTP-200 JSON error (non-billed, no auto-retry)
+    if code == 200 and any(k in msg for k in ("no endpoints", "no allowed providers")):
+        return False, True
+
+    # Everything else (408, 500, 502, 504, 52x, unconfirmed 503, unknown HTTP-200 error) -> uncertain billing
+    return False, False
+
+
+def _is_confirmed_pre_dispatch_error(err_obj: Any) -> bool:
+    """Backwards-compatible helper returning True iff err_obj is confirmed pre-dispatch non-billed."""
+    _, known_non_billed = _classify_error(503, err_obj)
+    return known_non_billed
+
+
+def build_initial_delta(static_ctx: dict[str, Any], dyn_state: dict[str, Any]) -> list[dict[str, Any]]:
+    sys_text = f"{RULES_TEXT}\n\nKITCHEN_SPEC_JSON:\n{canonical_json(static_ctx)}"
+    user_text = f"STATE_JSON:\n{canonical_json(dyn_state)}"
+    return [
+        {"role": "system", "content": sys_text},
+        {"role": "user", "content": user_text},
+    ]
+
+
+def build_followup_delta(
+    prev_asst_msg: dict[str, Any] | None,
+    prev_actions: list[dict[str, Any]],
+    dyn_state: dict[str, Any],
+) -> list[dict[str, Any]]:
+    delta: list[dict[str, Any]] = []
+    by_pid = {a["provider_call_id"]: a for a in prev_actions if a.get("provider_call_id")}
+    raw_tcs = (prev_asst_msg or {}).get("tool_calls") or []
+    aligned = len(prev_actions) == len(raw_tcs)
+    for idx, tc in enumerate(raw_tcs):
+        tc_id = tc.get("id")
+        if not tc_id:
+            continue
+        # Match positionally first when aligned & IDs agree (L6 fix for duplicate tool_call.id),
+        # otherwise match by provider_call_id.
+        act = None
+        if aligned and prev_actions[idx].get("provider_call_id") in (None, tc_id):
+            act = prev_actions[idx]
+        else:
+            act = by_pid.get(tc_id)
+            if act is None and not by_pid and idx < len(prev_actions):
+                act = prev_actions[idx]
+        if act is not None:
+            payload = {
+                "status": act["status"],
+                "reason_code": act.get("reason_code"),
+                "note": act.get("note"),
+            }
+        else:
+            payload = {"status": "cancelled", "reason_code": None, "note": "cancelled"}
+        delta.append({"role": "tool", "tool_call_id": tc_id, "content": canonical_json(payload)})
+    delta.append({"role": "user", "content": f"STATE_JSON:\n{canonical_json(dyn_state)}"})
+    return delta
 
 
 class OpenRouterToolAdapter(AgentAdapter):
@@ -236,12 +361,14 @@ class OpenRouterToolAdapter(AgentAdapter):
         timeout: int = DEFAULT_REQUEST_TIMEOUT_S,
         transport: Callable[[dict[str, Any], int], tuple[int, dict[str, Any]]] | None = None,
         max_pre_send_retries: int = 2,
+        retry_backoff_s: float = 1.0,
     ) -> None:
         self.spec = spec
         self._api_key = api_key
         self.timeout = timeout
         self._transport = transport
         self.max_pre_send_retries = max_pre_send_retries
+        self.retry_backoff_s = float(retry_backoff_s)
         self.cache_policy = _default_cache_policy(spec.model_id) if spec.cache_policy == "auto" else spec.cache_policy
 
     @property
@@ -282,12 +409,7 @@ class OpenRouterToolAdapter(AgentAdapter):
         return params
 
     def build_initial_delta(self, static_ctx: dict[str, Any], dyn_state: dict[str, Any]) -> list[dict[str, Any]]:
-        sys_text = f"{RULES_TEXT}\n\nKITCHEN_SPEC_JSON:\n{canonical_json(static_ctx)}"
-        user_text = f"STATE_JSON:\n{canonical_json(dyn_state)}"
-        return [
-            {"role": "system", "content": sys_text},
-            {"role": "user", "content": user_text},
-        ]
+        return build_initial_delta(static_ctx, dyn_state)
 
     def build_followup_delta(
         self,
@@ -295,28 +417,7 @@ class OpenRouterToolAdapter(AgentAdapter):
         prev_actions: list[dict[str, Any]],
         dyn_state: dict[str, Any],
     ) -> list[dict[str, Any]]:
-        delta: list[dict[str, Any]] = []
-        by_pid = {a["provider_call_id"]: a for a in prev_actions if a.get("provider_call_id")}
-        raw_tcs = (prev_asst_msg or {}).get("tool_calls") or []
-        for idx, tc in enumerate(raw_tcs):
-            tc_id = tc.get("id")
-            if not tc_id:
-                continue
-            # Prefer exact provider_call_id match; only fallback positionally if provider_call_ids weren't set
-            act = by_pid.get(tc_id)
-            if act is None and not by_pid and idx < len(prev_actions):
-                act = prev_actions[idx]
-            if act is not None:
-                payload = {
-                    "status": act["status"],
-                    "reason_code": act.get("reason_code"),
-                    "note": act.get("note"),
-                }
-            else:
-                payload = {"status": "cancelled", "reason_code": None, "note": "cancelled"}
-            delta.append({"role": "tool", "tool_call_id": tc_id, "content": canonical_json(payload)})
-        delta.append({"role": "user", "content": f"STATE_JSON:\n{canonical_json(dyn_state)}"})
-        return delta
+        return build_followup_delta(prev_asst_msg, prev_actions, dyn_state)
 
     def estimate_payload_reserve_usd(self, wire_body_bytes: bytes) -> float:
         est_in_tok = max(1000, len(wire_body_bytes) // 3)
@@ -330,6 +431,7 @@ class OpenRouterToolAdapter(AgentAdapter):
         http_body.pop("cache_policy", None)
         http_body["messages"] = wire_payload["messages"]
         http_body["tools"] = wire_payload["tools"]
+        http_body.setdefault("usage", {"include": True})
         body_bytes = canonical_json(http_body).encode("utf-8")
         req = urllib.request.Request(
             self.ENDPOINT,
@@ -360,6 +462,9 @@ class OpenRouterToolAdapter(AgentAdapter):
         release_attempt: Callable[[str | None, bool, str], None],
     ) -> AttemptOutcome:
         """Persist request_intent pre-send, perform H3/H4-compliant retries, persist model_response pre-exec."""
+        # C2 fix: fail fast before reserving spend or writing request_intent if API key is missing
+        if self._transport is None and not self._api_key:
+            self._api_key = load_openrouter_key()
         params = self.build_params()
         cand_messages = logical_messages + delta
         logical_payload = build_logical_request_payload(cand_messages, params, TOOL_SCHEMAS)
@@ -406,14 +511,11 @@ class OpenRouterToolAdapter(AgentAdapter):
             except urllib.error.HTTPError as exc:
                 latency_s = round(time.monotonic() - t0, 4)
                 recv_wall = round(time.time(), 6)
-                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                # H1 fix: read up to 64 KB for JSON parsing; truncate only for logs/errors
+                raw_err_body = exc.read(65536).decode("utf-8", errors="replace")
+                err_body = raw_err_body[:400]
                 code = int(exc.code)
-                # H3 & H4 strict classification:
-                # - 429 or confirmed pre-dispatch 503 -> safe non-billed retry
-                # - 400/401/402/403/404/422 -> non-retry non-billed
-                # - 408/500/502/504/52x and unconfirmed 503 -> non-retry UNCERTAIN BILLING
-                safe_retry = (code == 429) or (code == 503 and _is_confirmed_pre_dispatch_error(err_body))
-                known_non_billed = safe_retry or (code in (400, 401, 402, 403, 404, 422))
+                safe_retry, known_non_billed = _classify_error(code, raw_err_body)
                 uncertain = not known_non_billed
                 release_attempt(res_id, uncertain, f"HTTP {code}: {err_body}")
                 recorder.write_model_response(
@@ -440,11 +542,13 @@ class OpenRouterToolAdapter(AgentAdapter):
                 )
                 if safe_retry and attempt_idx < self.max_pre_send_retries:
                     last_err = ProviderError(f"HTTP {code}: {err_body}", code, uncertain_billing=False, reserved_usd=0.0)
+                    if self.retry_backoff_s > 0:
+                        time.sleep(self.retry_backoff_s * (2 ** attempt_idx))
                     continue
                 raise ProviderError(
                     f"HTTP {code}: {err_body}", code, uncertain_billing=uncertain, reserved_usd=reserve_usd if uncertain else 0.0
                 ) from exc
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
                 latency_s = round(time.monotonic() - t0, 4)
                 recv_wall = round(time.time(), 6)
                 pre_send = isinstance(exc, urllib.error.URLError) and isinstance(
@@ -476,15 +580,17 @@ class OpenRouterToolAdapter(AgentAdapter):
                 )
                 if pre_send and attempt_idx < self.max_pre_send_retries:
                     last_err = ProviderError(f"Pre-send transport error: {exc}", uncertain_billing=False, reserved_usd=0.0)
+                    if self.retry_backoff_s > 0:
+                        time.sleep(self.retry_backoff_s * (2 ** attempt_idx))
                     continue
                 raise ProviderError(
                     f"Transport/stream error: {exc}", uncertain_billing=uncertain, reserved_usd=reserve_usd if uncertain else 0.0
                 ) from exc
 
-            # Check truthy JSON error (H3 fix: ignore `"error": null`, treat upstream errors as uncertain unless confirmed pre-dispatch!)
+            # Check truthy JSON error (H1 & H3 fixes: ignore `"error": null`, reject upstream as uncertain)
             if isinstance(raw, dict) and raw.get("error"):
                 err_str = str(raw["error"])[:400]
-                known_non_billed = _is_confirmed_pre_dispatch_error(raw)
+                _, known_non_billed = _classify_error(http_status, raw)
                 uncertain = not known_non_billed
                 release_attempt(res_id, uncertain, f"Provider JSON error: {err_str}")
                 recorder.write_model_response(
@@ -514,8 +620,8 @@ class OpenRouterToolAdapter(AgentAdapter):
                 )
 
             choices = raw.get("choices") if isinstance(raw, dict) else None
-            if not choices:
-                release_attempt(res_id, True, "Empty choices in provider response")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                release_attempt(res_id, True, "Empty or malformed choices in provider response")
                 recorder.write_model_response(
                     turn=turn,
                     request_id=req_id,
@@ -523,7 +629,7 @@ class OpenRouterToolAdapter(AgentAdapter):
                     assistant_message_for_history=None,
                     batch=[],
                     http_status=http_status,
-                    error="Empty choices",
+                    error="Empty or malformed choices",
                     finish_reason=None,
                     turn_issue="empty_choices",
                     usage=empty_usage,
@@ -533,39 +639,40 @@ class OpenRouterToolAdapter(AgentAdapter):
                     uncertain_billing=True,
                     winning_attempt=False,
                 )
-                raise ProviderError("Empty choices in response", http_status, uncertain_billing=True, reserved_usd=reserve_usd)
+                raise ProviderError("Empty or malformed choices in response", http_status, uncertain_billing=True, reserved_usd=reserve_usd)
 
             choice = choices[0]
-            msg = choice.get("message") or {}
+            raw_msg = choice.get("message")
+            msg = raw_msg if isinstance(raw_msg, dict) else {}
             calls, asst_msg, parse_errors = _parse_assistant_message(msg)
-            usage_raw = raw.get("usage") or {}
-            in_tok = usage_raw.get("prompt_tokens")
-            out_tok = usage_raw.get("completion_tokens")
-            p_det = usage_raw.get("prompt_tokens_details") or {}
-            c_det = usage_raw.get("completion_tokens_details") or {}
-            cache_read = p_det.get("cached_tokens")
-            cache_write = p_det.get("cache_write_tokens")
-            reason_tok = c_det.get("reasoning_tokens")
+            usage_raw = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+            in_tok = _safe_nonneg_int(usage_raw.get("prompt_tokens"))
+            out_tok = _safe_nonneg_int(usage_raw.get("completion_tokens"))
+            p_det = usage_raw.get("prompt_tokens_details") if isinstance(usage_raw.get("prompt_tokens_details"), dict) else {}
+            c_det = usage_raw.get("completion_tokens_details") if isinstance(usage_raw.get("completion_tokens_details"), dict) else {}
+            cache_read = _safe_nonneg_int(p_det.get("cached_tokens"))
+            cache_write = _safe_nonneg_int(p_det.get("cache_write_tokens"))
+            reason_tok = _safe_nonneg_int(c_det.get("reasoning_tokens"))
 
             list_usd = (
-                (int(in_tok) * self.spec.input_price_per_m + int(out_tok) * self.spec.output_price_per_m) / 1e6
+                (in_tok * self.spec.input_price_per_m + out_tok * self.spec.output_price_per_m) / 1e6
                 if (in_tok is not None and out_tok is not None)
                 else None
             )
-            raw_cost = usage_raw.get("cost")
-            if raw_cost is not None:
-                reported_usd = float(raw_cost)
+            parsed_cost = _safe_nonneg_finite_float(usage_raw.get("cost"))
+            if parsed_cost is not None:
+                reported_usd = parsed_cost
                 cost_source = "provider"
             else:
                 reported_usd = None
                 cost_source = "missing"
 
             usage_obj = {
-                "input_tokens": int(in_tok) if in_tok is not None else None,
-                "output_tokens": int(out_tok) if out_tok is not None else None,
-                "reasoning_tokens": int(reason_tok) if reason_tok is not None else None,
-                "cache_read_tokens": int(cache_read) if cache_read is not None else None,
-                "cache_write_tokens": int(cache_write) if cache_write is not None else None,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "reasoning_tokens": reason_tok,
+                "cache_read_tokens": cache_read,
+                "cache_write_tokens": cache_write,
             }
             cost_obj = {
                 "reported_usd": reported_usd,
@@ -576,7 +683,11 @@ class OpenRouterToolAdapter(AgentAdapter):
             timing_obj = {"sent_wall": sent_wall, "received_wall": recv_wall, "latency_s": latency_s}
             served_by = {"model": raw.get("model") or self.spec.model_id, "provider": raw.get("provider")}
             batch_dicts = [
-                {"name": c.name, "arguments": dict(c.arguments), "provider_call_id": c.provider_call_id}
+                {
+                    "name": c.name,
+                    "arguments": dict(c.arguments) if isinstance(c.arguments, dict) else {"__raw__": c.arguments},
+                    "provider_call_id": c.provider_call_id,
+                }
                 for c in calls
             ]
             turn_issue = "; ".join(parse_errors) if parse_errors else ("empty_batch" if not calls else None)
@@ -616,6 +727,7 @@ class OpenRouterToolAdapter(AgentAdapter):
                 served_by=served_by,
                 uncertain_billing=False,
                 reservation_id=res_id,
+                reserved_usd=reserve_usd,
             )
 
         raise last_err or ProviderError("Exhausted pre-send retries", uncertain_billing=False, reserved_usd=0.0)

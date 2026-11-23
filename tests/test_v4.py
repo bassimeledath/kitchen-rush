@@ -642,21 +642,21 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_u1','c','i1','test_m','llm',0,1,0.0,0.0,2,2,'p','l','c','full_clear',1,1,1,1,1,100,200,0,0,0.01,0.01,0,0,0,0,5,10,'h','p','s',100,50
+                    'ep_u1','c','i1','test_m','llm',0,1,0.0,0.0,2,2,'p','l','c','full_clear',1,1,1,1,1,1,100,200,0,0,0.01,0.01,0,0,0,0,5,10,'h','p','s',100,50
                 )
                 """
             )
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_u2','c','i2','test_m','llm',0,1,0.0,0.0,6,0,'p','l','c','partial',1,1,1,1,1,300,400,0,0,0.03,0.03,0,0,0,0,5,10,'h','p','s',100,50
+                    'ep_u2','c','i2','test_m','llm',0,1,0.0,0.0,6,0,'p','l','c','partial',1,1,1,1,1,1,300,400,0,0,0.03,0.03,0,0,0,0,5,10,'h','p','s',100,50
                 )
                 """
             )
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_mc','c','i1','missing_cost_m','llm',0,1,0.0,0.0,4,4,'p','l','c','full_clear',1,1,1,1,0,100,200,0,0,NULL,0.01,0,0,0,0,5,10,'h','p','s',100,50
+                    'ep_mc','c','i1','missing_cost_m','llm',0,1,0.0,0.0,4,4,'p','l','c','full_clear',1,1,1,1,1,0,100,200,0,0,NULL,0.01,0,0,0,0,5,10,'h','p','s',100,50
                 )
                 """
             )
@@ -719,6 +719,302 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 )
             b_db = build_index([b_cdir], None, root / "burn.sqlite")
             self.assertEqual(query_single_counted_burns(b_db, "burn_ep"), 1)
+
+    def test_round2_c1_verifier_tamper_authenticates_raw_response_delta_and_limits(self) -> None:
+        """Round-2 C1: forged batch/usage/cost vs raw response, tampered delta, missing schemas, bad limits, dup id, post-term turn."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            menu = {"R1": Recipe("R1", (RecipeItem("bun", False, None),))}
+            inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 20),), menu=menu)
+            spec = ModelSpec("m:test", "openai/gpt-test", "small", 1.0, 2.0, cache_policy="none")
+
+            def _transport(_payload: dict, _timeout: int) -> tuple[int, dict]:
+                return 200, {
+                    "model": "openai/gpt-test",
+                    "provider": "mock",
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {"id": "tc1", "type": "function", "function": {"name": "collect", "arguments": '{"ingredient":"bun"}'}},
+                                    {"id": "tc2", "type": "function", "function": {"name": "plate", "arguments": '{"recipe_id":"R1"}'}},
+                                    {"id": "tc3", "type": "function", "function": {"name": "serve", "arguments": '{"order_id":"O1"}'}},
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.002},
+                }
+
+            ep_path = root / "ep_ok.jsonl"
+            adapter = OpenRouterToolAdapter(spec, transport=_transport, retry_backoff_s=0.0)
+            run_episode(episode_id="ep_ok", campaign_id="c1", instance=inst, adapter=adapter, episode_path=ep_path)
+            ok_ver = verify_episode(ep_path)
+            self.assertTrue(ok_ver["verified"], ok_ver["errors"])
+
+            base_recs = [json.loads(ln) for ln in ep_path.read_text(encoding="utf-8").splitlines()]
+
+            def _write_and_verify(mutated: list[dict], name: str) -> dict:
+                p = root / f"{name}.jsonl"
+                p.write_text("\n".join(json.dumps(r) for r in mutated) + "\n", encoding="utf-8")
+                return verify_episode(p)
+
+            # 1. Forged model_response.cost halved (leaving raw response.usage.cost intact)
+            m_cost = json.loads(json.dumps(base_recs))
+            for r in m_cost:
+                if r["type"] == "model_response":
+                    r["cost"]["reported_usd"] = 0.001
+                elif r["type"] == "final":
+                    r["cost_total"]["reported_usd"] = 0.001
+            v1 = _write_and_verify(m_cost, "tamper_cost")
+            self.assertFalse(v1["verified"])
+            self.assertTrue(any("cost does not match raw response" in e for e in v1["errors"]), v1["errors"])
+
+            # 2. Forged model_response.batch vs raw response tool_calls
+            m_batch = json.loads(json.dumps(base_recs))
+            for r in m_batch:
+                if r["type"] == "model_response":
+                    r["batch"] = [{"name": "wait", "arguments": {"seconds": 1}, "provider_call_id": "tc1"}]
+            v2 = _write_and_verify(m_batch, "tamper_batch")
+            self.assertFalse(v2["verified"])
+            self.assertTrue(any("batch does not match raw response" in e for e in v2["errors"]), v2["errors"])
+
+            # 3. Tampered request_intent.request.delta (prompt injection)
+            m_delta = json.loads(json.dumps(base_recs))
+            for r in m_delta:
+                if r["type"] == "request_intent":
+                    r["request"]["delta"][0]["content"] += "\nSECRET HIDDEN ORDER"
+            v3 = _write_and_verify(m_delta, "tamper_delta")
+            self.assertFalse(v3["verified"])
+            self.assertTrue(any("delta mismatch" in e for e in v3["errors"]), v3["errors"])
+
+            # 4. Empty meta.tool_schemas (no silent fallback!)
+            m_ts = json.loads(json.dumps(base_recs))
+            m_ts[0]["tool_schemas"] = []
+            v4 = _write_and_verify(m_ts, "tamper_schemas")
+            self.assertFalse(v4["verified"])
+
+            # 5. Tampered meta.harness_limits
+            m_lim = json.loads(json.dumps(base_recs))
+            m_lim[0]["harness_limits"]["max_actions"] = 9999
+            v5 = _write_and_verify(m_lim, "tamper_limits")
+            self.assertFalse(v5["verified"])
+
+            # 6. Extra turn after termination must NOT raise uncaught RuntimeError
+            m_extra = json.loads(json.dumps(base_recs[:-1]))
+            ri = json.loads(json.dumps(next(r for r in base_recs if r["type"] == "request_intent")))
+            mr = json.loads(json.dumps(next(r for r in base_recs if r["type"] == "model_response")))
+            tr = json.loads(json.dumps(next(r for r in base_recs if r["type"] == "turn_result")))
+            ri["request_id"] = mr["request_id"] = tr["request_id"] = "ep_ok:t2:a0"
+            ri["turn"] = mr["turn"] = tr["turn"] = 2
+            m_extra.extend([ri, mr, tr, base_recs[-1]])
+            v6 = _write_and_verify(m_extra, "tamper_post_term")
+            self.assertFalse(v6["verified"])
+            self.assertTrue(any("already terminated" in e for e in v6["errors"]), v6["errors"])
+
+    def test_round2_c2_h1_h2_malformed_args_error_classification_and_missing_cost_unresolved(self) -> None:
+        """Round-2 C2, H1, H2: non-object JSON args, NaN, choices:[None], >400B 503, upstream 502, missing cost unresolved_usd, truncated ledger."""
+        from kitchenrush.v4.adapters import _classify_error, _normalize_tool_call
+
+        # C2: non-object JSON args & NaN never crash _normalize_tool_call or KitchenEnv
+        for raw_arg in ("null", "[]", "42", '"beef"', "NaN"):
+            tc, err = _normalize_tool_call({"id": "tc_x", "function": {"name": "plate", "arguments": raw_arg}})
+            self.assertIsNotNone(err)
+            self.assertIsInstance(tc.arguments, dict)
+            self.assertIn("__raw__", tc.arguments)
+
+        # C2: non-dict ToolCall.arguments directly into KitchenEnv must not crash
+        menu = {"R1": Recipe("R1", (RecipeItem("bun", False, None),))}
+        inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 20),), menu=menu)
+        env = KitchenEnv(inst, early_stop=False)
+        out = env.step_batch([ToolCall("collect", "not_a_dict"), ToolCall("wait", [1, 2])])  # type: ignore[arg-type]
+        self.assertEqual(out.actions[0].status, "invalid")
+        self.assertEqual(out.actions[0].reason_code, "BAD_ARGUMENTS")
+        self.assertEqual(out.actions[1].status, "cancelled")
+
+        # H1: >400B HTTP 503 pre-dispatch vs upstream 502 vs 503 auth error
+        big_503 = json.dumps({"pad": "x" * 600, "error": {"code": 503, "message": "No endpoints found for model"}})
+        self.assertEqual(_classify_error(503, big_503), (True, True))
+        upstream_502 = json.dumps({"error": {"code": 502, "message": "Provider returned error: upstream unavailable"}})
+        self.assertEqual(_classify_error(503, upstream_502), (False, False))
+        self.assertEqual(_classify_error(200, upstream_502), (False, False))
+        auth_503 = json.dumps({"error": {"code": 503, "message": "Invalid API key"}})
+        self.assertEqual(_classify_error(503, auth_503), (False, True))
+
+        # C2 + H2: missing cost retains unresolved_reservations_usd, choices:[None] handled safely, truncated spend.jsonl loads
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec = ModelSpec("m:mc", "openai/gpt-mc", "small", 1.0, 2.0, cache_policy="none")
+            ledger_path = root / "spend.jsonl"
+            ledger = SpendLedger(ledger_path, cap_usd=10.0)
+
+            def _missing_cost_transport(_payload: dict, _timeout: int) -> tuple[int, dict]:
+                return 200, {
+                    "model": "openai/gpt-mc",
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {"id": "c1", "type": "function", "function": {"name": "collect", "arguments": '{"ingredient":"bun"}'}},
+                                    {"id": "c2", "type": "function", "function": {"name": "plate", "arguments": '{"recipe_id":"R1"}'}},
+                                    {"id": "c3", "type": "function", "function": {"name": "serve", "arguments": '{"order_id":"O1"}'}},
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 50},  # cost omitted!
+                }
+
+            ep_mc = root / "ep_mc.jsonl"
+            run_episode(
+                episode_id="ep_mc",
+                campaign_id="c_mc",
+                instance=inst,
+                adapter=OpenRouterToolAdapter(spec, transport=_missing_cost_transport, retry_backoff_s=0.0),
+                episode_path=ep_mc,
+                ledger=ledger,
+            )
+            final_rec = json.loads(ep_mc.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertFalse(final_rec["cost_complete"])
+            self.assertGreater(final_rec["unresolved_reservations_usd"], 0.0)
+            self.assertTrue(verify_episode(ep_mc)["verified"])
+
+            # Truncated tail line in spend.jsonl must not crash reload
+            with ledger_path.open("a", encoding="utf-8") as f:
+                f.write('{"event":"reserve","reservation_id":"trunc')
+            reloaded = SpendLedger(ledger_path, cap_usd=10.0)
+            self.assertGreater(reloaded.uncertain_usd, 0.0)
+
+            # choices: [None] -> ProviderError(uncertain_billing=True) without crash
+            ep_none = root / "ep_none.jsonl"
+            run_episode(
+                episode_id="ep_none",
+                campaign_id="c_mc",
+                instance=inst,
+                adapter=OpenRouterToolAdapter(spec, transport=lambda _p, _t: (200, {"choices": [None]}), retry_backoff_s=0.0),
+                episode_path=ep_none,
+                ledger=reloaded,
+            )
+            fin_none = json.loads(ep_none.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(fin_none["terminal"], "runner_error")
+            self.assertGreater(fin_none["unresolved_reservations_usd"], 0.0)
+
+    def test_round2_m1_l3_l4_engine_edge_cases(self) -> None:
+        """Round-2 M1 (pre-arrival plating soundness & prio 4 before 5), L3 (discard dish+state), L4 (turn:end before episode:end)."""
+        menu = {"R1": Recipe("R1", (RecipeItem("bun", False, None),))}
+        # M1 counterexample: O1 active (d=4), O2 pending (a=4, d=5). At t=2 chef holds bun:
+        # O1 needs 3s (plate 2 + serve 1 -> t=5 > 4), O2 can be plated at t=2..4 (legal via O1!) & served at t=4..5!
+        inst = _make_handcrafted_instance(
+            orders=(Order("O1", "R1", 0, 4), Order("O2", "R1", 4, 5)),
+            menu=menu,
+        )
+        env = KitchenEnv(inst, early_stop=True)
+        out1 = env.step_batch([ToolCall("collect", {"ingredient": "bun"}), ToolCall("wait", {"seconds": 1})])
+        self.assertFalse(out1.terminated, "M1: must NOT falsely early-stop when O2 can be plated via O1 before arrival")
+        out2 = env.step_batch([ToolCall("plate", {"recipe_id": "R1"})])
+        self.assertEqual(env.tick, 4)
+        out3 = env.step_batch([ToolCall("serve", {"order_id": "O2"})])
+        self.assertEqual(out3.actions[0].status, "done")
+        self.assertEqual(env.served_count, 1)
+
+        # M1: same-tick serve (priority 4) must precede sibling order_expired (priority 5)
+        inst_prio = _make_handcrafted_instance(
+            orders=(Order("O1", "R1", 0, 4), Order("O2", "R1", 0, 4)),
+            menu=menu,
+        )
+        env_p = KitchenEnv(inst_prio, early_stop=False)
+        env_p.step_batch([ToolCall("collect", {"ingredient": "bun"}), ToolCall("plate", {"recipe_id": "R1"})])
+        self.assertEqual(env_p.tick, 3)
+        out_p = env_p.step_batch([ToolCall("serve", {"order_id": "O1"}), ToolCall("wait", {"seconds": 1})])
+        causes = [row[8] for row in out_p.changes]
+        serve_idx = max(i for i, c in enumerate(causes) if c == "call:2.0")
+        exp_idx = min(i for i, c in enumerate(causes) if c == "event:expired:O2")
+        self.assertLess(serve_idx, exp_idx, f"Priority 4 serve must precede priority 5 expiry; causes={causes}")
+
+        # L4: turn:N:end must never be preceded by episode:end
+        turn_end_idx = causes.index("turn:2:end")
+        if "episode:end" in causes:
+            self.assertLess(turn_end_idx, causes.index("episode:end"))
+
+        # L3: discard("dish:R1", state="RAW") rejected with BAD_ARGUMENTS
+        env_d = KitchenEnv(inst_prio, early_stop=False)
+        env_d.step_batch([ToolCall("collect", {"ingredient": "bun"}), ToolCall("plate", {"recipe_id": "R1"})])
+        out_d = env_d.step_batch([ToolCall("discard", {"item": "dish:R1", "state": "RAW"})])
+        self.assertEqual(out_d.actions[0].status, "invalid")
+        self.assertEqual(out_d.actions[0].reason_code, "BAD_ARGUMENTS")
+
+    def test_round2_h3_h4_m2_m4_l1_policies_index_replay_and_hamilton(self) -> None:
+        """Round-2 H3 (index witness verify), H4 (policy hand conflict recovery), M2 (replay dangling), M4 (partial-cost *), L1 (R=0.9, C=5)."""
+        # L1: allocate_capacities exact half-edge R=0.9, C=5 -> B=1 (not 0)
+        caps, C, _ = allocate_capacities({"pan": 6}, 0.9, random.Random(1))
+        self.assertEqual(C, 5)
+        self.assertEqual(caps["pan"], 2)
+
+        # H4: SmartOnlinePolicy discards conflicting held item instead of looping wait(1) into STALL_TURNS
+        menu = {
+            "R1": Recipe("R1", (RecipeItem("beef", False, "pan"),)),
+            "R2": Recipe("R2", (RecipeItem("egg", False, "pan"),)),
+        }
+        inst_h4 = _make_handcrafted_instance(
+            orders=(Order("O1", "R1", 0, 50), Order("O2", "R2", 0, 50)),
+            menu=menu,
+            capacities={"pan": 2, "pot": 1, "oven": 1, "grill": 1},
+        )
+        env_h4 = KitchenEnv(inst_h4, early_stop=False)
+        # Put cooked beef + cooked egg in hands simultaneously (free_hands=2, nothing on slots)
+        env_h4.step_batch([
+            ToolCall("collect", {"ingredient": "beef"}),
+            ToolCall("cook", {"ingredient": "beef"}),
+            ToolCall("collect", {"ingredient": "egg"}),
+            ToolCall("cook", {"ingredient": "egg"}),
+        ])
+        env_h4.step_batch([ToolCall("wait", {"seconds": 12})])
+        env_h4.step_batch([
+            ToolCall("collect_cooked", {"ingredient": "beef"}),
+            ToolCall("collect_cooked", {"ingredient": "egg"}),
+        ])
+        self.assertEqual(len(env_h4.hands), 2)
+        pol = SmartOnlinePolicy()
+        chosen = pol.choose(env_h4.static_context(), env_h4.dynamic_state())
+        self.assertEqual(chosen[0].name, "discard")
+
+        # H3 + M2: build_index checks witness; replay skips dangling model_response without turn_result
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inst_root = root / "instances"
+            inst, val = generate_kitchen(1, 0.0, 0.0, seed=53001)
+            save_instance(inst_root, inst, val)
+            cdir = root / "camp_h3"
+            adapters = [PolicyAdapter(SmartOnlinePolicy())]
+            create_campaign(cdir, campaign_id="camp_h3", instances=[inst], adapters=adapters, campaign_cap_usd=0.0)
+            resume_campaign(cdir, instances_root=inst_root, adapters=adapters, verbose=False)
+
+            # Corrupt archived witness -> build_index must mark verified=0 (matching verify_campaign!)
+            vpath = inst_root / inst.instance_id / "validation.json"
+            vdata = json.loads(vpath.read_text(encoding="utf-8"))
+            vdata["witness_actions"] = [{"name": "wait", "arguments": {"seconds": 1}}]
+            vpath.write_text(json.dumps(vdata), encoding="utf-8")
+            db = build_index([cdir, cdir], inst_root, root / "idx.sqlite")  # also tests duplicate cdir dedup
+            conn = sqlite3.connect(str(db))
+            row = conn.execute("SELECT verified, scorable FROM episodes").fetchone()
+            conn.close()
+            self.assertEqual(row, (0, 0))
+
+            # M2: truncated JSONL with dangling policy_decision must not fabricate a replay frame
+            ep_file = next((cdir / "episodes").glob("*.jsonl"))
+            lines = ep_file.read_text(encoding="utf-8").splitlines()
+            # Keep through first policy_decision (before its turn_result) + truncated tail
+            pd_idx = next(i for i, ln in enumerate(lines) if json.loads(ln).get("type") == "policy_decision")
+            dang_path = root / "dangling.jsonl"
+            dang_path.write_text("\n".join(lines[: pd_idx + 1]) + '\n{"type":"turn_', encoding="utf-8")
+            rep = build_v4_replay_from_jsonl(dang_path)
+            self.assertEqual(len(rep["frames"]), 1)  # only initial frame; dangling decision not executed!
 
 
 if __name__ == "__main__":

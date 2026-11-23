@@ -88,7 +88,7 @@ def allocate_capacities(
     caps = {app: 1 for app in APPLIANCES}
     if C == 0:
         return caps, 0, 0.0
-    B = int(math.floor((1.0 - R) * C + 0.5))
+    B = int(math.floor(round((1.0 - R) * C, 9) + 0.5))
     B = max(0, min(C, B))
 
     weights = {app: peaks[app] - 1 for app in sorted(peaks) if peaks[app] > 1}
@@ -161,6 +161,7 @@ def calibrate_candidate(
         objective="makespan",
         time_limit_s=time_limit_s,
         horizon=horizon,
+        allow_speculative=allow_speculative_preparation,
     )
     solver_runs.append(run_T)
     if run_T.status != "OPTIMAL" or run_T.objective is None:
@@ -176,6 +177,7 @@ def calibrate_candidate(
         b_ticks=b_ticks,
         time_limit_s=time_limit_s,
         horizon=horizon,
+        allow_speculative=allow_speculative_preparation,
     )
     solver_runs.append(run_h)
     if run_h.status != "OPTIMAL" or run_h.objective is None or run_h.makespan is None:
@@ -229,6 +231,7 @@ def calibrate_candidate(
             objective="makespan",
             time_limit_s=time_limit_s,
             horizon=horizon,
+            allow_speculative=allow_speculative_preparation,
         )
         run_h0 = solve_parallel_cpsat(
             list(draft_orders),
@@ -240,6 +243,7 @@ def calibrate_candidate(
             b_ticks=b_ticks0,
             time_limit_s=time_limit_s,
             horizon=horizon,
+            allow_speculative=allow_speculative_preparation,
         )
         solver_runs.extend([run_T0, run_h0])
         if run_T0.status != "OPTIMAL" or run_h0.status != "OPTIMAL" or run_T0.objective is None or run_h0.objective is None:

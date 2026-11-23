@@ -6,18 +6,28 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .adapters import (
+    _parse_assistant_message,
+    _safe_nonneg_finite_float,
+    _safe_nonneg_int,
+    build_followup_delta,
+    build_initial_delta,
+)
 from .env import KitchenEnv, apply_changes_to_flat_state
 from .exact_solver import replay_verify_witness
 from .generator import load_instance
 from .record import apply_cache_policy, build_logical_request_payload
 from .schema import (
     LOG_SCHEMA,
+    MAX_ACTIONS,
+    MAX_TURNS,
     RULES_TEXT_SHA256,
-    TOOL_SCHEMAS,
+    STALL_TURNS,
     TOOL_SCHEMAS_SHA256,
     KitchenInstance,
     ToolCall,
     file_sha256,
+    frozen_physics_dict,
     semantic_sha256,
     state_at_tick_sha256,
 )
@@ -43,6 +53,7 @@ def verify_episode(
     instances_root: Path | None = None,
     manifest: dict[str, Any] | None = None,
     verify_witness: bool = True,
+    witness_cache: dict[str, tuple[bool, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Independently verify an append-only kr-log-v4.2 episode JSONL file (hardened against C2 loopholes)."""
     errors: list[str] = []
@@ -111,9 +122,10 @@ def verify_episode(
             instances_root=instances_root,
             manifest=manifest,
             verify_witness=verify_witness,
+            witness_cache=witness_cache,
             checks=checks,
         )
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
         return {
             "episode_path": str(episode_path),
             "episode_file_sha256": ep_file_hash,
@@ -133,6 +145,7 @@ def _verify_parsed_records(
     instances_root: Path | None,
     manifest: dict[str, Any] | None,
     verify_witness: bool,
+    witness_cache: dict[str, tuple[bool, str | None]] | None,
     checks: dict[str, bool],
 ) -> dict[str, Any]:
     errors: list[str] = []
@@ -154,14 +167,26 @@ def _verify_parsed_records(
     adapter_type = meta.get("adapter_type")
     if adapter_type not in ("llm", "policy"):
         errors.append(f"Invalid adapter_type {adapter_type!r}")
-    recorded_tool_schemas = meta.get("tool_schemas") or TOOL_SCHEMAS
-    if meta.get("tool_schemas_sha256") != TOOL_SCHEMAS_SHA256 or semantic_sha256(recorded_tool_schemas) != TOOL_SCHEMAS_SHA256:
-        errors.append("meta tool_schemas_sha256 mismatch with canonical v4 TOOL_SCHEMAS")
+    # C1 fix: never substitute canonical TOOL_SCHEMAS when meta.tool_schemas is missing/empty
+    recorded_tool_schemas = meta.get("tool_schemas")
+    if (
+        not isinstance(recorded_tool_schemas, list)
+        or not recorded_tool_schemas
+        or meta.get("tool_schemas_sha256") != TOOL_SCHEMAS_SHA256
+        or semantic_sha256(recorded_tool_schemas) != TOOL_SCHEMAS_SHA256
+    ):
+        errors.append("meta tool_schemas or tool_schemas_sha256 mismatch with canonical v4 TOOL_SCHEMAS")
     if meta.get("rules_text_sha256") != RULES_TEXT_SHA256:
         errors.append("meta rules_text_sha256 mismatch with canonical v4 RULES_TEXT")
 
+    frozen_phys = frozen_physics_dict()
+    if meta.get("physics") != frozen_phys:
+        errors.append("meta physics mismatch with frozen v4 physics")
+
     # 1. Instance identity & stored kitchen/validation check (C2: require validation.json when instances_root passed)
     instance = KitchenInstance.from_dict(kref["kitchen"])
+    if instance.physics != frozen_phys:
+        errors.append("instance physics mismatch with frozen v4 physics")
     if instance.full_sha256 != kref.get("instance_full_sha256") or instance.instance_id != kref.get("instance_id"):
         errors.append("Embedded kitchen_ref hash mismatch")
     if meta.get("instance_full_sha256") != instance.full_sha256 or meta.get("instance_id") != instance.instance_id:
@@ -183,23 +208,50 @@ def _verify_parsed_records(
 
     checks["instance_identity"] = len(errors) == 0
 
-    # 2. Witness replay check
+    # 2. Witness replay check (memoized via witness_cache when provided: H3 fix)
     if verify_witness and validation_sidecar is not None:
-        w_acts = [ToolCall(a["name"], dict(a["arguments"])) for a in validation_sidecar.get("witness_actions", [])]
-        w_rep = replay_verify_witness(instance, w_acts)
-        checks["witness_replay"] = bool(w_rep["ok"])
-        if not w_rep["ok"]:
-            errors.append(f"Archived witness failed replay: {w_rep['reason']}")
+        cached = witness_cache.get(instance.instance_id) if witness_cache is not None else None
+        if cached is not None:
+            w_ok, w_reason = cached
+        else:
+            w_acts = [ToolCall(a["name"], dict(a["arguments"])) for a in validation_sidecar.get("witness_actions", [])]
+            w_rep = replay_verify_witness(instance, w_acts)
+            w_ok = bool(w_rep["ok"])
+            w_reason = w_rep.get("reason")
+            if witness_cache is not None:
+                witness_cache[instance.instance_id] = (w_ok, w_reason)
+        checks["witness_replay"] = w_ok
+        if not w_ok:
+            errors.append(f"Archived witness failed replay: {w_reason}")
 
-    # 3. Engine replay, exact change-row comparison, observation & request hash verification
-    harness = meta.get("harness_limits") or {}
+    # 3. Validate harness_limits (C1 fix) & instantiate KitchenEnv
+    harness = meta.get("harness_limits")
+    expected_limits = {
+        "max_actions": MAX_ACTIONS,
+        "max_turns": MAX_TURNS,
+        "stall_turns": STALL_TURNS,
+        "early_stop": True,
+    }
+    if manifest is not None and isinstance(manifest.get("harness_limits"), dict):
+        if harness != manifest["harness_limits"]:
+            errors.append(f"meta harness_limits {harness!r} != manifest harness_limits {manifest['harness_limits']!r}")
+    if not isinstance(harness, dict) or (
+        harness.get("max_actions") != expected_limits["max_actions"]
+        or harness.get("max_turns") != expected_limits["max_turns"]
+        or harness.get("stall_turns") != expected_limits["stall_turns"]
+        or not isinstance(harness.get("early_stop"), bool)
+    ):
+        errors.append(f"meta harness_limits {harness!r} violates frozen v4 limits {expected_limits!r}")
+    harness_safe = harness if isinstance(harness, dict) else expected_limits
     env = KitchenEnv(
         instance,
-        early_stop=bool(harness.get("early_stop", True)),
-        max_actions=int(harness.get("max_actions", 160)),
-        max_turns=int(harness.get("max_turns", 160)),
-        stall_turns=int(harness.get("stall_turns", 12)),
+        early_stop=bool(harness_safe.get("early_stop", True)),
+        max_actions=int(harness_safe.get("max_actions", MAX_ACTIONS)),
+        max_turns=int(harness_safe.get("max_turns", MAX_TURNS)),
+        stall_turns=int(harness_safe.get("stall_turns", STALL_TURNS)),
     )
+    static_ctx = env.static_context()
+    model_meta = meta.get("model_meta") if isinstance(meta.get("model_meta"), dict) else {}
 
     if init.get("tick") != 0 or init.get("state_at_tick_sha256") != env.initial_state_hash:
         errors.append("initial_state hash mismatch")
@@ -219,6 +271,8 @@ def _verify_parsed_records(
         errors.append(f"t0 change rows mismatch: recorded={len(t0_recorded)} vs replayed={len(env.t0_changes)}")
 
     logical_messages: list[dict[str, Any]] = []
+    prev_asst_msg: dict[str, Any] | None = None
+    prev_actions: list[dict[str, Any]] = []
     prev_expected_tool_call_ids: list[str] = []
     intents_by_id: dict[str, dict[str, Any]] = {}
     responses_by_id: dict[str, dict[str, Any]] = {}
@@ -263,8 +317,13 @@ def _verify_parsed_records(
             if pending_turn_decision is not None:
                 errors.append(f"New request_intent {rec.get('request_id')} while prior winning response had no turn_result")
             req_id = rec["request_id"]
+            if req_id in intents_by_id:
+                errors.append(f"Duplicate request_intent request_id {req_id!r}")
+                continue
             turn_n = int(rec["turn"])
             intents_by_id[req_id] = rec
+            if turn_n != env.turn_count + 1:
+                errors.append(f"request_intent {req_id} turn={turn_n} != expected {env.turn_count + 1}")
             if rec.get("tick") != env.tick or rec.get("state_at_tick_sha256") != env.state_hash():
                 errors.append(f"request_intent {req_id} tick/state hash mismatch")
             obs = env.dynamic_state()
@@ -278,6 +337,15 @@ def _verify_parsed_records(
                 errors.append(f"request_intent {req_id} tool_schemas_sha256 mismatch")
 
             delta = list(req_obj.get("delta") or [])
+            # C1 fix: authenticate exact prompt/observation/tool-reply delta (blocks prompt/hidden-order injection)
+            expected_delta = (
+                build_initial_delta(static_ctx, obs)
+                if turn_n == 1
+                else build_followup_delta(prev_asst_msg, prev_actions, obs)
+            )
+            if delta != expected_delta:
+                errors.append(f"request_intent {req_id} delta mismatch with expected observation/tool-reply messages")
+
             # M1 tool_call_id pairing check: every retained tool_call_id from prev turn must have a role="tool" reply
             if prev_expected_tool_call_ids:
                 replied_ids = [m.get("tool_call_id") for m in delta if m.get("role") == "tool"]
@@ -287,6 +355,11 @@ def _verify_parsed_records(
 
             cand_messages = logical_messages + delta
             params = dict(req_obj.get("params") or {})
+            if model_meta.get("model_id") is not None and params.get("model") != model_meta.get("model_id"):
+                errors.append(f"request_intent {req_id} params.model mismatch with meta.model_meta.model_id")
+            if model_meta.get("cache_policy") is not None and params.get("cache_policy") != model_meta.get("cache_policy"):
+                errors.append(f"request_intent {req_id} params.cache_policy mismatch with meta.model_meta.cache_policy")
+
             logical_payload = build_logical_request_payload(cand_messages, params, recorded_tool_schemas)
             calc_full = semantic_sha256(logical_payload)
             if calc_full != req_obj.get("full_sha256"):
@@ -311,24 +384,85 @@ def _verify_parsed_records(
                 errors.append("model_response record forbidden in policy episode")
                 continue
             req_id = rec["request_id"]
+            if req_id in responses_by_id:
+                errors.append(f"Duplicate model_response request_id {req_id!r}")
+                continue
             responses_by_id[req_id] = rec
-            if req_id not in intents_by_id:
+            intent = intents_by_id.get(req_id)
+            if intent is None:
                 errors.append(f"model_response {req_id} has no prior request_intent")
+            elif int(rec["turn"]) != int(intent["turn"]) or int(rec["turn"]) != env.turn_count + 1:
+                errors.append(f"model_response {req_id} turn mismatch with intent/env")
             if rec.get("uncertain_billing"):
                 any_uncertain_billing = True
             usage = rec.get("usage") or {}
             cost = rec.get("cost") or {}
-            if rec.get("finish_reason") == "length":
-                truncated_turns += 1
             if rec.get("winning_attempt"):
+                if rec.get("finish_reason") == "length":
+                    truncated_turns += 1
                 if pending_turn_decision is not None:
                     errors.append(f"Winning model_response {req_id} arrived before prior turn_result")
+
+                # C1 fix: authenticate batch, assistant_message_for_history, finish_reason, usage, cost against raw response!
+                raw_resp = rec.get("response")
+                raw_choices = raw_resp.get("choices") if isinstance(raw_resp, dict) else None
+                if not isinstance(raw_resp, dict) or not isinstance(raw_choices, list) or not raw_choices or not isinstance(raw_choices[0], dict):
+                    errors.append(f"Winning model_response {req_id} missing valid raw response.choices[0]")
+                else:
+                    choice0 = raw_choices[0]
+                    raw_msg0 = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+                    exp_calls, exp_asst_msg, _ = _parse_assistant_message(raw_msg0)
+                    exp_batch = [
+                        {
+                            "name": c.name,
+                            "arguments": dict(c.arguments) if isinstance(c.arguments, dict) else {"__raw__": c.arguments},
+                            "provider_call_id": c.provider_call_id,
+                        }
+                        for c in exp_calls
+                    ]
+                    if rec.get("batch") != exp_batch:
+                        errors.append(f"Winning model_response {req_id} batch does not match raw response tool_calls")
+                    if rec.get("assistant_message_for_history") != exp_asst_msg:
+                        errors.append(f"Winning model_response {req_id} assistant_message_for_history does not match raw response")
+                    if rec.get("finish_reason") != choice0.get("finish_reason"):
+                        errors.append(f"Winning model_response {req_id} finish_reason does not match raw response")
+
+                    usage_raw = raw_resp.get("usage") if isinstance(raw_resp.get("usage"), dict) else {}
+                    p_det = usage_raw.get("prompt_tokens_details") if isinstance(usage_raw.get("prompt_tokens_details"), dict) else {}
+                    c_det = usage_raw.get("completion_tokens_details") if isinstance(usage_raw.get("completion_tokens_details"), dict) else {}
+                    exp_in = _safe_nonneg_int(usage_raw.get("prompt_tokens"))
+                    exp_out = _safe_nonneg_int(usage_raw.get("completion_tokens"))
+                    exp_usage = {
+                        "input_tokens": exp_in,
+                        "output_tokens": exp_out,
+                        "reasoning_tokens": _safe_nonneg_int(c_det.get("reasoning_tokens")),
+                        "cache_read_tokens": _safe_nonneg_int(p_det.get("cached_tokens")),
+                        "cache_write_tokens": _safe_nonneg_int(p_det.get("cache_write_tokens")),
+                    }
+                    if usage != exp_usage:
+                        errors.append(f"Winning model_response {req_id} usage does not match raw response.usage")
+
+                    exp_cost_val = _safe_nonneg_finite_float(usage_raw.get("cost"))
+                    exp_csrc = "provider" if exp_cost_val is not None else "missing"
+                    if cost.get("cost_source") != exp_csrc or not _float_close(cost.get("reported_usd"), exp_cost_val):
+                        errors.append(f"Winning model_response {req_id} cost does not match raw response.usage.cost")
+                    in_ppm = model_meta.get("input_price_per_m")
+                    out_ppm = model_meta.get("output_price_per_m")
+                    if in_ppm is not None and out_ppm is not None:
+                        exp_list_usd = (
+                            round((exp_in * float(in_ppm) + exp_out * float(out_ppm)) / 1e6, 8)
+                            if (exp_in is not None and exp_out is not None)
+                            else None
+                        )
+                        if not _float_close(cost.get("list_usd"), exp_list_usd):
+                            errors.append(f"Winning model_response {req_id} list_usd does not match raw response tokens")
+
                 if not rec.get("batch"):
                     empty_turns += 1
-                intent = intents_by_id.get(req_id)
                 if intent is not None:
                     logical_messages.extend(list(intent["request"].get("delta") or []))
                 asst_msg = rec.get("assistant_message_for_history")
+                prev_asst_msg = asst_msg
                 if asst_msg is not None:
                     logical_messages.append(asst_msg)
                     prev_expected_tool_call_ids = [
@@ -389,15 +523,29 @@ def _verify_parsed_records(
                 continue
             if rec.get("request_id") != pending_turn_decision.get("request_id"):
                 errors.append(f"turn_result request_id {rec.get('request_id')} != decision {pending_turn_decision.get('request_id')}")
+            if env.terminated:
+                errors.append(f"turn_result {rec.get('request_id')} appeared after episode already terminated")
+                pending_turn_decision = None
+                pending_turn_changes = []
+                continue
             batch_calls = [
                 ToolCall(
                     name=c["name"],
-                    arguments=dict(c.get("arguments") or {}),
+                    arguments=dict(c.get("arguments") or {}) if isinstance(c.get("arguments"), dict) else {"__raw__": c.get("arguments")},
                     provider_call_id=c.get("provider_call_id"),
                 )
                 for c in (pending_turn_decision.get("batch") or [])
             ]
             out = env.step_batch(batch_calls)
+            prev_actions = [
+                {
+                    "provider_call_id": a.provider_call_id,
+                    "status": a.status,
+                    "reason_code": a.reason_code,
+                    "note": a.note,
+                }
+                for a in out.actions
+            ]
             replayed_changes_all.extend(out.changes)
             if pending_turn_changes != out.changes:
                 errors.append(
@@ -519,8 +667,19 @@ def _verify_parsed_records(
             else:
                 if ct.get("reported_usd") is not None:
                     errors.append("final reported_usd must be null when cost_complete is False")
-            if not _float_close(ct.get("list_usd"), total_list_usd):
-                errors.append(f"final list_usd={ct.get('list_usd')} != summed {total_list_usd}")
+            if expected_usage_complete:
+                if not _float_close(ct.get("list_usd"), total_list_usd):
+                    errors.append(f"final list_usd={ct.get('list_usd')} != summed {total_list_usd}")
+            else:
+                if ct.get("list_usd") is not None:
+                    errors.append("final list_usd must be null when usage_complete is False")
+        else:
+            # Policy episodes must never claim API usage or cost completeness (C1 fix)
+            if final_rec.get("usage_complete") is not False or final_rec.get("cost_complete") is not False:
+                errors.append("policy episode final record must have usage_complete=False and cost_complete=False")
+            ct = final_rec.get("cost_total") or {}
+            if ct.get("reported_usd") is not None or ct.get("list_usd") is not None:
+                errors.append("policy episode final cost_total must be null")
 
     # 7. Optional manifest eligibility check
     precommitted_primary = True

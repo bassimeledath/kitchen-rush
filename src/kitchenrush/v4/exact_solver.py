@@ -99,6 +99,7 @@ def solve_parallel_cpsat(
     num_workers: int = 8,
     solver_seed: int = 42,
     fungible: bool = True,
+    allow_speculative: bool = False,
 ) -> SolverRunRecord:
     """Exact CP-SAT formulation mirroring KitchenEnv (1 tick = 1 s) to the tick."""
     _require_ortools()
@@ -139,8 +140,11 @@ def solve_parallel_cpsat(
         chef_ivs.append(model.NewFixedSizeIntervalVar(start[i], nd.dur, f"c_{i}"))
     model.AddNoOverlap(chef_ivs)
 
-    # Exact fungible arrival bounds grouped by (ingredient, op) (M2 fix: handles RAW vs CHOPPED tomato/lettuce!)
-    if not fungible or len(orders) == 1:
+    # Exact fungible arrival bounds grouped by (ingredient, op) (M2 & M3 fixes)
+    if allow_speculative:
+        for oi, o in enumerate(orders):
+            model.Add(start[ord_n[oi]["serve"]] >= o.arrival_tick)
+    elif not fungible or len(orders) == 1:
         for oi, o in enumerate(orders):
             for ji, _ in enumerate(menu[o.recipe_id].ingredients):
                 model.Add(start[item_n[(oi, ji)]["collect"]] >= o.arrival_tick)

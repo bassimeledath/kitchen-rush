@@ -439,8 +439,9 @@ class KitchenEnv:
         changes_out: list[list[Any]],
         *,
         exempt_serve_order: str | None = None,
+        max_priority_at_target: int = 5,
     ) -> list[str]:
-        """Process all world events <= min(target_tick, horizon_tick) in exact priority order (H1 fix)."""
+        """Process all world events <= min(target_tick, horizon_tick) in exact priority order (H1 & M1 fixes)."""
         clamped_target = min(int(target_tick), self.instance.horizon_tick)
         interrupts: list[str] = []
         while True:
@@ -449,16 +450,20 @@ class KitchenEnv:
             # 1: arrived, 2: ready, 3: burned, (4: serve handled by caller), 5: expired
             for oid, os_ in self.orders.items():
                 if os_.status == "PENDING" and os_.order.arrival_tick <= clamped_target:
-                    cands.append((os_.order.arrival_tick, 1, oid, "order_arrived"))
+                    if os_.order.arrival_tick < clamped_target or 1 <= max_priority_at_target:
+                        cands.append((os_.order.arrival_tick, 1, oid, "order_arrived"))
                 if os_.status == "ACTIVE" and os_.order.deadline_tick <= clamped_target:
                     if exempt_serve_order == oid and os_.order.deadline_tick == clamped_target:
                         continue
-                    cands.append((os_.order.deadline_tick, 5, oid, "order_expired"))
+                    if os_.order.deadline_tick < clamped_target or 5 <= max_priority_at_target:
+                        cands.append((os_.order.deadline_tick, 5, oid, "order_expired"))
             for sid, sl in self.slots.items():
                 if sl.status == "COOKING" and sl.ready_tick is not None and sl.ready_tick <= clamped_target:
-                    cands.append((sl.ready_tick, 2, sid, "ready"))
+                    if sl.ready_tick < clamped_target or 2 <= max_priority_at_target:
+                        cands.append((sl.ready_tick, 2, sid, "ready"))
                 if sl.status in ("COOKING", "READY") and sl.burn_tick is not None and sl.burn_tick <= clamped_target:
-                    cands.append((sl.burn_tick, 3, sid, "burned"))
+                    if sl.burn_tick < clamped_target or 3 <= max_priority_at_target:
+                        cands.append((sl.burn_tick, 3, sid, "burned"))
 
             if not cands:
                 break
@@ -576,9 +581,9 @@ class KitchenEnv:
         if any(h in self.dishes and self.dishes[h].recipe_id == order.recipe_id for h in self.hands):
             return base_t + DUR_SHORT
 
-        # Ingredient prep could start as early as self.tick if another active order shares the ingredient
-        # (under fungible gating), while plate + serve cannot start before base_t = max(self.tick, arrival).
-        max_ready_tick = base_t
+        # Ingredient prep (and potentially plating via an active same-recipe order or speculative mode)
+        # can start as early as self.tick; only serve cannot start before base_t = max(self.tick, arrival) (M1 fix).
+        max_ready_tick = self.tick
         for it in rec.ingredients:
             # Already held in final target state? Ready right now (self.tick)
             if any(h in self.items and self.items[h].ingredient == it.ingredient and self.items[h].state == it.target_state for h in self.hands):
@@ -606,7 +611,7 @@ class KitchenEnv:
                     ready_t = self.tick + DUR_SHORT
             if ready_t > max_ready_tick:
                 max_ready_tick = ready_t
-        return max(base_t, max_ready_tick) + DUR_LONG + DUR_SHORT  # plate + serve
+        return max(base_t, max_ready_tick + DUR_LONG) + DUR_SHORT  # plate (may precede arrival) + serve
 
     def _is_provably_impossible(self) -> bool:
         remaining = [os_ for os_ in self.orders.values() if os_.status in ("ACTIVE", "PENDING")]
@@ -617,7 +622,13 @@ class KitchenEnv:
                 return False
         return True
 
-    def _check_terminal(self, changes_out: list[list[Any]], *, end_of_turn: bool = False) -> bool:
+    def _check_terminal(
+        self,
+        changes_out: list[list[Any]],
+        *,
+        end_of_turn: bool = False,
+        emit_diff: bool = True,
+    ) -> bool:
         if self.terminated:
             return True
         all_resolved = all(os_.status in ("SERVED", "EXPIRED") for os_ in self.orders.values())
@@ -639,7 +650,8 @@ class KitchenEnv:
         if self.terminated:
             self.chef_activity = "idle"
             self.chef_activity_call = None
-            self._emit_diff("episode:end", changes_out)
+            if emit_diff:
+                self._emit_diff("episode:end", changes_out)
         return self.terminated
 
     # ------------------------------------------------------------------
@@ -677,7 +689,7 @@ class KitchenEnv:
                 call_id=call_id,
                 provider_call_id=call.provider_call_id,
                 name=call.name,
-                arguments=dict(call.arguments),
+                arguments=dict(call.arguments) if isinstance(call.arguments, dict) else {"__raw__": call.arguments},
                 status="invalid",
                 reason_code=reason_code,
                 note=note,
@@ -779,9 +791,11 @@ class KitchenEnv:
             self.chef_activity_call = call_id
             self._emit_diff(call_id, changes_out)
             self.busy_ticks += DUR_LONG
-            ints = self._advance_events_to(self.tick + DUR_LONG, events_out, changes_out)
-            self.items[raw_hid].state = "CHOPPED"
-            self.items[raw_hid].chopped = True
+            end_t = self.tick + DUR_LONG
+            ints = self._advance_events_to(end_t, events_out, changes_out)
+            if self.tick >= end_t:
+                self.items[raw_hid].state = "CHOPPED"
+                self.items[raw_hid].chopped = True
             self.chef_activity = "idle"
             self.chef_activity_call = None
             self.agent_call_index = call_idx
@@ -813,7 +827,10 @@ class KitchenEnv:
             ready_hid = next((h for h in held_matching if self.items[h].state == rule.cookable_from), None)
             if ready_hid is None:
                 return self._fail_call(call_idx, call_id, call, RC_WRONG_INPUT_STATE, f"{ing} must be {rule.cookable_from} to cook", events_out, changes_out)
-            free_sids = sorted(sid for sid, sl in self.slots.items() if sl.appliance == rule.appliance and sl.status == "FREE")
+            free_sids = sorted(
+                (sid for sid, sl in self.slots.items() if sl.appliance == rule.appliance and sl.status == "FREE"),
+                key=lambda s: (s.split(":", 1)[0], int(s.split(":", 1)[1])),
+            )
             if want_sid is not None:
                 if want_sid not in free_sids:
                     return self._fail_call(call_idx, call_id, call, RC_NO_FREE_SLOT, f"slot {want_sid} is busy", events_out, changes_out)
@@ -874,7 +891,7 @@ class KitchenEnv:
             if len(self.hands) >= MAX_HANDS:
                 return self._fail_call(call_idx, call_id, call, RC_NO_FREE_HAND, "hands full (4/4)", events_out, changes_out)
 
-            ready_slots.sort(key=lambda sl: (sl.burn_tick or 0, sl.slot_id))
+            ready_slots.sort(key=lambda sl: (sl.burn_tick or 0, sl.slot_id.split(":", 1)[0], int(sl.slot_id.split(":", 1)[1])))
             sl = ready_slots[0]
             iid = sl.item_id
             assert iid is not None
@@ -936,14 +953,17 @@ class KitchenEnv:
             self.chef_activity_call = call_id
             self._emit_diff(call_id, changes_out)
             self.busy_ticks += DUR_LONG
-            ints = self._advance_events_to(self.tick + DUR_LONG, events_out, changes_out)
-            for h in unplated_ids:
-                self.hands.remove(h)
-                self.items[h].location = "plated"
-            did = f"dish_{self._next_dish_num}"
-            self._next_dish_num += 1
-            self.dishes[did] = DishRecord(did, rid, sorted(unplated_ids), "hand", self._next_dish_num)
-            self.hands.append(did)
+            end_t = self.tick + DUR_LONG
+            ints = self._advance_events_to(end_t, events_out, changes_out)
+            did = ""
+            if self.tick >= end_t:
+                for h in unplated_ids:
+                    self.hands.remove(h)
+                    self.items[h].location = "plated"
+                did = f"dish_{self._next_dish_num}"
+                self._next_dish_num += 1
+                self.dishes[did] = DishRecord(did, rid, sorted(unplated_ids), "hand", self._next_dish_num)
+                self.hands.append(did)
             self.chef_activity = "idle"
             self.chef_activity_call = None
             self.agent_call_index = call_idx
@@ -974,8 +994,10 @@ class KitchenEnv:
             self._emit_diff(call_id, changes_out)
             self.busy_ticks += DUR_SHORT
             end_t = self.tick + DUR_SHORT
-            ints = self._advance_events_to(end_t, events_out, changes_out, exempt_serve_order=oid)
-            if end_t <= os_.order.deadline_tick and os_.status == "ACTIVE":
+            # M1 fix: advance events < end_t and same-tick priorities 1..3 before serve (priority 4),
+            # then process same-tick priority 5 (order_expired) strictly after serve!
+            ints = self._advance_events_to(end_t, events_out, changes_out, exempt_serve_order=oid, max_priority_at_target=3)
+            if self.tick >= end_t and end_t <= os_.order.deadline_tick and os_.status == "ACTIVE":
                 self.hands.remove(did)
                 self.dishes[did].location = "served"
                 os_.status = "SERVED"
@@ -987,7 +1009,9 @@ class KitchenEnv:
                 self.agent_call_note = f"served {oid} ({os_.order.recipe_id}) at tick {end_t}"
                 self.agent_reason_code = None
                 self._emit_diff(call_id, changes_out)
+                ints.extend(self._advance_events_to(end_t, events_out, changes_out, max_priority_at_target=5))
                 return ActionOutcome(call_idx, call_id, call.provider_call_id, name, dict(args), "done", None, self.agent_call_note, start_t, self.tick), ints
+            ints.extend(self._advance_events_to(end_t, events_out, changes_out, max_priority_at_target=5))
             # Expired before service completed (preserve start_t & emitted ints; no extra 3s penalty)
             fail_out, fail_ints = self._fail_call(
                 call_idx, call_id, call, RC_EXPIRED_IN_TRANSIT,
@@ -1008,9 +1032,13 @@ class KitchenEnv:
 
             chosen_hid: str | None = None
             if target.startswith("dish:"):
+                if want_state is not None:
+                    return self._fail_call(call_idx, call_id, call, RC_BAD_ARGUMENTS, "state is not valid when discarding a dish", events_out, changes_out)
                 rid = target.split(":", 1)[1]
                 chosen_hid = next((h for h in self.hands if h in self.dishes and self.dishes[h].recipe_id == rid), None)
             elif target in self.dishes and target in self.hands:
+                if want_state is not None:
+                    return self._fail_call(call_idx, call_id, call, RC_BAD_ARGUMENTS, "state is not valid when discarding a dish", events_out, changes_out)
                 chosen_hid = target
             elif target in self.items and target in self.hands:
                 if want_state is None or self.items[target].state == want_state:
@@ -1092,7 +1120,7 @@ class KitchenEnv:
                             call_id=cid,
                             provider_call_id=call.provider_call_id,
                             name=call.name,
-                            arguments=dict(call.arguments),
+                            arguments=dict(call.arguments) if isinstance(call.arguments, dict) else {"__raw__": call.arguments},
                             status="cancelled",
                             reason_code=None,
                             note=f"cancelled due to {cancel_cause}",
@@ -1112,7 +1140,7 @@ class KitchenEnv:
                             call_id=cid,
                             provider_call_id=call.provider_call_id,
                             name=call.name,
-                            arguments=dict(call.arguments),
+                            arguments=dict(call.arguments) if isinstance(call.arguments, dict) else {"__raw__": call.arguments},
                             status="cancelled",
                             reason_code=None,
                             note="cancelled due to harness_limit",
@@ -1127,8 +1155,8 @@ class KitchenEnv:
                 if outcome.status == "done" and call.name != "wait":
                     made_progress = True
 
-                # Check terminal after each action
-                if self._check_terminal(changes_out):
+                # Check terminal after each action (defer episode:end diff until after turn:N:end: L4 fix)
+                if self._check_terminal(changes_out, emit_diff=False):
                     cancel_cause = "terminal"
                     continue
 
@@ -1145,7 +1173,9 @@ class KitchenEnv:
         self.agent_cancelled = list(cancelled_ids)
         self.agent_cancel_cause = cancel_cause
         self._emit_diff(f"turn:{turn_num}:end", changes_out)
-        self._check_terminal(changes_out, end_of_turn=True)
+        self._check_terminal(changes_out, end_of_turn=True, emit_diff=False)
+        if self.terminated:
+            self._emit_diff("episode:end", changes_out)
 
         self.last_batch_feedback = {
             "turn": turn_num,

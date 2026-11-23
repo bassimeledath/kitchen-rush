@@ -27,14 +27,32 @@ from kitchenrush.v4.schema import LEVEL_PRESETS, ToolCall  # noqa: E402
 from kitchenrush.v4.verify import verify_campaign  # noqa: E402
 
 
+def _witness_router_key(
+    menu_json: dict[str, Any],
+    capacities: dict[str, int],
+    ingredient_rules: dict[str, Any],
+    t0_orders: list[tuple[str, str, int]],
+) -> str:
+    return json.dumps(
+        {
+            "menu": menu_json,
+            "capacities": capacities,
+            "ingredient_rules": ingredient_rules,
+            "t0_orders": sorted(t0_orders),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 class _InstanceWitnessRouter(ReferencePolicy):
-    """Per-instance clairvoyant witness wrapper for multi-instance offline baseline campaigns (M9 fix)."""
+    """Per-instance clairvoyant witness wrapper for multi-instance offline baseline campaigns (M9 & H5 fixes)."""
 
     name = "policy:offline_witness_clairvoyant"
     clairvoyant = True
 
-    def __init__(self, witness_by_menu_sig: dict[str, list[list[ToolCall]]]) -> None:
-        self._by_sig = witness_by_menu_sig
+    def __init__(self, witness_by_sig: dict[str, list[list[ToolCall]]]) -> None:
+        self._by_sig = witness_by_sig
         self._inner: OfflineWitnessPolicy | None = None
 
     def reset(self) -> None:
@@ -42,7 +60,13 @@ class _InstanceWitnessRouter(ReferencePolicy):
 
     def choose(self, static_ctx: dict[str, Any], dyn: dict[str, Any]) -> list[ToolCall]:
         if self._inner is None:
-            key = json.dumps(static_ctx["menu"], sort_keys=True, separators=(",", ":")) + "|" + json.dumps(static_ctx["appliance_slots"], sort_keys=True, separators=(",", ":"))
+            t0_orders = [(o["order_id"], o["recipe_id"], int(o["deadline_tick"])) for o in dyn.get("orders", [])]
+            key = _witness_router_key(
+                static_ctx["menu"],
+                static_ctx["appliance_slots"],
+                static_ctx["ingredient_rules"],
+                t0_orders,
+            )
             self._inner = OfflineWitnessPolicy(self._by_sig[key])
         return self._inner.choose(static_ctx, dyn)
 
@@ -94,11 +118,16 @@ def cmd_run_baselines(args: argparse.Namespace) -> None:
             for inst, val in loaded:
                 assert val is not None
                 menu_json = {rid: [it.to_dict() for it in rec.ingredients] for rid, rec in sorted(inst.menu.items())}
-                key = json.dumps(menu_json, sort_keys=True, separators=(",", ":")) + "|" + json.dumps(inst.capacities, sort_keys=True, separators=(",", ":"))
-                by_sig[key] = [
+                rules_json = {k: v.to_dict() for k, v in sorted(inst.ingredient_rules.items())}
+                t0_orders = [(o.order_id, o.recipe_id, o.deadline_tick) for o in inst.orders if o.arrival_tick == 0]
+                key = _witness_router_key(menu_json, inst.capacities, rules_json, t0_orders)
+                batches = [
                     [ToolCall(c["name"], dict(c["arguments"])) for c in b]
                     for b in val["witness_batches"]
                 ]
+                if key in by_sig and by_sig[key] != batches:
+                    raise ValueError(f"Witness router key collision for instance {inst.instance_id}")
+                by_sig[key] = batches
             adapters.append(PolicyAdapter(_InstanceWitnessRouter(by_sig)))
         else:
             adapters.append(PolicyAdapter(make_online_policy(name)))
@@ -136,7 +165,13 @@ def cmd_index(args: argparse.Namespace) -> None:
 
 
 def cmd_report(args: argparse.Namespace) -> None:
-    summary = summarize_from_db(Path(args.db))
+    db_path = Path(args.db)
+    planned_total: int | None = None
+    manifest_path = Path(args.manifest) if getattr(args, "manifest", None) else (db_path.parent / "manifest.json")
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        planned_total = len(manifest.get("planned_episodes", []))
+    summary = summarize_from_db(db_path, planned_total=planned_total)
     print(format_markdown_report(summary))
 
 
@@ -178,6 +213,7 @@ def main() -> None:
 
     prep = sub.add_parser("report")
     prep.add_argument("--db", default=str(ROOT / "runs/v4/index.sqlite"))
+    prep.add_argument("--manifest", default=None, help="Optional manifest.json for planned/missing episode coverage")
     prep.set_defaults(func=cmd_report)
 
     pe = sub.add_parser("export-replay")

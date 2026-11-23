@@ -56,6 +56,7 @@ CREATE TABLE episodes (
     complete INTEGER NOT NULL,
     verified INTEGER NOT NULL,
     scorable INTEGER NOT NULL,
+    precommitted_primary INTEGER NOT NULL,
     usage_complete INTEGER NOT NULL,
     cost_complete INTEGER NOT NULL,
     output_tokens INTEGER,
@@ -211,170 +212,203 @@ def build_index(
                     ),
                 )
 
-        # 2. Load episodes defensively from each campaign directory
+        # 2. Load episodes defensively from each unique campaign directory (H3 & M4 fixes)
+        witness_cache: dict[str, tuple[bool, str | None]] = {}
+        seen_cdirs: set[Path] = set()
+        seen_episodes: dict[str, str] = {}
         for cdir in campaign_dirs:
+            resolved_cdir = cdir.resolve()
+            if resolved_cdir in seen_cdirs:
+                continue
+            seen_cdirs.add(resolved_cdir)
             manifest_path = cdir / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
             ep_dir = cdir / "episodes"
             if not ep_dir.exists():
                 continue
             for ep_path in sorted(ep_dir.glob("*.jsonl")):
-                ver = verify_episode(ep_path, instances_root=instances_root, manifest=manifest, verify_witness=False)
+                ver = verify_episode(
+                    ep_path,
+                    instances_root=instances_root,
+                    manifest=manifest,
+                    verify_witness=True,
+                    witness_cache=witness_cache,
+                )
                 records = _parse_jsonl_defensive(ep_path)
                 if len(records) < 2 or records[0].get("type") != "meta" or records[1].get("type") != "kitchen_ref":
                     continue
-                meta = records[0]
-                kref = records[1]
-                kitchen = kref.get("kitchen")
-                if not isinstance(kitchen, dict):
-                    continue
-                final = next((r for r in reversed(records) if r.get("type") == "final"), None)
+                try:
+                    meta = records[0]
+                    kref = records[1]
+                    kitchen = kref.get("kitchen")
+                    if not isinstance(kitchen, dict):
+                        continue
+                    final = next((r for r in reversed(records) if r.get("type") == "final"), None)
 
-                ep_id = meta["episode_id"]
-                adapter_type = str(meta.get("adapter_type", "llm"))
-                order_status: dict[str, str] = {o["order_id"]: "PENDING" for o in kitchen.get("orders", [])}
-                order_served: dict[str, int | None] = {o["order_id"]: None for o in kitchen.get("orders", [])}
-                intents: dict[str, dict[str, Any]] = {}
-
-                obs_turns = 0
-                obs_actions = 0
-                obs_invalids = 0
-                obs_burn_events: set[tuple[int, str]] = set()
-                obs_last_tick = 0
-
-                for rec in records:
-                    rt = rec.get("type")
-                    if rt == "change":
-                        row = rec.get("row")
-                        if not isinstance(row, list) or len(row) != 9:
+                    ep_id = meta["episode_id"]
+                    ep_sha = str(ver.get("episode_file_sha256") or "")
+                    if ep_id in seen_episodes:
+                        if seen_episodes[ep_id] == ep_sha:
                             continue
-                        seq, tick, entity, eid, fld, op, bval, aval, cause = row
-                        obs_last_tick = max(obs_last_tick, int(tick))
-                        if isinstance(cause, str) and cause.startswith("event:burned:"):
-                            obs_burn_events.add((int(tick), cause))
-                        conn.execute(
-                            "INSERT OR IGNORE INTO changes VALUES (?,?,?,?,?,?,?,?,?,?)",
-                            (ep_id, seq, tick, entity, eid, fld, op, json.dumps(bval), json.dumps(aval), cause),
-                        )
-                        if entity == "order" and fld == "status":
-                            order_status[eid] = str(aval)
-                            if aval == "SERVED":
-                                order_served[eid] = int(tick)
-                    elif rt == "request_intent":
-                        intents[rec["request_id"]] = rec
-                    elif rt == "model_response":
-                        req = intents.get(rec["request_id"], {})
-                        u = rec.get("usage") or {}
-                        c = rec.get("cost") or {}
-                        tm = rec.get("timing") or {}
-                        sb = rec.get("served_by") or {}
-                        conn.execute(
-                            "INSERT OR IGNORE INTO calls VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (
-                                ep_id,
-                                int(rec["turn"]),
-                                rec["request_id"],
-                                req.get("tick"),
-                                (req.get("request") or {}).get("full_sha256"),
-                                json.dumps(rec.get("batch") or []),
-                                rec.get("http_status"),
-                                rec.get("turn_issue"),
-                                rec.get("finish_reason"),
-                                u.get("input_tokens"),
-                                u.get("output_tokens"),
-                                u.get("reasoning_tokens"),
-                                u.get("cache_read_tokens"),
-                                u.get("cache_write_tokens"),
-                                c.get("reported_usd"),
-                                c.get("list_usd"),
-                                tm.get("latency_s"),
-                                sb.get("provider"),
-                            ),
-                        )
-                    elif rt == "turn_result":
-                        obs_turns += 1
-                        obs_last_tick = max(obs_last_tick, int(rec.get("tick_after", 0)))
-                        for a in rec.get("actions") or []:
-                            if a.get("status") != "cancelled":
-                                obs_actions += 1
-                            if a.get("status") == "invalid":
-                                obs_invalids += 1
+                        raise ValueError(f"Duplicate episode_id {ep_id!r} with conflicting file hashes")
+                    seen_episodes[ep_id] = ep_sha
+
+                    adapter_type = str(meta.get("adapter_type", "llm"))
+                    order_status: dict[str, str] = {o["order_id"]: "PENDING" for o in kitchen.get("orders", [])}
+                    order_served: dict[str, int | None] = {o["order_id"]: None for o in kitchen.get("orders", [])}
+                    intents: dict[str, dict[str, Any]] = {}
+
+                    obs_turns = 0
+                    obs_actions = 0
+                    obs_invalids = 0
+                    obs_burn_events: set[tuple[int, str]] = set()
+                    obs_last_tick = 0
+
+                    for rec in records:
+                        rt = rec.get("type")
+                        if rt == "change":
+                            row = rec.get("row")
+                            if not isinstance(row, list) or len(row) != 9:
+                                continue
+                            seq, tick, entity, eid, fld, op, bval, aval, cause = row
+                            obs_last_tick = max(obs_last_tick, int(tick))
+                            if isinstance(cause, str) and cause.startswith("event:burned:"):
+                                obs_burn_events.add((int(tick), cause))
                             conn.execute(
-                                "INSERT OR IGNORE INTO actions VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                "INSERT OR IGNORE INTO changes VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                (ep_id, seq, tick, entity, eid, fld, op, json.dumps(bval), json.dumps(aval), cause),
+                            )
+                            if entity == "order" and fld == "status":
+                                order_status[eid] = str(aval)
+                                if aval == "SERVED":
+                                    order_served[eid] = int(tick)
+                        elif rt == "request_intent":
+                            if "request_id" in rec:
+                                intents[rec["request_id"]] = rec
+                        elif rt == "model_response":
+                            req_id = rec.get("request_id")
+                            if req_id is None or "turn" not in rec:
+                                continue
+                            req = intents.get(req_id, {})
+                            u = rec.get("usage") or {}
+                            c = rec.get("cost") or {}
+                            tm = rec.get("timing") or {}
+                            sb = rec.get("served_by") or {}
+                            conn.execute(
+                                "INSERT OR IGNORE INTO calls VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (
                                     ep_id,
-                                    a["call_id"],
                                     int(rec["turn"]),
-                                    a["name"],
-                                    json.dumps(a.get("arguments") or {}, sort_keys=True),
-                                    a["status"],
-                                    int(a["start_tick"]),
-                                    int(a["end_tick"]),
-                                    a.get("note"),
-                                    a.get("reason_code"),
+                                    req_id,
+                                    req.get("tick"),
+                                    (req.get("request") or {}).get("full_sha256"),
+                                    json.dumps(rec.get("batch") or []),
+                                    rec.get("http_status"),
+                                    rec.get("turn_issue"),
+                                    rec.get("finish_reason"),
+                                    u.get("input_tokens"),
+                                    u.get("output_tokens"),
+                                    u.get("reasoning_tokens"),
+                                    u.get("cache_read_tokens"),
+                                    u.get("cache_write_tokens"),
+                                    c.get("reported_usd"),
+                                    c.get("list_usd"),
+                                    tm.get("latency_s"),
+                                    sb.get("provider"),
                                 ),
                             )
+                        elif rt == "turn_result":
+                            obs_turns += 1
+                            obs_last_tick = max(obs_last_tick, int(rec.get("tick_after", 0)))
+                            for a in rec.get("actions") or []:
+                                if not isinstance(a, dict):
+                                    continue
+                                if a.get("status") != "cancelled":
+                                    obs_actions += 1
+                                if a.get("status") == "invalid":
+                                    obs_invalids += 1
+                                if all(k in a for k in ("call_id", "name", "status", "start_tick", "end_tick")) and "turn" in rec:
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO actions VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                        (
+                                            ep_id,
+                                            a["call_id"],
+                                            int(rec["turn"]),
+                                            a["name"],
+                                            json.dumps(a.get("arguments") or {}, sort_keys=True),
+                                            a["status"],
+                                            int(a["start_tick"]),
+                                            int(a["end_tick"]),
+                                            a.get("note"),
+                                            a.get("reason_code"),
+                                        ),
+                                    )
 
-                obs_served = sum(1 for st in order_status.values() if st == "SERVED")
-                usage_tot = (final or {}).get("usage_total") or {}
-                cost_tot = (final or {}).get("cost_total") or {}
+                    obs_served = sum(1 for st in order_status.values() if st == "SERVED")
+                    usage_tot = (final or {}).get("usage_total") or {}
+                    cost_tot = (final or {}).get("cost_total") or {}
 
-                conn.execute(
-                    """
-                    INSERT INTO episodes VALUES (
-                        ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
-                    )
-                    """,
-                    (
-                        ep_id,
-                        meta["campaign_id"],
-                        meta["instance_id"],
-                        meta["model_setup_id"],
-                        adapter_type,
-                        int(meta.get("attempt", 0)),
-                        int(kitchen["K"]),
-                        float(kitchen["P"]),
-                        float(kitchen["R"]),
-                        len(kitchen["orders"]),
-                        int(final["served"]) if final is not None else obs_served,
-                        meta["protocol"],
-                        meta["log_schema"],
-                        meta["config_version"],
-                        final.get("terminal") if final is not None else None,
-                        int(ver.get("complete", False)),
-                        int(ver.get("verified", False)),
-                        int(ver.get("scorable", False)),
-                        int(ver.get("usage_complete", False)),
-                        int(ver.get("cost_complete", False)),
-                        usage_tot.get("output_tokens"),
-                        usage_tot.get("input_tokens"),
-                        usage_tot.get("reasoning_tokens"),
-                        usage_tot.get("cache_read_tokens"),
-                        cost_tot.get("reported_usd"),
-                        cost_tot.get("list_usd"),
-                        int(final["invalids"]) if final is not None else obs_invalids,
-                        int(final["burns"]) if final is not None else len(obs_burn_events),
-                        int((final or {}).get("empty_turns", 0)),
-                        int((final or {}).get("truncated_turns", 0)),
-                        int(final["turns"]) if final is not None else obs_turns,
-                        int(final["tool_calls"]) if final is not None else obs_actions,
-                        ver["episode_file_sha256"],
-                        str(ep_path),
-                        meta.get("source_hash"),
-                        int(kitchen["horizon_tick"]),
-                        int(final["tick"]) if final is not None else obs_last_tick,
-                    ),
-                )
-
-                menu = kitchen["menu"]
-                for o in kitchen["orders"]:
-                    oid = o["order_id"]
-                    rid = o["recipe_id"]
-                    n_prep = sum((1 if it["chop"] else 0) + (1 if it["cook"] else 0) for it in menu[rid]["ingredients"])
                     conn.execute(
-                        "INSERT OR IGNORE INTO orders VALUES (?,?,?,?,?,?,?,?)",
-                        (ep_id, oid, rid, n_prep, int(o["arrival_tick"]), int(o["deadline_tick"]), order_status[oid], order_served[oid]),
+                        """
+                        INSERT INTO episodes VALUES (
+                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                        )
+                        """,
+                        (
+                            ep_id,
+                            meta["campaign_id"],
+                            meta["instance_id"],
+                            meta["model_setup_id"],
+                            adapter_type,
+                            int(meta.get("attempt", 0)),
+                            int(kitchen["K"]),
+                            float(kitchen["P"]),
+                            float(kitchen["R"]),
+                            len(kitchen["orders"]),
+                            int(final["served"]) if final is not None else obs_served,
+                            meta["protocol"],
+                            meta["log_schema"],
+                            meta["config_version"],
+                            final.get("terminal") if final is not None else None,
+                            int(ver.get("complete", False)),
+                            int(ver.get("verified", False)),
+                            int(ver.get("scorable", False)),
+                            int(ver.get("precommitted_primary", False)),
+                            int(ver.get("usage_complete", False)),
+                            int(ver.get("cost_complete", False)),
+                            usage_tot.get("output_tokens"),
+                            usage_tot.get("input_tokens"),
+                            usage_tot.get("reasoning_tokens"),
+                            usage_tot.get("cache_read_tokens"),
+                            cost_tot.get("reported_usd"),
+                            cost_tot.get("list_usd"),
+                            int(final["invalids"]) if final is not None else obs_invalids,
+                            int(final["burns"]) if final is not None else len(obs_burn_events),
+                            int((final or {}).get("empty_turns", 0)),
+                            int((final or {}).get("truncated_turns", 0)),
+                            int(final["turns"]) if final is not None else obs_turns,
+                            int(final["tool_calls"]) if final is not None else obs_actions,
+                            ep_sha,
+                            str(ep_path),
+                            meta.get("source_hash"),
+                            int(kitchen["horizon_tick"]),
+                            int(final["tick"]) if final is not None else obs_last_tick,
+                        ),
                     )
+
+                    menu = kitchen["menu"]
+                    for o in kitchen["orders"]:
+                        oid = o["order_id"]
+                        rid = o["recipe_id"]
+                        n_prep = sum((1 if it["chop"] else 0) + (1 if it["cook"] else 0) for it in menu[rid]["ingredients"])
+                        conn.execute(
+                            "INSERT OR IGNORE INTO orders VALUES (?,?,?,?,?,?,?,?)",
+                            (ep_id, oid, rid, n_prep, int(o["arrival_tick"]), int(o["deadline_tick"]), order_status[oid], order_served[oid]),
+                        )
+                except (KeyError, TypeError, ValueError) as exc:
+                    if "Duplicate episode_id" in str(exc):
+                        raise
+                    continue
 
         conn.commit()
     finally:

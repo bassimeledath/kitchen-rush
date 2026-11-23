@@ -11,15 +11,19 @@ from pathlib import Path
 from typing import Any
 
 from .env import KitchenEnv
+from .index import _parse_jsonl_defensive
 from .schema import GRID_SIZE, STATION_COORDS, KitchenInstance, ToolCall
 
 
 def build_v4_replay_from_jsonl(episode_jsonl_path: Path) -> dict[str, Any]:
-    """Deterministically replay a v4 JSONL episode and return a `kr-replay-v4` replay document (H4 fix)."""
-    records = [json.loads(line) for line in episode_jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    meta = next(r for r in records if r["type"] == "meta")
-    kref = next(r for r in records if r["type"] == "kitchen_ref")
-    final = next((r for r in reversed(records) if r["type"] == "final"), None)
+    """Deterministically replay a v4 JSONL episode and return a `kr-replay-v4` replay document (H4 & M2 fixes)."""
+    records = _parse_jsonl_defensive(episode_jsonl_path)
+    meta = next(r for r in records if r.get("type") == "meta")
+    kref = next(r for r in records if r.get("type") == "kitchen_ref")
+    final = next((r for r in reversed(records) if r.get("type") == "final"), None)
+    executed_req_ids = {
+        r.get("request_id") for r in records if r.get("type") == "turn_result" and r.get("request_id") is not None
+    }
 
     instance = KitchenInstance.from_dict(kref["kitchen"])
     harness = meta.get("harness_limits") or {}
@@ -49,8 +53,19 @@ def build_v4_replay_from_jsonl(episode_jsonl_path: Path) -> dict[str, Any]:
         elif rtype != "policy_decision":
             continue
 
+        # M2 fix: skip dangling unexecuted decision records without a recorded turn_result
+        if rec.get("request_id") not in executed_req_ids:
+            continue
+
         batch_raw = rec.get("batch") or []
-        calls = [ToolCall(name=c["name"], arguments=dict(c.get("arguments") or {})) for c in batch_raw]
+        calls = [
+            ToolCall(
+                name=c["name"],
+                arguments=dict(c.get("arguments") or {}) if isinstance(c.get("arguments"), dict) else {"__raw__": c.get("arguments")},
+                provider_call_id=c.get("provider_call_id"),
+            )
+            for c in batch_raw
+        ]
         if not env.terminated:
             out = env.step_batch(calls)
             frames.append({

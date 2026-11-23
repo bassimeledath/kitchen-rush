@@ -84,11 +84,13 @@ def compute_cell_metrics(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         "out_tok_per_cleared_order": out_tok_per_cleared,
         "usage_complete_episodes": len(usage_ok),
         "missing_usage_episodes": missing_usage,
+        "partial_usage": bool(missing_usage > 0 and usage_ok),
         "usd_per_cleared_order": usd_per_cleared,
         "usd_per_served_order": usd_per_served,
         "total_reported_usd": round(usd_sum, 6) if cost_ok else None,
         "cost_complete_episodes": len(cost_ok),
         "missing_cost_episodes": missing_cost,
+        "partial_cost": bool(missing_cost > 0 and cost_ok),
         "invalids_per_100": (100.0 * total_invalids / total_actions) if total_actions else 0.0,
         "burns_per_100": (100.0 * total_burns / total_actions) if total_actions else 0.0,
         "combined_reliability_per_100": (100.0 * (non_burn_invalids + total_burns) / total_actions) if total_actions else 0.0,
@@ -181,7 +183,8 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
         m = compute_cell_metrics(eps)
         cells.append({"model_setup": model, "K": K, "P": P, "R": R, **m})
 
-    eff_planned = planned_total if planned_total is not None else len(ep_rows)
+    primary_attempted = sum(1 for e in ep_rows if e.get("precommitted_primary", 1))
+    eff_planned = planned_total if planned_total is not None else primary_attempted
     counts = {
         "planned": eff_planned,
         "attempted": len(ep_rows),
@@ -189,7 +192,7 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
         "verified": sum(1 for e in ep_rows if e["verified"]),
         "scorable": sum(1 for e in ep_rows if e["scorable"]),
         "excluded": sum(1 for e in ep_rows if not e["scorable"]),
-        "missing": max(0, eff_planned - len(ep_rows)),
+        "missing": max(0, eff_planned - primary_attempted),
     }
     return {"counts": counts, "cells": cells}
 
@@ -223,8 +226,10 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
             tok_s = "n/a"
             usd_s = "n/a"
         else:
-            tok_s = f"{cell['out_tok_per_cleared_order']:,.0f}" if cell["out_tok_per_cleared_order"] is not None else "missing usage"
-            usd_s = f"${cell['usd_per_cleared_order']:.4f}" if cell["usd_per_cleared_order"] is not None else "missing cost"
+            tok_star = "*" if cell.get("partial_usage") else ""
+            usd_star = "*" if cell.get("partial_cost") else ""
+            tok_s = f"{cell['out_tok_per_cleared_order']:,.0f}{tok_star}" if cell["out_tok_per_cleared_order"] is not None else "missing usage"
+            usd_s = f"${cell['usd_per_cleared_order']:.4f}{usd_star}" if cell["usd_per_cleared_order"] is not None else "missing cost"
 
         rel_s = f"{cell['combined_reliability_per_100']:.1f}"
         miss_s = "—" if is_policy else str(cell["missing_cost_episodes"])

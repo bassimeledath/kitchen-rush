@@ -49,10 +49,19 @@ class SpendLedger:
     def _load(self) -> None:
         if not self.path.exists():
             return
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
+        raw_lines = [ln for ln in self.path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        for idx, line in enumerate(raw_lines):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                # H2 fix: tolerate a truncated crash tail line; reject mid-file corruption
+                if idx == len(raw_lines) - 1:
+                    break
+                raise ValueError(f"Corrupt spend ledger line {idx + 1} in {self.path}: {exc}") from exc
+            if not isinstance(row, dict):
+                if idx == len(raw_lines) - 1:
+                    break
+                raise ValueError(f"Non-object spend ledger line {idx + 1} in {self.path}")
             ev = row.get("event")
             if ev == "reserve":
                 self.reservations[row["reservation_id"]] = float(row["amount_usd"])
@@ -75,17 +84,22 @@ class SpendLedger:
             f.flush()
             os.fsync(f.fileno())
 
+    def _committed_usd_unlocked(self) -> float:
+        return self.settled_usd + self.uncertain_usd + sum(self.reservations.values())
+
     @property
     def committed_usd(self) -> float:
-        return self.settled_usd + self.uncertain_usd + sum(self.reservations.values())
+        with self._lock:
+            return self._committed_usd_unlocked()
 
     def reserve(self, amount_usd: float, request_id: str) -> tuple[bool, str | None, str]:
         with self._lock:
-            if self.committed_usd + amount_usd > self.cap_usd + 1e-9:
+            committed = self._committed_usd_unlocked()
+            if committed + amount_usd > self.cap_usd + 1e-9:
                 return (
                     False,
                     None,
-                    f"cap exceeded: committed=${self.committed_usd:.4f} + reserve=${amount_usd:.4f} > cap=${self.cap_usd:.4f}",
+                    f"cap exceeded: committed=${committed:.4f} + reserve=${amount_usd:.4f} > cap=${self.cap_usd:.4f}",
                 )
             rid = f"res_{uuid.uuid4().hex[:12]}"
             self.reservations[rid] = float(amount_usd)
@@ -239,12 +253,27 @@ def run_episode(
     attempt: int = 0,
     source_hash: str = "dev",
     early_stop: bool = True,
+    max_actions: int = MAX_ACTIONS,
+    max_turns: int = MAX_TURNS,
+    stall_turns: int = STALL_TURNS,
+    pricing_ref: str | None = None,
 ) -> dict[str, Any]:
     """Execute one episode with full kr-log-v4.2 durability and return final summary dict."""
     adapter.reset()
-    env = KitchenEnv(instance, early_stop=early_stop, max_actions=MAX_ACTIONS, max_turns=MAX_TURNS, stall_turns=STALL_TURNS)
+    env = KitchenEnv(
+        instance,
+        early_stop=early_stop,
+        max_actions=max_actions,
+        max_turns=max_turns,
+        stall_turns=stall_turns,
+    )
     static_ctx = env.static_context()
-    harness_limits = {"max_actions": MAX_ACTIONS, "max_turns": MAX_TURNS, "stall_turns": STALL_TURNS, "early_stop": early_stop}
+    harness_limits = {
+        "max_actions": max_actions,
+        "max_turns": max_turns,
+        "stall_turns": stall_turns,
+        "early_stop": early_stop,
+    }
 
     total_in = 0
     total_out = 0
@@ -270,6 +299,7 @@ def run_episode(
             model_meta=dict(adapter.metadata),
             harness_limits=harness_limits,
             source_hash=source_hash,
+            pricing_ref=pricing_ref,
         )
         rec.write_kitchen_ref(instance)
         rec.write_initial_state(0, env.initial_flat_state, env.initial_state_hash)
@@ -353,6 +383,8 @@ def run_episode(
                     total_reported_usd += float(rep_usd)
                 else:
                     cost_complete = False
+                    # H2 fix: account for retained missing-cost reservation in unresolved_reservations_usd
+                    unresolved_usd += attempt_out.reserved_usd
                 if attempt_out.cost.get("list_usd") is not None:
                     total_list_usd += float(attempt_out.cost["list_usd"])
 
@@ -399,7 +431,7 @@ def run_episode(
         }
         cost_total = {
             "reported_usd": round(total_reported_usd, 8) if (adapter.adapter_type == "llm" and cost_complete) else None,
-            "list_usd": round(total_list_usd, 8) if adapter.adapter_type == "llm" else None,
+            "list_usd": round(total_list_usd, 8) if (adapter.adapter_type == "llm" and usage_complete) else None,
         }
         rec.write_final(
             terminal=terminal,
@@ -476,6 +508,7 @@ def resume_campaign(
 
         adapter = by_name[entry["model_setup_id"]]
         _append_run_ledger(runs_jsonl, {"event": "started", "episode_id": ep_id, "attempt": entry["attempt"]})
+        limits = manifest.get("harness_limits") or {}
         res = run_episode(
             episode_id=ep_id,
             campaign_id=manifest["campaign_id"],
@@ -485,6 +518,11 @@ def resume_campaign(
             ledger=ledger,
             attempt=int(entry["attempt"]),
             source_hash=str(manifest.get("source_hash", "dev")),
+            early_stop=bool(limits.get("early_stop", True)),
+            max_actions=int(limits.get("max_actions", MAX_ACTIONS)),
+            max_turns=int(limits.get("max_turns", MAX_TURNS)),
+            stall_turns=int(limits.get("stall_turns", STALL_TURNS)),
+            pricing_ref=manifest.get("pricing_sha256"),
         )
         _append_run_ledger(
             runs_jsonl,

@@ -18,9 +18,9 @@
 | Chef / actions | Retain **one chef**, **four hands**, automatic Manhattan walking, short **nonzero** tool handling times, and 8 native JSON tool calls. |
 | Appliances | Fixed catalog of **4 unattended cooking appliance types** (`pan`, `pot`, `oven`, `grill`) plus 1 chef-occupied cutting `board` (`M = 5` prep resource types). Vary independently usable slots `m_k >= 1`, **not station positions**, for `R`. |
 | Layout | Fixed **7×7 perimeter grid** (5×5 obstacle-free interior, **20 accessible perimeter cells**: 8 utility stations + 12 fixed ingredient dispensers), fixed walking rate, physics, and timer distributions across all K/P/R studies. |
-| Orders & menu | Fixed `n_orders = 4` (`2` visible at `t = 0`, `2` hidden arriving on integer seconds in `{20..75}`), sampled with replacement from a fixed-size **8-recipe kitchen menu** disclosed at `t = 0`. Online observations never reveal hidden order count, contents, or timestamps. |
+| Orders & menu | Fixed `n_orders = 4` (`2` visible at `t = 0`, `2` hidden arriving on integer seconds in `{25..90}`), sampled with replacement from a fixed-size **8-recipe kitchen menu** disclosed at `t = 0`. Online observations never reveal hidden order count, contents, or timestamps. |
 | Tool events | Preserve v3's batched calls (`1..8`/turn), event-driven interrupts (`invalid_action`, `order_arrived`, `burned`, `order_expired`, `terminal` — **NOT** `ready`), atomic integer-second waits, invalid-action penalty, and burns. |
-| Feasibility | Every **certified** instance has exact-solver (`ortools` CP-SAT) calibration (`OPTIMAL` with **10-tick wait quantization** and fungible bounds) and an actual-engine replay witness serving every order with **zero invalid calls and zero burns**. |
+| Feasibility | Every **certified** instance has exact-solver (`ortools` CP-SAT) calibration (`OPTIMAL` in exact `1 tick = 1 s` integer seconds with fungible bounds) and an actual-engine replay witness serving every order with **zero invalid calls and zero burns**. |
 | Metrics | Full-clear rate primary; order completion, tool reliability, output tokens and actual USD per cleared order secondary/diagnostic. |
 | Persistence | Append-only JSONL with **3 records per turn** (`request_intent` pre-send, `model_response` pre-execution, `turn_result` post-execution); logical + wire cache-policy hashing; `reasoning_details` preserved; independent verifier; rebuildable SQLite index. |
 
@@ -35,11 +35,11 @@
 `generate_kitchen(K, P, R, seed, fixed_config)` produces one **deterministic resolved instance**:
 
 - Static kitchen: fixed **7×7 grid** (see Appendix A for exact coordinates), 1 chef starting at `(3, 3)`, 4 hand slots, 4 unattended cooking appliance types (`pan`, `pot`, `oven`, `grill`) with `m_k >= 1` co-located slots each (unused appliances always have `m_k = 1`, never `0`), 1 cutting `board`, per-kitchen `ingredient_rules` for the **entire 12-ingredient catalog** (never filtered to realized orders), fixed **8-recipe menu** for the chosen `K`, and frozen physics.
-- Orders `O_i = (order_id, recipe_id, a_i, d_i)` (`n_orders = 4`, `2` at `a_i = 0`, `2` hidden with integer-second `a_i ∈ {20..75}` sampled from the menu with replacement).
-- Horizon `H = max_i d_i` (episode ends cleanly at or before `H`; an action whose `end_tick > H` still executes up to `H`, expiring any remaining orders at their deadlines `<= H`). Full order sequence is a **private engine input**, never exposed in observations.
+- Orders `O_i = (order_id, recipe_id, a_i, d_i)` (`n_orders = 4`, `2` at `a_i = 0`, `2` hidden with integer-second `a_i ∈ {25..90}` sampled from the menu with replacement).
+- Horizon `H = max_i d_i` (episode ends cleanly at or before `H`; an action whose `end_tick > H` is clamped at `H`, expiring any remaining orders at their deadlines `<= H` without post-horizon burns). Full order sequence is a **private engine input**, never exposed in observations.
 - At tick `t`, observations show only orders with `a_i <= t`, current chef/hands, static 8-recipe menu & full 12-ingredient `ingredient_rules`, station/slot contents, `ready_tick`/`burn_tick` for started items, active deadlines, and previous batch feedback. **Never** show `PENDING` orders, seed, K/P/R, witness, optimal schedule, or any cap derived from `n_orders`.
 
-Game time is deterministic in **integer ticks** (`1 tick = 0.1 s`) and advances only via walking, handling, waits, and invalid-call penalties; inference/network latency costs zero game time. Order status: `PENDING -> ACTIVE -> SERVED | EXPIRED`.
+Game time is deterministic in **integer ticks** (`1 tick = 1 s`) and advances only via tool execution (folded transit + handling), waits, and invalid-call penalties; inference/network latency costs zero game time. Order status: `PENDING -> ACTIVE -> SERVED | EXPIRED`.
 
 ### 2.2 Frozen Physics Defaults (`kpr-v1` — Phase-0 Verified)
 
@@ -105,19 +105,19 @@ Prevents clairvoyant pre-preparation for hidden future orders, preserves full fu
 
 | Tool | Required behavior |
 |---|---|
-| `collect(ingredient)` | Validate args, free hand, and capped-supply `collect` gate at call start; auto-walk to dispenser; add `RAW` item at **end of handling** (`+5 ticks`). |
-| `chop(ingredient)` | Validate args, held `RAW` item, and capped-supply `chop` gate at call start; auto-walk to `board`; set `CHOPPED` (`chopped = true`) at **end of handling** (`+10 ticks`). |
-| `cook(ingredient, slot_id?)` | Validate args, slot/appliance compatibility, held item in `cookable_from` state, capped-supply `cook` gate, and free slot at call start; auto-walk to appliance; place item and start timer (`ready_tick = end_tick + cook_time_ticks`, `burn_tick = ready_tick + burn_window_ticks`) at **end of handling** (`+5 ticks`). `slot_id` is a stable string `"<appliance>:<idx>"` (e.g., `"pan:0"`); if omitted, select lowest free index. |
-| `collect_cooked(ingredient, slot_id?)` | Validate args, free hand, and matching slot currently **`READY`** (`ready_tick <= start_tick < burn_tick`) at **call start** (no speculative pre-walking while `COOKING`). Auto-walk to appliance. If `slot_id` was omitted, re-select at `arrival_tick` among `READY` matching slots on that co-located appliance by earliest `burn_tick`, then lowest `slot_id` (if `slot_id` was explicit, check that exact slot). On arrival (`arrival_tick`), if still `READY` (`arrival_tick < burn_tick`), lift item off heat immediately (slot becomes `FREE`, item location becomes `chef_lifting` during handling), spend handling (`+5 ticks`), and place `COOKED` item into hand at `end_tick`. |
-| `plate(recipe_id)` | Validate args, `NO_ACTIVE_ORDER_FOR_RECIPE` gate, and exact held unplated multiset matching `recipe_id` (no missing or extra unplated items) at call start; auto-walk to `plate`; replace those ingredients with a plated dish at **end of handling** (`+10 ticks`). |
-| `serve(order_id)` | Validate args, `order_id` is currently `ACTIVE` (never distinguish `PENDING` from nonexistent — both return `UNKNOWN_ORDER` before arrival), and matching plated dish held at call start; auto-walk to `pass`; spend handling (`+5 ticks`); if `end_tick <= deadline_tick`, remove plated dish and mark order `SERVED` at `end_tick`. |
-| `discard(item, state?)` | Validate held ingredient (optionally disambiguated by `state ∈ {RAW, CHOPPED, COOKED}`; if omitted, deterministic fallback order `RAW`, `CHOPPED`, `COOKED`, oldest `item_id`) or plated dish (`dish:<recipe_id>` or `dish_id`) at call start; auto-walk to `bin`; remove at **end of handling** (`+5 ticks`). |
-| `wait(seconds)` | Validate integer `1 <= seconds <= 120`; advance clock atomically by `10 * seconds` ticks while processing all intermediate world events. |
+| `collect(ingredient)` | Validate args, free hand, and capped-supply `collect` gate at call start; move to dispenser; add `RAW` item at **end of handling** (`+1 tick` / `1 s`). |
+| `chop(ingredient)` | Validate args, held `RAW` item, and capped-supply `chop` gate at call start; move to `board`; set `CHOPPED` (`chopped = true`) at **end of handling** (`+2 ticks` / `2 s`). |
+| `cook(ingredient, slot_id?)` | Validate args, slot/appliance compatibility, held item in `cookable_from` state, capped-supply `cook` gate, and free slot at call start; move to appliance; place item and start timer (`ready_tick = end_tick + cook_time_ticks`, `burn_tick = ready_tick + burn_window_ticks`) at **end of handling** (`+1 tick` / `1 s`). `slot_id` is a stable string `"<appliance>:<idx>"` (e.g., `"pan:0"`); if omitted, select lowest free numeric index. |
+| `collect_cooked(ingredient, slot_id?)` | Validate args, free hand, and matching slot currently **`READY`** (`ready_tick <= start_tick < burn_tick`) at **call start** (no speculative pre-walking while `COOKING`). If `slot_id` was omitted, select among `READY` matching slots on that co-located appliance by earliest `burn_tick`, then lowest numeric `slot_id`. Lift item off heat immediately at `start_tick` (slot becomes `FREE`, item location becomes `chef_lifting` during handling), spend handling (`+1 tick` / `1 s`), and place `COOKED` item into hand at `end_tick`. |
+| `plate(recipe_id)` | Validate args, `NO_ACTIVE_ORDER_FOR_RECIPE` gate, and exact held unplated multiset matching `recipe_id` (no missing or extra unplated items) at call start; move to `plate`; replace those ingredients with a plated dish at **end of handling** (`+2 ticks` / `2 s`). |
+| `serve(order_id)` | Validate args, `order_id` is currently `ACTIVE` (never distinguish `PENDING` from nonexistent — both return `UNKNOWN_ORDER` before arrival), and matching plated dish held at call start; move to `pass`; spend handling (`+1 tick` / `1 s`); if `end_tick <= deadline_tick`, remove plated dish and mark order `SERVED` at `end_tick`. |
+| `discard(item, state?)` | Validate held ingredient (optionally disambiguated by `state ∈ {RAW, CHOPPED, COOKED}`; if omitted, deterministic fallback order `RAW`, `CHOPPED`, `COOKED`, oldest `item_id`) or plated dish (`dish:<recipe_id>` or `dish_id`, rejecting non-null `state`) at call start; move to `bin`; remove at **end of handling** (`+1 tick` / `1 s`). |
+| `wait(seconds)` | Validate integer `1 <= seconds <= 120`; advance clock atomically by `seconds` ticks (`1 tick = 1 s`) while processing all intermediate world events. |
 
 **Frozen mid-action burn / expiry timing rules (identical in `env.py`, `exact_solver.py`, and `verify.py`):**
-1. **Call-start validation failure:** No walk occurs. Advance clock by `30 ticks` (`3.0 s`) while processing ordinary world events during those 30 ticks; record `status = "invalid"` with the first-failing `rc-v4.2` code (see Appendix B); cancel remaining queued calls in the batch.
-2. **Burn during `collect_cooked` travel (`start_tick < burn_tick <= arrival_tick`):** Chef walks to the appliance; at `burn_tick` `event:burned:<slot>` fires and frees the slot. If no matching `READY` slot remains at `arrival_tick` (or the explicit `slot_id` burned), pickup fails at `arrival_tick` with `status = "invalid"`, `reason_code = "BURNED_IN_TRANSIT"`, **no extra 3.0 s penalty** beyond completed travel, no handling occurs, and remaining queued calls are cancelled. *(In combined reliability metrics, `BURNED_IN_TRANSIT` is reported separately in reason-code breakdowns and NOT double-counted as both a burn and an invalid call.)*
-3. **Order expiration during `serve` travel or handling (`start_tick < deadline_tick < end_tick`):** At `deadline_tick`, `event:expired:<order>` fires (unless `end_tick == deadline_tick`, where service succeeds). If `deadline_tick < end_tick`, serve fails at `end_tick` with `status = "invalid"`, `reason_code = "EXPIRED_IN_TRANSIT"`, plated dish stays in hand, **no extra 3.0 s penalty** beyond completed walk+handling, and remaining queued calls are cancelled.
+1. **Call-start validation failure:** Advance clock by `3 ticks` (`3 s`) while processing ordinary world events during those 3 ticks; record `status = "invalid"` with the first-failing `rc-v4.2` code (see Appendix B); cancel remaining queued calls in the batch.
+2. **Immediate lift on `collect_cooked`:** Because transit is folded into the 1-tick handling duration and lifting happens immediately at `start_tick` (`ready_tick <= start_tick < burn_tick`), a valid `collect_cooked` frees the slot at `start_tick` and cannot burn during handling. (`BURNED_IN_TRANSIT` is retained in `rc-v4.2` and single-counted in combined reliability metrics for schema compatibility.)
+3. **Order expiration during `serve` handling (`start_tick < deadline_tick < end_tick`):** At `deadline_tick`, `event:expired:<order>` fires (unless `end_tick == deadline_tick`, where service succeeds at priority 4 before sibling priority-5 expiries). If `deadline_tick < end_tick`, serve fails at `end_tick` with `status = "invalid"`, `reason_code = "EXPIRED_IN_TRANSIT"`, plated dish stays in hand, **no extra 3 s penalty** beyond completed handling, and remaining queued calls are cancelled.
 4. **Same-tick event priority (frozen & unit-tested):**
    1. `event:arrived:<order>` (`PENDING -> ACTIVE`)
    2. `event:ready:<slot>` (`COOKING -> READY` at `ready_tick`; pickup valid for `ready_tick <= tick < burn_tick`)
@@ -131,7 +131,7 @@ Prevents clairvoyant pre-preparation for hidden future orders, preserves full fu
 - Already-started handling is nonpreemptible; interrupts cancel only *unexecuted* subsequent calls in the batch.
 
 **Provable early-stopping (retained from v3):**
-- Terminate immediately (`terminal = "early_stop_impossible"`) when **no** remaining `ACTIVE` or `PENDING` order can mathematically meet its deadline (`now_tick + min_remaining_ticks(order) > deadline_tick`, including `SERVE_TICKS = 5` and remaining mandatory chop/cook/plate/serve ticks with zero walk and infinite appliances). Preserves exact `Full Clear` and `Order Completion` without leaking hidden orders to any future turn.
+- Terminate immediately (`terminal = "early_stop_impossible"`) when **no** remaining `ACTIVE` or `PENDING` order can mathematically meet its deadline (`earliest_serve_tick(order) > deadline_tick`, using a sound relaxed absolute-tick lower bound with zero contention and infinite appliances). Preserves exact `Full Clear` and `Order Completion` without leaking hidden orders to any future turn.
 
 ---
 
@@ -164,16 +164,16 @@ def generate_kitchen(
     ...
 ```
 
-- Fixed arrival profile `v4_fixed_online`: `2` orders at `a_i = 0`, `2` hidden orders sampled uniformly on integer seconds `{20..75}` (`200..750 ticks`).
+- Fixed arrival profile `v4_fixed_online`: `2` orders at `a_i = 0`, `2` hidden orders sampled uniformly on integer seconds `{25..90}` (`25..90 ticks`).
 
 ### 4.1 Appliance Scarcity `R`
 
-1. **Deterministic peak demand `M_k` (M3 fix):** Compute pure earliest-feasible cooking interval overlap across realized orders: for each cooked ingredient `j` of order `i`, its earliest interval is `[a_i + min_prep_ticks(j), a_i + min_prep_ticks(j) + cook_time_ticks(j))` where `min_prep_ticks(j) = 5 (collect) + (10 if chop else 0) + 5 (cook_start)`. `M_k >= 1` is the maximum simultaneous overlap on appliance `k` among used appliances. Unused appliances always receive `m_k = 1` (never `0`, M2 fix).
+1. **Deterministic peak demand `M_k` (M3 fix):** Compute pure earliest-feasible cooking interval overlap across realized orders: for each cooked ingredient `j` of order `i`, its earliest interval is `[a_i + min_prep_ticks(j), a_i + min_prep_ticks(j) + cook_time_ticks(j))` where `min_prep_ticks(j) = 1 (collect) + (2 if chop else 0) + 1 (cook_start)`. `M_k >= 1` is the maximum simultaneous overlap on appliance `k` among used appliances. Unused appliances always receive `m_k = 1` (never `0`, M2 fix).
 2. **Slot allocation (M3 fix):** Let $C = \sum_{k \text{ used}} (M_k - 1)$. Use standard **round-half-up** for $B(R) = \lfloor (1 - R) C + 0.5 \rfloor$, and **Hamilton largest-remainder apportionment** (seeded tie-break) to assign $0 \le x_k \le M_k - 1$ with $\sum x_k = B(R)$ and $m_k = 1 + x_k$. Set $R_{\text{actual}} = 1 - \sum(m_k - 1) / C$.
 3. **Acceptance gates:**
    - For `K ∈ {2, 3, 4}` matched-`R` grids (`R ∈ {0.0, 0.5, 0.75}`): require `C >= 4` and `|R_actual - R| <= 0.10`.
    - For `K = 1` (`C <= 3` always): evaluate at `R = 0.0` (or `{0.0, 1.0}`) with `C >= 1`.
-   - **Binding scarcity gate when `R > 0` (M3 fix):** Require $\max\bigl(T_{\text{parallel}}(R) - T_{\text{parallel}}(0),\; h_{\text{parallel}}(R) - h_{\text{parallel}}(0)\bigr) \ge 50\text{ ticks}$ (`5.0 s`).
+   - **Binding scarcity gate when `R > 0` (M3 fix):** Require $\max\bigl(T_{\text{parallel}}(R) - T_{\text{parallel}}(0),\; h_{\text{parallel}}(R) - h_{\text{parallel}}(0)\bigr) \ge 5\text{ ticks}$ (`5 s`).
 
 ### 4.2 Exact Solver (`exact_solver.py`), Required Concurrency `P`, and `δ_online`
 
@@ -182,7 +182,7 @@ Install `ortools>=9.10` (`[project.optional-dependencies] v4 = ["ortools>=9.10"]
 **Exact modeling requirements (Phase-0 Verified):**
 1. **Integer-second `1 tick = 1 s` fixed-transit intervals:** Every chef action is a fixed-size interval (`1 s` short, `2 s` long) with `AddNoOverlap(chef_ivs)`—translating every idle gap losslessly into native `wait(seconds)` calls (`<= 120 s` chunks) with zero rounding drift.
 2. **Exact slot-occupancy boundary (`[start[cook], start[pickup])`):** Because `cook` checks for a free slot at `start[cook]` and `collect_cooked` lifts/frees the slot immediately at `start[pickup]` (`ready_tick <= start[pickup] < burn_tick`), model each appliance slot interval as `[start[cook], start[pickup])` (duration `cook_time + 1` to `cook_time + burn_window`).
-3. **Exact fungible release bounds (H1 fix):** Constrain the `r`-th chronological `collect` of each shared `(ingredient, chop, cook)` spec via a bijection to sorted arrival times `a_{(r)}`, and enforce `start[plate] >= a_i` and `start[serve] >= a_i`.
+3. **Exact fungible release bounds (H1 & M2 fixes):** Constrain the `r`-th chronological operation of each shared `(ingredient, op)` (`collect`, `chop`, `cook`) via a bijection to sorted arrival times `a_{(r)}`, and enforce `start[plate] >= a_i` and `start[serve] >= a_i` (or only `start[serve] >= a_i` under `allow_speculative_preparation=True`).
 4. **Strict order-by-order cross-order serial via 4 single-order solves + `4!` enumeration:** Because fixed-transit action durations are position-independent, solve 4 tiny single-order CP-SATs `L_i` under slots `m_k`, set `b_i = a_i + L_i`, and enumerate all `4! = 24` permutations (`start_k = max(C_{k-1}, a_{π(k)})`, `C_k = start_k + L_{π(k)}`) to obtain **100% exact `T_serial` and `h_serial` in < 0.05 s**.
 
 **Overlap advantage & deadlines with `δ_online = 8 s`:**

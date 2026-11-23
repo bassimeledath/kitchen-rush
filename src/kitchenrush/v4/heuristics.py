@@ -98,7 +98,7 @@ class SequentialPolicy(ReferencePolicy):
         tick = dyn["tick"]
         active = sorted([o for o in dyn["orders"] if o["status"] == "ACTIVE"], key=lambda o: (o["deadline_tick"], o["order_id"]))
         if not active:
-            return [ToolCall("wait", {"seconds": 1})]
+            return [ToolCall("wait", {"seconds": 10 if tick < 90 else 1})]
 
         # Serve any held dish first
         for o in active:
@@ -118,6 +118,15 @@ class SequentialPolicy(ReferencePolicy):
         # Plate if ready
         if len(unp) == len(have_set) and have_set == need_set:
             return [ToolCall("plate", {"recipe_id": target["recipe_id"]})]
+
+        # H4 fix: discard any held unplated item incompatible with target's recipe (e.g. after order expiry)
+        target_ings = {it["ingredient"]: _recipe_target_state(it) for it in rec}
+        for h in unp:
+            ing = h["ingredient"]
+            st = h["state"]
+            want_st = target_ings.get(ing)
+            if want_st is None or (want_st == "RAW" and st != "RAW") or (want_st == "CHOPPED" and st == "COOKED"):
+                return [ToolCall("discard", {"item": ing, "state": st})]
 
         # Cook any held ready-to-cook item
         for h in unp:
@@ -192,7 +201,7 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
             key=lambda o: self._order_priority(static_ctx, dyn, o),
         )
         if not active:
-            return [ToolCall("wait", {"seconds": 1})]
+            return [ToolCall("wait", {"seconds": 10 if tick < 90 else 1})]
 
         # 1. Serve any held plated dish immediately
         for o in active:
@@ -309,14 +318,16 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
         if rdy_all and dyn["free_hands"] > 0 and (rdy_all[0]["burn_tick"] - tick) <= 3:
             return [ToolCall("collect_cooked", {"ingredient": rdy_all[0]["ingredient"], "slot_id": rdy_all[0]["slot_id"]})]
 
-        # 8b. Discard deadweight unplated item if hands are incompatible with every active order (M7 fix)
-        if unp and target_o is None and not rdy_all:
+        # 8b. Discard deadweight/conflicting unplated items (H4 fix)
+        if unp and target_o is None:
             active_ings = {it["ingredient"] for o in active for it in menu[o["recipe_id"]]}
             for h in unp:
                 if h["ingredient"] not in active_ings:
                     return [ToolCall("discard", {"item": h["ingredient"], "state": h["state"]})]
-            # If hands hold items from multiple conflicting orders and cannot plate any, drop oldest unplated item
-            if dyn["free_hands"] == 0:
+            has_cooking = any(sl["status"] == "COOKING" and sl["ready_tick"] > tick for sl in dyn["slots"])
+            # Free a hand immediately if hands are full (including to rescue READY items),
+            # or break cross-order hand deadlock when nothing is cooking/ready.
+            if dyn["free_hands"] == 0 or (not has_cooking and not rdy_all):
                 return [ToolCall("discard", {"item": unp[0]["ingredient"], "state": unp[0]["state"]})]
 
         # 9. Wait for next ready event (cap blind wait to 15s early in episode so hidden orders are noticed without stalling)
