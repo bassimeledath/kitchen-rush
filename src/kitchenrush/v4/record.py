@@ -94,7 +94,7 @@ class EpisodeRecorder:
         model_meta: dict[str, Any],
         harness_limits: dict[str, Any],
         source_hash: str = "dev",
-        pricing_ref: dict[str, Any] | None = None,
+        pricing_ref: str | dict[str, Any] | None = None,
     ) -> None:
         self._append({
             "type": "meta",

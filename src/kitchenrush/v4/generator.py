@@ -239,6 +239,8 @@ def generate_matched_r_family(
     time_limit_s: float = 15.0,
 ) -> list[tuple[KitchenInstance, dict[str, Any]]]:
     """Generate matched-R instances holding recipes & arrivals fixed while independently certifying every R."""
+    if not R_values:
+        raise ValueError("R_values must be non-empty")
     for R in R_values:
         _validate_kpr(K, P, R, n_orders)
     rejections: list[dict[str, Any]] = []

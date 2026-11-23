@@ -47,6 +47,7 @@ CREATE TABLE episodes (
     K INTEGER NOT NULL,
     P REAL NOT NULL,
     R REAL NOT NULL,
+    allow_speculative_preparation INTEGER NOT NULL,
     n_orders INTEGER NOT NULL,
     served_orders INTEGER NOT NULL,
     protocol TEXT NOT NULL,
@@ -212,8 +213,8 @@ def build_index(
                     ),
                 )
 
-        # 2. Load episodes defensively from each unique campaign directory (H3 & M4 fixes)
-        witness_cache: dict[str, tuple[bool, str | None]] = {}
+        # 2. Load episodes defensively from each unique campaign directory (H3, H4, M1, M4, L1 fixes)
+        witness_cache: dict[tuple[str, str], tuple[bool, str | None]] = {}
         seen_cdirs: set[Path] = set()
         seen_episodes: dict[str, str] = {}
         for cdir in campaign_dirs:
@@ -237,11 +238,14 @@ def build_index(
                 records = _parse_jsonl_defensive(ep_path)
                 if len(records) < 2 or records[0].get("type") != "meta" or records[1].get("type") != "kitchen_ref":
                     continue
+                conn.execute("SAVEPOINT sp_ep")
                 try:
                     meta = records[0]
                     kref = records[1]
                     kitchen = kref.get("kitchen")
                     if not isinstance(kitchen, dict):
+                        conn.execute("ROLLBACK TO SAVEPOINT sp_ep")
+                        conn.execute("RELEASE SAVEPOINT sp_ep")
                         continue
                     final = next((r for r in reversed(records) if r.get("type") == "final"), None)
 
@@ -249,6 +253,8 @@ def build_index(
                     ep_sha = str(ver.get("episode_file_sha256") or "")
                     if ep_id in seen_episodes:
                         if seen_episodes[ep_id] == ep_sha:
+                            conn.execute("ROLLBACK TO SAVEPOINT sp_ep")
+                            conn.execute("RELEASE SAVEPOINT sp_ep")
                             continue
                         raise ValueError(f"Duplicate episode_id {ep_id!r} with conflicting file hashes")
                     seen_episodes[ep_id] = ep_sha
@@ -351,7 +357,7 @@ def build_index(
                     conn.execute(
                         """
                         INSERT INTO episodes VALUES (
-                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                         )
                         """,
                         (
@@ -364,6 +370,7 @@ def build_index(
                             int(kitchen["K"]),
                             float(kitchen["P"]),
                             float(kitchen["R"]),
+                            int(bool(kitchen.get("allow_speculative_preparation", False))),
                             len(kitchen["orders"]),
                             int(final["served"]) if final is not None else obs_served,
                             meta["protocol"],
@@ -405,7 +412,10 @@ def build_index(
                             "INSERT OR IGNORE INTO orders VALUES (?,?,?,?,?,?,?,?)",
                             (ep_id, oid, rid, n_prep, int(o["arrival_tick"]), int(o["deadline_tick"]), order_status[oid], order_served[oid]),
                         )
-                except (KeyError, TypeError, ValueError) as exc:
+                    conn.execute("RELEASE SAVEPOINT sp_ep")
+                except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
+                    conn.execute("ROLLBACK TO SAVEPOINT sp_ep")
+                    conn.execute("RELEASE SAVEPOINT sp_ep")
                     if "Duplicate episode_id" in str(exc):
                         raise
                     continue
@@ -429,6 +439,7 @@ def query_cell_summary(db_path: Path) -> list[dict[str, Any]]:
                 K,
                 P,
                 R,
+                allow_speculative_preparation,
                 COUNT(*) AS scorable_episodes,
                 SUM(CASE WHEN terminal = 'full_clear' THEN 1 ELSE 0 END) AS clears,
                 AVG(CASE WHEN terminal = 'full_clear' THEN 1.0 ELSE 0.0 END) AS clear_rate,
@@ -450,8 +461,8 @@ def query_cell_summary(db_path: Path) -> list[dict[str, Any]]:
                 END AS usd_per_cleared_order
             FROM episodes
             WHERE verified = 1 AND scorable = 1
-            GROUP BY model_setup, adapter_type, K, P, R
-            ORDER BY K, P, R, model_setup
+            GROUP BY model_setup, adapter_type, K, P, R, allow_speculative_preparation
+            ORDER BY allow_speculative_preparation, K, P, R, model_setup
             """
         ).fetchall()
         return [dict(r) for r in rows]

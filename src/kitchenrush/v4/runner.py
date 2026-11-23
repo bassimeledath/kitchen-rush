@@ -49,19 +49,38 @@ class SpendLedger:
     def _load(self) -> None:
         if not self.path.exists():
             return
-        raw_lines = [ln for ln in self.path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-        for idx, line in enumerate(raw_lines):
+        # H1 fix: scan in binary mode and repair/truncate a torn crash tail so future appends never corrupt spend.jsonl
+        raw_bytes = self.path.read_bytes()
+        lines = raw_bytes.splitlines(keepends=True)
+        last_valid_offset = 0
+        offset = 0
+        needs_truncate = False
+        for idx, b_line in enumerate(lines):
+            is_last = idx == len(lines) - 1
+            stripped = b_line.strip()
+            if not stripped:
+                offset += len(b_line)
+                last_valid_offset = offset
+                continue
+            if not b_line.endswith(b"\n"):
+                if is_last:
+                    needs_truncate = True
+                    break
+                raise ValueError(f"Unterminated spend ledger line {idx + 1} in {self.path}")
             try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                # H2 fix: tolerate a truncated crash tail line; reject mid-file corruption
-                if idx == len(raw_lines) - 1:
+                row = json.loads(b_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if is_last:
+                    needs_truncate = True
                     break
                 raise ValueError(f"Corrupt spend ledger line {idx + 1} in {self.path}: {exc}") from exc
             if not isinstance(row, dict):
-                if idx == len(raw_lines) - 1:
+                if is_last:
+                    needs_truncate = True
                     break
                 raise ValueError(f"Non-object spend ledger line {idx + 1} in {self.path}")
+            offset += len(b_line)
+            last_valid_offset = offset
             ev = row.get("event")
             if ev == "reserve":
                 self.reservations[row["reservation_id"]] = float(row["amount_usd"])
@@ -70,12 +89,20 @@ class SpendLedger:
                 if row.get("actual_usd") is not None:
                     self.settled_usd += float(row["actual_usd"])
                 else:
-                    # C3 fix: preserve unresolved missing-cost liability across resume!
-                    self.uncertain_usd += float(row.get("retained_uncertain_usd") or amt)
+                    # C3 & H1 fixes: preserve unresolved missing-cost liability across resume!
+                    retained = row.get("retained_uncertain_usd")
+                    self.uncertain_usd += float(retained) if retained is not None else amt
             elif ev == "release":
                 amt = self.reservations.pop(row.get("reservation_id"), 0.0)
                 if row.get("uncertain_billing"):
-                    self.uncertain_usd += amt
+                    retained = row.get("retained_usd")
+                    self.uncertain_usd += float(retained) if retained is not None else amt
+
+        if needs_truncate:
+            with self.path.open("r+b") as f:
+                f.truncate(last_valid_offset)
+                f.flush()
+                os.fsync(f.fileno())
 
     def _append(self, row: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,20 +121,21 @@ class SpendLedger:
 
     def reserve(self, amount_usd: float, request_id: str) -> tuple[bool, str | None, str]:
         with self._lock:
+            amt = round(float(amount_usd), 8)
             committed = self._committed_usd_unlocked()
-            if committed + amount_usd > self.cap_usd + 1e-9:
+            if committed + amt > self.cap_usd + 1e-9:
                 return (
                     False,
                     None,
-                    f"cap exceeded: committed=${committed:.4f} + reserve=${amount_usd:.4f} > cap=${self.cap_usd:.4f}",
+                    f"cap exceeded: committed=${committed:.4f} + reserve=${amt:.4f} > cap=${self.cap_usd:.4f}",
                 )
             rid = f"res_{uuid.uuid4().hex[:12]}"
-            self.reservations[rid] = float(amount_usd)
+            self.reservations[rid] = amt
             self._append({
                 "event": "reserve",
                 "reservation_id": rid,
                 "request_id": request_id,
-                "amount_usd": round(amount_usd, 6),
+                "amount_usd": amt,
                 "wall": round(time.time(), 6),
             })
             return True, rid, "ok"
@@ -125,7 +153,7 @@ class SpendLedger:
                 "reservation_id": reservation_id,
                 "request_id": request_id,
                 "actual_usd": actual_usd,
-                "retained_uncertain_usd": 0.0 if actual_usd is not None else round(reserved, 6),
+                "retained_uncertain_usd": 0.0 if actual_usd is not None else round(reserved, 8),
                 "wall": round(time.time(), 6),
             })
 
@@ -138,7 +166,7 @@ class SpendLedger:
                 "event": "release",
                 "reservation_id": reservation_id,
                 "uncertain_billing": uncertain_billing,
-                "retained_usd": round(amt, 6) if uncertain_billing else 0.0,
+                "retained_usd": round(amt, 8) if uncertain_billing else 0.0,
                 "note": note[:200],
                 "wall": round(time.time(), 6),
             })
@@ -156,8 +184,9 @@ def _append_run_ledger(runs_jsonl: Path, event: dict[str, Any]) -> None:
 
 
 def make_episode_id(campaign_id: str, instance_id: str, model_setup_id: str, attempt: int = 0) -> str:
-    safe_model = model_setup_id.replace(":", "_").replace("/", "_")
-    return f"{campaign_id}__{instance_id}__{safe_model}__r{attempt}"
+    safe_camp = campaign_id.replace("..", "_").replace("\\", "_").replace("/", "_").replace(":", "_")
+    safe_model = model_setup_id.replace("..", "_").replace("\\", "_").replace("/", "_").replace(":", "_")
+    return f"{safe_camp}__{instance_id}__{safe_model}__r{attempt}"
 
 
 def create_campaign(
@@ -181,6 +210,7 @@ def create_campaign(
 
     planned_episodes: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
+    seen_ep_ids: set[str] = set()
     for inst in instances:
         for adapter in adapters:
             pair = (inst.instance_id, adapter.name)
@@ -188,6 +218,9 @@ def create_campaign(
                 raise ValueError(f"Duplicate planned (instance_id, model_setup_id) pair: {pair}")
             seen_pairs.add(pair)
             ep_id = make_episode_id(campaign_id, inst.instance_id, adapter.name, attempt=0)
+            if ep_id in seen_ep_ids:
+                raise ValueError(f"Sanitized episode_id collision: {ep_id!r} for {pair}")
+            seen_ep_ids.add(ep_id)
             planned_episodes.append({
                 "episode_id": ep_id,
                 "instance_id": inst.instance_id,
@@ -287,6 +320,10 @@ def run_episode(
     empty_turns = 0
     truncated_turns = 0
     runner_error: str | None = None
+
+    # M3 fix: validate API key availability before creating episode JSONL file
+    if isinstance(adapter, OpenRouterToolAdapter):
+        adapter.ensure_ready()
 
     with EpisodeRecorder(episode_path) as rec:
         rec.write_meta(
@@ -482,15 +519,18 @@ def resume_campaign(
         raise FileNotFoundError(f"Campaign manifest not found: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     by_name = {a.name: a for a in adapters}
-    for m_name in manifest.get("model_setups", {}):
+    for m_name, m_meta in manifest.get("model_setups", {}).items():
         if m_name not in by_name:
             raise ValueError(f"Missing adapter for manifest model_setup {m_name!r}")
+        if dict(by_name[m_name].metadata) != m_meta:
+            raise ValueError(f"Adapter metadata mismatch for manifest model_setup {m_name!r}")
 
     ledger = SpendLedger(campaign_dir / "spend.jsonl", float(manifest.get("campaign_cap_usd", 12.0)))
     runs_jsonl = campaign_dir / "runs.jsonl"
     ep_dir = campaign_dir / "episodes"
     ver_dir = campaign_dir / "verification"
     ver_dir.mkdir(parents=True, exist_ok=True)
+    witness_cache: dict[tuple[str, str], tuple[bool, str | None]] = {}
 
     executed = 0
     skipped = 0
@@ -534,7 +574,7 @@ def resume_campaign(
                 "error": res["runner_error"],
             },
         )
-        ver = verify_episode(ep_path, instances_root=instances_root, manifest=manifest)
+        ver = verify_episode(ep_path, instances_root=instances_root, manifest=manifest, witness_cache=witness_cache)
         (ver_dir / f"{ep_id}.json").write_text(json.dumps(ver, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         _append_run_ledger(
             runs_jsonl,

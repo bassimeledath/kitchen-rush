@@ -174,14 +174,15 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
     for e in ep_rows:
         e["reason_counts"] = rc_by_ep.get(e["episode_id"], {})
 
-    by_cell: dict[tuple[str, int, float, float], list[dict[str, Any]]] = defaultdict(list)
+    by_cell: dict[tuple[str, int, float, float, int], list[dict[str, Any]]] = defaultdict(list)
     for e in ep_rows:
-        by_cell[(e["model_setup"], int(e["K"]), float(e["P"]), float(e["R"]))].append(e)
+        spec_flag = int(e.get("allow_speculative_preparation", 0))
+        by_cell[(e["model_setup"], int(e["K"]), float(e["P"]), float(e["R"]), spec_flag)].append(e)
 
     cells = []
-    for (model, K, P, R), eps in sorted(by_cell.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][3], kv[0][0])):
+    for (model, K, P, R, spec_flag), eps in sorted(by_cell.items(), key=lambda kv: (kv[0][4], kv[0][1], kv[0][2], kv[0][3], kv[0][0])):
         m = compute_cell_metrics(eps)
-        cells.append({"model_setup": model, "K": K, "P": P, "R": R, **m})
+        cells.append({"model_setup": model, "K": K, "P": P, "R": R, "allow_speculative_preparation": bool(spec_flag), **m})
 
     primary_attempted = sum(1 for e in ep_rows if e.get("precommitted_primary", 1))
     eff_planned = planned_total if planned_total is not None else primary_attempted
@@ -207,7 +208,7 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         "| :---: | :--- | :---: | ---: | ---: | ---: | ---: | :-: |",
     ]
     for cell in summary["cells"]:
-        kpr = f"({cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})"
+        kpr = f"({cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})" + (" [spec]" if cell.get("allow_speculative_preparation") else "")
         n = cell["scorable"]
         if n == 0:
             lines.append(f"| {kpr} | `{cell['model_setup']}` | 0/0 | — | — | — | — | — |")

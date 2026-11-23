@@ -18,8 +18,10 @@ from .schema import GRID_SIZE, STATION_COORDS, KitchenInstance, ToolCall
 def build_v4_replay_from_jsonl(episode_jsonl_path: Path) -> dict[str, Any]:
     """Deterministically replay a v4 JSONL episode and return a `kr-replay-v4` replay document (H4 & M2 fixes)."""
     records = _parse_jsonl_defensive(episode_jsonl_path)
-    meta = next(r for r in records if r.get("type") == "meta")
-    kref = next(r for r in records if r.get("type") == "kitchen_ref")
+    meta = next((r for r in records if r.get("type") == "meta"), None)
+    kref = next((r for r in records if r.get("type") == "kitchen_ref"), None)
+    if meta is None or kref is None:
+        raise ValueError(f"Episode JSONL {episode_jsonl_path} missing required meta/kitchen_ref records")
     final = next((r for r in reversed(records) if r.get("type") == "final"), None)
     executed_req_ids = {
         r.get("request_id") for r in records if r.get("type") == "turn_result" and r.get("request_id") is not None

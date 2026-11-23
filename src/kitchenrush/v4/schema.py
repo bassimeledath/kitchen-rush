@@ -188,7 +188,7 @@ ALL_REASON_CODES = frozenset({
 })
 
 
-def frozen_physics_dict() -> dict[str, Any]:
+def frozen_physics_dict(*, allow_speculative_preparation: bool = False) -> dict[str, Any]:
     return {
         "protocol": PROTOCOL,
         "config_version": CONFIG_VERSION,
@@ -214,7 +214,7 @@ def frozen_physics_dict() -> dict[str, Any]:
         "a_band": [A_MIN, A_MAX],
         "r_tolerance": R_TOLERANCE,
         "binding_min_ticks": BINDING_MIN_TICKS,
-        "allow_speculative_preparation": False,
+        "allow_speculative_preparation": bool(allow_speculative_preparation),
     }
 
 
@@ -430,6 +430,10 @@ class KitchenInstance:
     capacities: dict[str, int]
     horizon_tick: int
     physics: dict[str, Any] = field(default_factory=frozen_physics_dict)
+
+    def __post_init__(self) -> None:
+        if self.allow_speculative_preparation and self.physics == frozen_physics_dict(allow_speculative_preparation=False):
+            object.__setattr__(self, "physics", frozen_physics_dict(allow_speculative_preparation=True))
 
     def to_dict(self) -> dict[str, Any]:
         return {

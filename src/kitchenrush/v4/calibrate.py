@@ -151,7 +151,7 @@ def calibrate_candidate(
     if T_serial < 0:
         return CalibrationResult(False, "SOLVER_SOLO", "solo_L not OPTIMAL", None, (), diag, tuple(solver_runs))
 
-    horizon = max(900, T_serial + 150)
+    horizon = max(900, T_serial + 150, max(b_ticks.values()) + h_serial + 50)
     run_T = solve_parallel_cpsat(
         list(draft_orders),
         menu,

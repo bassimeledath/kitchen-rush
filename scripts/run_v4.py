@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from kitchenrush.v4.adapters import PolicyAdapter  # noqa: E402
+from kitchenrush.v4.env import KitchenEnv  # noqa: E402
 from kitchenrush.v4.generator import (  # noqa: E402
     generate_kitchen,
     load_instance,
@@ -74,6 +75,8 @@ class _InstanceWitnessRouter(ReferencePolicy):
 def cmd_build_bank(args: argparse.Namespace) -> None:
     inst_root = Path(args.instances_dir)
     levels = [x.strip() for x in args.levels.split(",") if x.strip()]
+    if len(levels) != len(set(levels)):
+        raise SystemExit(f"Duplicate levels in --levels: {levels}")
     level_order = list(LEVEL_PRESETS.keys())
     bank_entries = []
     for lname in levels:
@@ -117,10 +120,10 @@ def cmd_run_baselines(args: argparse.Namespace) -> None:
             by_sig: dict[str, list[list[ToolCall]]] = {}
             for inst, val in loaded:
                 assert val is not None
-                menu_json = {rid: [it.to_dict() for it in rec.ingredients] for rid, rec in sorted(inst.menu.items())}
-                rules_json = {k: v.to_dict() for k, v in sorted(inst.ingredient_rules.items())}
+                # C3 fix: derive static_ctx directly from KitchenEnv(inst).static_context() so writer & reader keys match 100%
+                ctx = KitchenEnv(inst).static_context()
                 t0_orders = [(o.order_id, o.recipe_id, o.deadline_tick) for o in inst.orders if o.arrival_tick == 0]
-                key = _witness_router_key(menu_json, inst.capacities, rules_json, t0_orders)
+                key = _witness_router_key(ctx["menu"], ctx["appliance_slots"], ctx["ingredient_rules"], t0_orders)
                 batches = [
                     [ToolCall(c["name"], dict(c["arguments"])) for c in b]
                     for b in val["witness_batches"]

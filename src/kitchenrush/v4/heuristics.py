@@ -106,6 +106,12 @@ class SequentialPolicy(ReferencePolicy):
                 self._target_order_id = None
                 return [ToolCall("serve", {"order_id": o["order_id"]})]
 
+        # H2 fix: discard any orphaned plated dish whose order expired (prevents permanent hand-slot loss on K=4)
+        active_rids = {o["recipe_id"] for o in active}
+        for h in dyn["hands"]:
+            if h["kind"] == "dish" and h["recipe_id"] not in active_rids:
+                return [ToolCall("discard", {"item": f"dish:{h['recipe_id']}"})]
+
         if self._target_order_id not in {o["order_id"] for o in active}:
             self._target_order_id = active[0]["order_id"]
         target = next(o for o in active if o["order_id"] == self._target_order_id)
@@ -208,6 +214,12 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
             if any(h["kind"] == "dish" and h["recipe_id"] == o["recipe_id"] for h in dyn["hands"]):
                 return [ToolCall("serve", {"order_id": o["order_id"]})]
 
+        # 1b. H2 fix: discard any orphaned plated dish matching no active order
+        active_rids = {o["recipe_id"] for o in active}
+        for h in dyn["hands"]:
+            if h["kind"] == "dish" and h["recipe_id"] not in active_rids:
+                return [ToolCall("discard", {"item": f"dish:{h['recipe_id']}"})]
+
         unp = [h for h in dyn["hands"] if h["kind"] == "ingredient"]
         have_set = {(h["ingredient"], h["state"]) for h in unp}
 
@@ -258,10 +270,11 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
             if rdy_all and dyn["free_hands"] > 0 and (rdy_all[0]["burn_tick"] - tick) <= 5:
                 return [ToolCall("collect_cooked", {"ingredient": rdy_all[0]["ingredient"], "slot_id": rdy_all[0]["slot_id"]})]
 
-        # 7. Select one compatible target assembly order
+        # 7. Select one compatible target assembly order (H2 fix: duplicate held ingredients cannot plate any recipe)
         target_o = None
         best_key = None
-        for o in active:
+        no_dup_ings = len(unp) == len({h["ingredient"] for h in unp})
+        for o in (active if no_dup_ings else []):
             rec = menu[o["recipe_id"]]
             need = {(it["ingredient"], _recipe_target_state(it)) for it in rec}
             if not all(

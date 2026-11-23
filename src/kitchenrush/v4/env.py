@@ -271,6 +271,8 @@ class KitchenEnv:
         self.t0_events: list[dict[str, Any]] = []
         self.t0_changes: list[list[Any]] = []
         self._advance_events_to(0, self.t0_events, self.t0_changes)
+        if self.tick >= self.instance.horizon_tick:
+            self._check_terminal(self.t0_changes)
 
     # ------------------------------------------------------------------
     # Canonical Flat State & Change Recording
@@ -602,7 +604,7 @@ class KitchenEnv:
                     elif has_raw and rule.cookable_from == "CHOPPED":
                         ready_t = self.tick + DUR_LONG + DUR_SHORT + rule.cook_time + DUR_SHORT
                     else:
-                        ready_t = self.tick + DUR_SHORT + (DUR_LONG if it.chop else 0) + DUR_SHORT + rule.cook_time + DUR_SHORT
+                        ready_t = self.tick + DUR_SHORT + (DUR_LONG if rule.cookable_from == "CHOPPED" else 0) + DUR_SHORT + rule.cook_time + DUR_SHORT
             else:
                 has_raw = any(h in self.items and self.items[h].ingredient == it.ingredient and self.items[h].state == "RAW" for h in self.hands)
                 if it.chop:
@@ -734,10 +736,12 @@ class KitchenEnv:
             self.agent_reason_code = None
             self._emit_diff(call_id, changes_out)
             ints = self._advance_events_to(self.tick + secs, events_out, changes_out)
+            elapsed_s = self.tick - start_t
+            self.agent_call_note = f"waited {elapsed_s}s"
             self.chef_activity = "idle"
             self.chef_activity_call = None
             self._emit_diff(call_id, changes_out)
-            return ActionOutcome(call_idx, call_id, call.provider_call_id, name, dict(args), "done", None, f"waited {secs}s", start_t, self.tick), ints
+            return ActionOutcome(call_idx, call_id, call.provider_call_id, name, dict(args), "done", None, self.agent_call_note, start_t, self.tick), ints
 
         # ---- collect(ingredient) ----
         if name == "collect":
@@ -790,17 +794,20 @@ class KitchenEnv:
             self.chef_activity = "handling"
             self.chef_activity_call = call_id
             self._emit_diff(call_id, changes_out)
-            self.busy_ticks += DUR_LONG
             end_t = self.tick + DUR_LONG
             ints = self._advance_events_to(end_t, events_out, changes_out)
+            self.busy_ticks += (self.tick - start_t)
             if self.tick >= end_t:
                 self.items[raw_hid].state = "CHOPPED"
                 self.items[raw_hid].chopped = True
+                note = f"chopped {ing} ({raw_hid})"
+            else:
+                note = f"chop {ing} interrupted by horizon"
             self.chef_activity = "idle"
             self.chef_activity_call = None
             self.agent_call_index = call_idx
             self.agent_call_status = "done"
-            self.agent_call_note = f"chopped {ing} ({raw_hid})"
+            self.agent_call_note = note
             self.agent_reason_code = None
             self._emit_diff(call_id, changes_out)
             return ActionOutcome(call_idx, call_id, call.provider_call_id, name, dict(args), "done", None, self.agent_call_note, start_t, self.tick), ints
@@ -952,10 +959,9 @@ class KitchenEnv:
             self.chef_activity = "handling"
             self.chef_activity_call = call_id
             self._emit_diff(call_id, changes_out)
-            self.busy_ticks += DUR_LONG
             end_t = self.tick + DUR_LONG
             ints = self._advance_events_to(end_t, events_out, changes_out)
-            did = ""
+            self.busy_ticks += (self.tick - start_t)
             if self.tick >= end_t:
                 for h in unplated_ids:
                     self.hands.remove(h)
@@ -964,11 +970,14 @@ class KitchenEnv:
                 self._next_dish_num += 1
                 self.dishes[did] = DishRecord(did, rid, sorted(unplated_ids), "hand", self._next_dish_num)
                 self.hands.append(did)
+                note = f"plated {rid} ({did})"
+            else:
+                note = f"plate {rid} interrupted by horizon"
             self.chef_activity = "idle"
             self.chef_activity_call = None
             self.agent_call_index = call_idx
             self.agent_call_status = "done"
-            self.agent_call_note = f"plated {rid} ({did})"
+            self.agent_call_note = note
             self.agent_reason_code = None
             self._emit_diff(call_id, changes_out)
             return ActionOutcome(call_idx, call_id, call.provider_call_id, name, dict(args), "done", None, self.agent_call_note, start_t, self.tick), ints

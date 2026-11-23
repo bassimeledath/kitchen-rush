@@ -63,7 +63,7 @@ Empirically verified across **628 exact CP-SAT solves (`100.0% OPTIMAL`, `0.0%` 
 
 **Chef-bottleneck acceptance gate:** Evaluated on the accepted `h_parallel` reference schedule:
 $$\text{chef\_busy\_share} = \frac{\text{handling\_ticks} + \text{walking\_ticks}}{\text{total\_elapsed\_ticks}} \le 0.40$$
-where the numerator sums chef handling + walking ticks (excluding deliberate `wait` ticks) and the denominator is full active makespan (first release to final service, **including** unattended cooking/wait elapsed ticks). Record `chef_busy_share`, walking ticks, and per-cell rejection rates in `validation.json`.
+where the numerator sums chef handling + folded transit ticks (`chef_busy_ticks`, excluding deliberate `wait` ticks) and the denominator is full active makespan (first release to final service, **including** unattended cooking/wait elapsed ticks). Record `chef_busy_share`, `chef_busy_ticks`, and per-cell rejection rates in `validation.json`.
 
 ### 2.3 Recipes, Item States, and Capped-Supply Fungible Demand Gating
 
@@ -141,12 +141,12 @@ Prevents clairvoyant pre-preparation for hidden future orders, preserves full fu
 
 $$N_{\text{prep}}(K) = K + 1, \qquad Q_{\text{types}}(K) = \min\Bigl(1 + \Bigl\lfloor \frac{K + 2}{2} \Bigr\rfloor,\; M\Bigr)$$
 
-| `K` | `N_prep` | `Q_types` | Recipe shape (distinct ingredients) | Non-wait acts (`n = 4`) | Supported `R` grid |
+| `K` | `N_prep` | `Q_types` | Recipe shape (2–4 distinct ingredients; minimal shape shown) | Median non-wait acts (`n = 4`) | Supported `R` grid |
 | :-: | :-: | :-: | :--- | :-: | :--- |
-| **1** | 2 | 2 | 2 ing: 1 chop + 1 cook (1 app) | 28 | **`R = 0.0`** (or `{0.0, 1.0}`; see C4) |
-| **2** | 3 | 3 | 3 ing: 1 chop + 2 cooks (2 apps) | 40 | **`R ∈ {0.0, 0.5, 0.75}`** (`C >= 4`) |
-| **3** | 4 | 3 | 3 ing: 2 chops + 2 cooks (2 apps) | 44 | **`R ∈ {0.0, 0.5, 0.75}`** (`C >= 4`) |
-| **4** | 5 | 4 | 4 ing: 2 chops + 3 cooks (3 apps) | 56 | **`R ∈ {0.0, 0.5, 0.75}`** (`C >= 4`) |
+| **1** | 2 | 2 | 2–4 ing: 1 chop + 1 cook (1 app) + optional raw | ~42 | **`R = 0.0`** (or `{0.0, 1.0}`; see C4) |
+| **2** | 3 | 3 | 2–4 ing: 1 chop + 2 cooks (2 apps) + optional raw | ~50–51 | **`R ∈ {0.0, 0.5, 0.75}`** (`C >= 4`) |
+| **3** | 4 | 3 | 2–4 ing: 2 chops + 2 cooks (2 apps) + optional raw | ~56 | **`R ∈ {0.0, 0.5, 0.75}`** (`C >= 4`) |
+| **4** | 5 | 4 | 3–4 ing: 2 chops + 3 cooks (3 apps) + optional raw | ~66 | **`R ∈ {0.0, 0.5, 0.75}`** (`C >= 4`) |
 
 **Fixed-size menu (`M_recipes = 8`):** `generate_recipe_menu(K, seed, catalog)` deterministically generates **8 distinct recipes** all conforming to `(N_prep(K), Q_types(K))` under one consistent 12-ingredient `ingredient_rules` table. The 4 orders sample from this menu with replacement.
 
@@ -213,7 +213,7 @@ While `(K, P, R)` remains the underlying 3-factor experimental system for orthog
 
 ## 5. Agent Harness, Baselines, and Scoring
 
-- **Reference policies:** `Sequential`, `GreedyOverlap`, `EDD`, `MinSlack`, `OnlineBest` (strongest no-lookahead policy), and `OfflineWitness` (explicitly labeled clairvoyant). Always publish `OnlineBest` vs. `OfflineWitness` clear rates per `(K, R, P)` cell to expose any residual online-information gap (H5).
+- **Reference policies:** `Sequential`, `GreedyOverlap`, `EDD`, `MinSlack`, `SmartOnline` (strongest no-lookahead policy), and `OfflineWitness` (explicitly labeled clairvoyant). Always publish `SmartOnline` vs. `OfflineWitness` clear rates per `(K, R, P)` cell to expose any residual online-information gap (H5).
 - **Primary & secondary metrics:** Full-clear rate (primary, 95% Wilson CI); Order completion; Reliability (`invalids`, `burns`, `BURNED_IN_TRANSIT`, `EXPIRED_IN_TRANSIT`, `empty_turns`, `truncated_turns` per 100 actions without double-counting); Output tokens / cleared order; USD / cleared order (`no clear` if 0 clears; `cost_complete = 1` strictly requires `cost_source == "provider"` on all billed turns, never estimated fallback — M5).
 - **Cost & campaign design (M5):** Tier-stratified cost estimates at `K = 1..4` (`15–25` turns at `K = 4`): small/medium models **`$0.01–$0.35/ep`**, standard frontier (`$15/M` out) **`$0.30–$1.20/ep`**, ultra-expensive reasoning (`$75/M` out) **`$1.50–$5.00/ep`**. Prefer matched 1D/2D slices (~10–12 cells × `>= 20` held-out seeds) for live frontier campaigns rather than a dense 36-cell cube.
 
@@ -228,14 +228,14 @@ Artifact layout unchanged (`runs/v4/instances/<instance_id>/{kitchen,validation}
 1. **Three-Record Append-Only Turn Lifecycle (C5 fix):**
    - `request_intent` (**fsync before HTTP send**): turn, `request_id = "<ep>:t<turn>:a<attempt>"`, tick, `state_at_tick_sha256`, logical `request.delta`, `request.params` (incl. `cache_policy`), `tool_schemas_sha256`, `full_sha256` (logical canonical JSON), optional `wire_sha256` (cache-decorated HTTP body), `spend_reservation_usd`, `intent_wall`.
    - `model_response` (**fsync after HTTP response, before tool execution**): `request_id`, unmodified `response` (subject to documented secret policy), exact `assistant_message_for_history` (preserving `content`, `tool_calls[:8]`, and provider reasoning payloads such as OpenRouter `reasoning_details` / Anthropic thinking blocks), normalized `batch`, `http_status`, `error`, `finish_reason`, `turn_issue`, `usage`, `cost` (`reported_usd`, `cost_source`, `list_usd`, `price_id`), `timing`, `served_by`.
-   - `turn_result` (**fsync after tool execution**): `request_id`, `turn`, `tick_after`, `state_at_tick_sha256`, executed `actions` (with `status`, `reason_code`, `start_tick`, `arrival_tick`, `end_tick`, `note`, `provider_call_id`), `events`, `changes` rows, `cancelled_call_ids`, `terminated`, `terminal_reason`.
+   - `turn_result` (**fsync after tool execution**, preceded by individual `change` records): `request_id`, `turn`, `tick_after`, `state_at_tick_sha256`, executed `actions` (with `status`, `reason_code`, `start_tick`, `arrival_tick`, `end_tick`, `note`, `provider_call_id`), `events`, `cancelled_call_ids`, `cancel_cause`, `terminated`, `terminal_reason`.
    - *(For zero-API reference policies, set `adapter_type = "policy"` in `meta` and emit `policy_decision` + `turn_result` records — L2.)*
 
 2. **Logical vs. Wire Request Hashing & Multi-Turn Safety (M1 fix):**
    - `full_sha256` hashes canonical JSON (`sort_keys=True, separators=(",", ":"), allow_nan=False`) of `{"messages": logical_messages, "params": params, "tools": tool_schemas}`.
    - A single pure function `apply_cache_policy(logical_payload, cache_policy)` is shared by `adapters.py` and `verify.py` to compute/verify `wire_sha256`.
    - On retried turns (`a0` failed, `a1` succeeded), `verify_episode()` asserts identical `full_sha256` across attempts and advances `logical_messages` **only on the winning attempt**.
-   - Every `tool_call_id` retained in `assistant_message_for_history` (`tool_calls[:8]`) MUST receive a matching `role: "tool"` message in the next `request.delta` (including cancelled calls with `{"status": "cancelled", "cause": ...}`).
+   - Every `tool_call_id` retained in `assistant_message_for_history` (`tool_calls[:8]`) MUST receive a matching `role: "tool"` message in the next `request.delta` (including cancelled calls with `{"status": "cancelled", "reason_code": null, "note": ...}`).
 
 3. **Strict Pre-Send Retries vs. Uncertain Billing (H4 fix):**
    - **Safe in-episode retry (max 2 retries):** Strictly pre-send DNS / `ConnectionRefusedError`, `HTTP 429`, and `HTTP 503` with a provider-confirmed pre-dispatch error body. Log `request_intent` + failed `model_response` (`response: null`, `cost.reported_usd: 0.0`, `cost_source: "non_billed"`) and release spend reservation before retrying.

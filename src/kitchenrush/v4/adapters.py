@@ -61,6 +61,7 @@ class ModelSpec:
     # "auto" selects provider default; explicit "none" disables caching (M4 fix)
     cache_policy: str = "auto"
     route_order: tuple[str, ...] | None = None
+    tool_choice: str | None = None
 
 
 @dataclass
@@ -97,9 +98,6 @@ class AgentAdapter(ABC):
 
     def reset(self) -> None:
         pass
-
-    def max_turn_reserve_usd(self) -> float:
-        return 0.0
 
 
 class PolicyAdapter(AgentAdapter):
@@ -240,8 +238,16 @@ def load_openrouter_key(env_paths: tuple[Path, ...] | None = None) -> str:
     raise RuntimeError("OPENROUTER_API_KEY not set in environment or .env")
 
 
+VALID_CACHE_POLICIES = frozenset({"none", "anthropic_ephemeral_latest", "google_ephemeral_latest", "openai_auto"})
+_UNCERTAIN_HTTP_CODES = frozenset({408, 500, 502, 504, 520, 521, 522, 524})
+
+
 def _classify_error(code: int | None, err_obj: Any) -> tuple[bool, bool]:
     """Classify provider/HTTP error into (safe_retry, known_non_billed) (H1 & H3 fixes)."""
+    # H3 fix: outer HTTP 408/500/502/504/52x are ALWAYS uncertain billing, never non-billed
+    if code in _UNCERTAIN_HTTP_CODES:
+        return False, False
+
     parsed = err_obj
     if isinstance(err_obj, str):
         try:
@@ -252,18 +258,23 @@ def _classify_error(code: int | None, err_obj: Any) -> tuple[bool, bool]:
     err = parsed.get("error") if isinstance(parsed, dict) and "error" in parsed else parsed
     embedded_code: int | None = None
     msg = ""
+    metadata: dict[str, Any] = {}
     if isinstance(err, dict):
         ec = err.get("code")
         if isinstance(ec, int) and not isinstance(ec, bool):
             embedded_code = ec
         msg = str(err.get("message", "")).lower()
+        if isinstance(err.get("metadata"), dict):
+            metadata = err["metadata"]
     elif isinstance(err, str):
         msg = err.lower()
+
+    has_upstream_provider = bool(metadata.get("provider_name")) or ("upstream" in str(metadata).lower())
 
     # Explicitly reject upstream / mid-stream markers -> never retry, uncertain billing
     if any(k in msg for k in ("provider returned error", "upstream", "mid-stream", "stream interrupted")):
         return False, False
-    if embedded_code in (408, 500, 502, 504, 520, 521, 522, 524):
+    if embedded_code in _UNCERTAIN_HTTP_CODES:
         return False, False
 
     # Auth / credit / client errors -> never retry, known non-billed
@@ -278,22 +289,20 @@ def _classify_error(code: int | None, err_obj: Any) -> tuple[bool, bool]:
     if code == 429 or embedded_code == 429:
         return (code == 429), True
 
-    # Confirmed pre-dispatch 503 (never upstream)
+    # Confirmed pre-dispatch 503 (never when upstream metadata.provider_name is present)
     pre_dispatch_phrases = (
         "no endpoints",
         "no allowed providers",
-        "capacity",
         "model is currently overloaded",
-        "temporarily unavailable",
     )
-    if code == 503 and any(k in msg for k in pre_dispatch_phrases):
+    if code == 503 and not has_upstream_provider and any(k in msg for k in pre_dispatch_phrases):
         return True, True
 
     # Confirmed pre-dispatch HTTP-200 JSON error (non-billed, no auto-retry)
-    if code == 200 and any(k in msg for k in ("no endpoints", "no allowed providers")):
+    if code == 200 and not has_upstream_provider and any(k in msg for k in ("no endpoints", "no allowed providers")):
         return False, True
 
-    # Everything else (408, 500, 502, 504, 52x, unconfirmed 503, unknown HTTP-200 error) -> uncertain billing
+    # Everything else (unconfirmed 503, upstream 503, unknown HTTP-200 error) -> uncertain billing
     return False, False
 
 
@@ -318,12 +327,18 @@ def build_followup_delta(
     dyn_state: dict[str, Any],
 ) -> list[dict[str, Any]]:
     delta: list[dict[str, Any]] = []
-    by_pid = {a["provider_call_id"]: a for a in prev_actions if a.get("provider_call_id")}
+    by_pid = {
+        a["provider_call_id"]: a
+        for a in prev_actions
+        if isinstance(a.get("provider_call_id"), str) and a.get("provider_call_id")
+    }
     raw_tcs = (prev_asst_msg or {}).get("tool_calls") or []
     aligned = len(prev_actions) == len(raw_tcs)
     for idx, tc in enumerate(raw_tcs):
+        if not isinstance(tc, dict):
+            continue
         tc_id = tc.get("id")
-        if not tc_id:
+        if not isinstance(tc_id, str) or not tc_id:
             continue
         # Match positionally first when aligned & IDs agree (L6 fix for duplicate tool_call.id),
         # otherwise match by provider_call_id.
@@ -370,6 +385,18 @@ class OpenRouterToolAdapter(AgentAdapter):
         self.max_pre_send_retries = max_pre_send_retries
         self.retry_backoff_s = float(retry_backoff_s)
         self.cache_policy = _default_cache_policy(spec.model_id) if spec.cache_policy == "auto" else spec.cache_policy
+        if self.cache_policy not in VALID_CACHE_POLICIES:
+            raise ValueError(f"Unknown cache_policy {self.cache_policy!r}; valid: {sorted(VALID_CACHE_POLICIES)}")
+        if spec.tool_choice is not None:
+            self.tool_choice = spec.tool_choice
+        elif spec.model_id.lower().startswith("anthropic/") and spec.reasoning:
+            self.tool_choice = "auto"
+        else:
+            self.tool_choice = "required"
+
+    def ensure_ready(self) -> None:
+        if self._transport is None and not self._api_key:
+            self._api_key = load_openrouter_key()
 
     @property
     def name(self) -> str:
@@ -385,19 +412,16 @@ class OpenRouterToolAdapter(AgentAdapter):
             "reasoning": self.spec.reasoning,
             "temperature": self.spec.temperature,
             "cache_policy": self.cache_policy,
-            "tool_choice": "required",
+            "tool_choice": self.tool_choice,
             "input_price_per_m": self.spec.input_price_per_m,
             "output_price_per_m": self.spec.output_price_per_m,
         }
-
-    def max_turn_reserve_usd(self) -> float:
-        return (16000 * 1.25 * self.spec.input_price_per_m + self.spec.max_tokens * self.spec.output_price_per_m) / 1e6
 
     def build_params(self) -> dict[str, Any]:
         params: dict[str, Any] = {
             "model": self.spec.model_id,
             "max_tokens": self.spec.max_tokens,
-            "tool_choice": "required",
+            "tool_choice": self.tool_choice,
             "cache_policy": self.cache_policy,
         }
         if self.spec.temperature is not None:
@@ -445,7 +469,7 @@ class OpenRouterToolAdapter(AgentAdapter):
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return int(resp.status), json.loads(resp.read().decode("utf-8"))
+            return int(resp.status), json.loads(resp.read().decode("utf-8"), parse_constant=_reject_nan_constant)
 
     def execute_turn(
         self,
@@ -511,8 +535,11 @@ class OpenRouterToolAdapter(AgentAdapter):
             except urllib.error.HTTPError as exc:
                 latency_s = round(time.monotonic() - t0, 4)
                 recv_wall = round(time.time(), 6)
-                # H1 fix: read up to 64 KB for JSON parsing; truncate only for logs/errors
-                raw_err_body = exc.read(65536).decode("utf-8", errors="replace")
+                # H1 & H3 fixes: guard exc.read() against socket/stream errors; read up to 64 KB for JSON parsing
+                try:
+                    raw_err_body = exc.read(65536).decode("utf-8", errors="replace")
+                except (OSError, TimeoutError, http.client.HTTPException):
+                    raw_err_body = ""
                 err_body = raw_err_body[:400]
                 code = int(exc.code)
                 safe_retry, known_non_billed = _classify_error(code, raw_err_body)
@@ -548,7 +575,7 @@ class OpenRouterToolAdapter(AgentAdapter):
                 raise ProviderError(
                     f"HTTP {code}: {err_body}", code, uncertain_billing=uncertain, reserved_usd=reserve_usd if uncertain else 0.0
                 ) from exc
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
                 latency_s = round(time.monotonic() - t0, 4)
                 recv_wall = round(time.time(), 6)
                 pre_send = isinstance(exc, urllib.error.URLError) and isinstance(

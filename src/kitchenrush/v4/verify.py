@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import (
+    _UNCERTAIN_HTTP_CODES,
+    _classify_error,
     _parse_assistant_message,
     _safe_nonneg_finite_float,
     _safe_nonneg_int,
@@ -18,9 +20,13 @@ from .exact_solver import replay_verify_witness
 from .generator import load_instance
 from .record import apply_cache_policy, build_logical_request_payload
 from .schema import (
+    CONFIG_VERSION,
     LOG_SCHEMA,
     MAX_ACTIONS,
+    MAX_BATCH_CALLS,
     MAX_TURNS,
+    PROTOCOL,
+    REASON_CODE_VERSION,
     RULES_TEXT_SHA256,
     STALL_TURNS,
     TOOL_SCHEMAS_SHA256,
@@ -47,13 +53,21 @@ def _float_close(a: float | None, b: float | None, tol: float = 1e-6) -> bool:
     return abs(float(a) - float(b)) <= tol
 
 
+def _is_planned_primary(episode_path: Path, manifest: dict[str, Any] | None, episode_id: str | None = None) -> bool:
+    if manifest is None:
+        return True
+    planned = {e.get("episode_id") for e in manifest.get("planned_episodes", []) if isinstance(e, dict)}
+    cand_id = episode_id or episode_path.stem
+    return cand_id in planned
+
+
 def verify_episode(
     episode_path: Path,
     *,
     instances_root: Path | None = None,
     manifest: dict[str, Any] | None = None,
     verify_witness: bool = True,
-    witness_cache: dict[str, tuple[bool, str | None]] | None = None,
+    witness_cache: dict[tuple[str, str], tuple[bool, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Independently verify an append-only kr-log-v4.2 episode JSONL file (hardened against C2 loopholes)."""
     errors: list[str] = []
@@ -103,12 +117,14 @@ def verify_episode(
             errors.append(f"Truncated/invalid JSON on line {i + 1}: {exc}")
 
     if errors or len(records) < 3:
+        first_ep_id = records[0].get("episode_id") if (records and isinstance(records[0], dict)) else None
         return {
             "episode_path": str(episode_path),
             "episode_file_sha256": ep_file_hash,
             "complete": False,
             "verified": False,
             "scorable": False,
+            "precommitted_primary": _is_planned_primary(episode_path, manifest, first_ep_id),
             "errors": errors or ["too few records"],
             "checks": {"jsonl_parse": False},
         }
@@ -125,13 +141,15 @@ def verify_episode(
             witness_cache=witness_cache,
             checks=checks,
         )
-    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+    except (KeyError, TypeError, ValueError, RuntimeError, AttributeError, IndexError) as exc:
+        first_ep_id = records[0].get("episode_id") if (records and isinstance(records[0], dict)) else None
         return {
             "episode_path": str(episode_path),
             "episode_file_sha256": ep_file_hash,
             "complete": False,
             "verified": False,
             "scorable": False,
+            "precommitted_primary": _is_planned_primary(episode_path, manifest, first_ep_id),
             "errors": [f"Malformed record structure: {type(exc).__name__}: {exc}"],
             "checks": checks,
         }
@@ -145,7 +163,7 @@ def _verify_parsed_records(
     instances_root: Path | None,
     manifest: dict[str, Any] | None,
     verify_witness: bool,
-    witness_cache: dict[str, tuple[bool, str | None]] | None,
+    witness_cache: dict[tuple[str, str], tuple[bool, str | None]] | None,
     checks: dict[str, bool],
 ) -> dict[str, Any]:
     errors: list[str] = []
@@ -158,12 +176,19 @@ def _verify_parsed_records(
             "complete": False,
             "verified": False,
             "scorable": False,
+            "precommitted_primary": _is_planned_primary(episode_path, manifest, meta.get("episode_id")),
             "errors": errors,
             "checks": checks,
         }
 
     if meta.get("log_schema") != LOG_SCHEMA:
         errors.append(f"Unexpected log_schema {meta.get('log_schema')!r} != {LOG_SCHEMA!r}")
+    if meta.get("protocol") != PROTOCOL:
+        errors.append(f"Unexpected protocol {meta.get('protocol')!r} != {PROTOCOL!r}")
+    if meta.get("config_version") != CONFIG_VERSION:
+        errors.append(f"Unexpected config_version {meta.get('config_version')!r} != {CONFIG_VERSION!r}")
+    if meta.get("reason_code_version") != REASON_CODE_VERSION:
+        errors.append(f"Unexpected reason_code_version {meta.get('reason_code_version')!r} != {REASON_CODE_VERSION!r}")
     adapter_type = meta.get("adapter_type")
     if adapter_type not in ("llm", "policy"):
         errors.append(f"Invalid adapter_type {adapter_type!r}")
@@ -179,12 +204,13 @@ def _verify_parsed_records(
     if meta.get("rules_text_sha256") != RULES_TEXT_SHA256:
         errors.append("meta rules_text_sha256 mismatch with canonical v4 RULES_TEXT")
 
-    frozen_phys = frozen_physics_dict()
+    # 1. Instance identity & stored kitchen/validation check (C2 & H4 fixes)
+    instance = KitchenInstance.from_dict(kref["kitchen"])
+    if instance.protocol != PROTOCOL or instance.config_version != CONFIG_VERSION:
+        errors.append("instance protocol/config_version mismatch with frozen v4 constants")
+    frozen_phys = frozen_physics_dict(allow_speculative_preparation=instance.allow_speculative_preparation)
     if meta.get("physics") != frozen_phys:
         errors.append("meta physics mismatch with frozen v4 physics")
-
-    # 1. Instance identity & stored kitchen/validation check (C2: require validation.json when instances_root passed)
-    instance = KitchenInstance.from_dict(kref["kitchen"])
     if instance.physics != frozen_phys:
         errors.append("instance physics mismatch with frozen v4 physics")
     if instance.full_sha256 != kref.get("instance_full_sha256") or instance.instance_id != kref.get("instance_id"):
@@ -208,9 +234,10 @@ def _verify_parsed_records(
 
     checks["instance_identity"] = len(errors) == 0
 
-    # 2. Witness replay check (memoized via witness_cache when provided: H3 fix)
+    # 2. Witness replay check (memoized via witness_cache keyed by (full_sha256, instances_root): H3 & L1 fixes)
     if verify_witness and validation_sidecar is not None:
-        cached = witness_cache.get(instance.instance_id) if witness_cache is not None else None
+        cache_key = (instance.full_sha256, str(instances_root))
+        cached = witness_cache.get(cache_key) if witness_cache is not None else None
         if cached is not None:
             w_ok, w_reason = cached
         else:
@@ -219,7 +246,7 @@ def _verify_parsed_records(
             w_ok = bool(w_rep["ok"])
             w_reason = w_rep.get("reason")
             if witness_cache is not None:
-                witness_cache[instance.instance_id] = (w_ok, w_reason)
+                witness_cache[cache_key] = (w_ok, w_reason)
         checks["witness_replay"] = w_ok
         if not w_ok:
             errors.append(f"Archived witness failed replay: {w_reason}")
@@ -277,6 +304,10 @@ def _verify_parsed_records(
     intents_by_id: dict[str, dict[str, Any]] = {}
     responses_by_id: dict[str, dict[str, Any]] = {}
     turn_first_hash: dict[int, str] = {}
+    turn_attempts: dict[int, int] = {}
+    turn_retry_allowed: dict[int, bool] = {}
+    turn_won: set[int] = set()
+    seen_policy_req_ids: set[str] = set()
 
     final_rec: dict[str, Any] | None = None
     total_reported_usd = 0.0
@@ -314,6 +345,8 @@ def _verify_parsed_records(
             if adapter_type != "llm":
                 errors.append("request_intent record forbidden in policy episode")
                 continue
+            if env.terminated:
+                errors.append(f"request_intent {rec.get('request_id')} appeared after episode already terminated")
             if pending_turn_decision is not None:
                 errors.append(f"New request_intent {rec.get('request_id')} while prior winning response had no turn_result")
             req_id = rec["request_id"]
@@ -321,6 +354,13 @@ def _verify_parsed_records(
                 errors.append(f"Duplicate request_intent request_id {req_id!r}")
                 continue
             turn_n = int(rec["turn"])
+            if turn_n in turn_won:
+                errors.append(f"request_intent {req_id} issued on turn {turn_n} after winning attempt already recorded")
+            elif turn_n in turn_attempts:
+                if turn_attempts[turn_n] >= 3:
+                    errors.append(f"request_intent {req_id} exceeds max 3 attempts (1 + 2 retries) on turn {turn_n}")
+                elif not turn_retry_allowed.get(turn_n, False):
+                    errors.append(f"request_intent {req_id} retried turn {turn_n} after non-retryable failure")
             intents_by_id[req_id] = rec
             if turn_n != env.turn_count + 1:
                 errors.append(f"request_intent {req_id} turn={turn_n} != expected {env.turn_count + 1}")
@@ -359,6 +399,14 @@ def _verify_parsed_records(
                 errors.append(f"request_intent {req_id} params.model mismatch with meta.model_meta.model_id")
             if model_meta.get("cache_policy") is not None and params.get("cache_policy") != model_meta.get("cache_policy"):
                 errors.append(f"request_intent {req_id} params.cache_policy mismatch with meta.model_meta.cache_policy")
+            if model_meta.get("max_tokens") is not None and params.get("max_tokens") != model_meta.get("max_tokens"):
+                errors.append(f"request_intent {req_id} params.max_tokens mismatch with meta.model_meta.max_tokens")
+            if model_meta.get("tool_choice") is not None and params.get("tool_choice") != model_meta.get("tool_choice"):
+                errors.append(f"request_intent {req_id} params.tool_choice mismatch with meta.model_meta.tool_choice")
+            if params.get("temperature") != model_meta.get("temperature"):
+                errors.append(f"request_intent {req_id} params.temperature mismatch with meta.model_meta.temperature")
+            if params.get("reasoning") != model_meta.get("reasoning"):
+                errors.append(f"request_intent {req_id} params.reasoning mismatch with meta.model_meta.reasoning")
 
             logical_payload = build_logical_request_payload(cand_messages, params, recorded_tool_schemas)
             calc_full = semantic_sha256(logical_payload)
@@ -388,26 +436,41 @@ def _verify_parsed_records(
                 errors.append(f"Duplicate model_response request_id {req_id!r}")
                 continue
             responses_by_id[req_id] = rec
+            resp_turn = int(rec["turn"])
+            turn_attempts[resp_turn] = turn_attempts.get(resp_turn, 0) + 1
+            if turn_attempts[resp_turn] > 3:
+                errors.append(f"model_response {req_id} exceeds max 3 attempts on turn {resp_turn}")
             intent = intents_by_id.get(req_id)
             if intent is None:
                 errors.append(f"model_response {req_id} has no prior request_intent")
-            elif int(rec["turn"]) != int(intent["turn"]) or int(rec["turn"]) != env.turn_count + 1:
+            elif resp_turn != int(intent["turn"]) or resp_turn != env.turn_count + 1:
                 errors.append(f"model_response {req_id} turn mismatch with intent/env")
             if rec.get("uncertain_billing"):
                 any_uncertain_billing = True
             usage = rec.get("usage") or {}
             cost = rec.get("cost") or {}
             if rec.get("winning_attempt"):
+                if resp_turn in turn_won:
+                    errors.append(f"Duplicate winning model_response {req_id} on turn {resp_turn}")
+                turn_won.add(resp_turn)
+                turn_retry_allowed[resp_turn] = False
+                if rec.get("error") is not None:
+                    errors.append(f"Winning model_response {req_id} must have error=None")
+                if rec.get("uncertain_billing"):
+                    errors.append(f"Winning model_response {req_id} cannot have uncertain_billing=True")
+                hs = rec.get("http_status")
+                if not isinstance(hs, int) or not (200 <= hs < 300):
+                    errors.append(f"Winning model_response {req_id} has non-2xx http_status={hs!r}")
                 if rec.get("finish_reason") == "length":
                     truncated_turns += 1
                 if pending_turn_decision is not None:
                     errors.append(f"Winning model_response {req_id} arrived before prior turn_result")
 
-                # C1 fix: authenticate batch, assistant_message_for_history, finish_reason, usage, cost against raw response!
+                # C1 & C2 fixes: authenticate batch, assistant_message_for_history, finish_reason, usage, cost against raw response!
                 raw_resp = rec.get("response")
                 raw_choices = raw_resp.get("choices") if isinstance(raw_resp, dict) else None
-                if not isinstance(raw_resp, dict) or not isinstance(raw_choices, list) or not raw_choices or not isinstance(raw_choices[0], dict):
-                    errors.append(f"Winning model_response {req_id} missing valid raw response.choices[0]")
+                if not isinstance(raw_resp, dict) or raw_resp.get("error") or not isinstance(raw_choices, list) or not raw_choices or not isinstance(raw_choices[0], dict):
+                    errors.append(f"Winning model_response {req_id} missing valid error-free raw response.choices[0]")
                 else:
                     choice0 = raw_choices[0]
                     raw_msg0 = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
@@ -474,6 +537,69 @@ def _verify_parsed_records(
                 pending_turn_changes = []
             else:
                 any_failed_response = True
+                # C2 fix: strictly validate non-winning attempt to prevent best-of-N cherry-picking or uncertain-billing suppression
+                if rec.get("batch"):
+                    errors.append(f"Non-winning model_response {req_id} must have empty batch")
+                if rec.get("assistant_message_for_history") is not None:
+                    errors.append(f"Non-winning model_response {req_id} must have assistant_message_for_history=None")
+                if not rec.get("error"):
+                    errors.append(f"Non-winning model_response {req_id} must record a truthy error")
+                ti = rec.get("turn_issue")
+                hs = rec.get("http_status")
+                rec_unc = bool(rec.get("uncertain_billing"))
+                rec_csrc = cost.get("cost_source")
+                if ti == "http_error":
+                    if not isinstance(hs, int):
+                        errors.append(f"Non-winning http_error {req_id} missing integer http_status")
+                        turn_retry_allowed[resp_turn] = False
+                    else:
+                        if hs in _UNCERTAIN_HTTP_CODES:
+                            safe_r, known_nb = False, False
+                        elif hs == 429:
+                            safe_r, known_nb = True, True
+                        elif hs in (400, 401, 402, 403, 404, 422):
+                            safe_r, known_nb = False, True
+                        elif hs == 503:
+                            err_txt = str(rec.get("error") or "")
+                            body_part = err_txt.split(": ", 1)[1] if ": " in err_txt else err_txt
+                            safe_r, known_nb = _classify_error(503, body_part)
+                            # If err_body was truncated at 400B, accept non_billed only if not obviously upstream
+                            if not known_nb and not rec_unc and "upstream" not in body_part.lower() and "provider returned error" not in body_part.lower():
+                                if any(k in body_part.lower() for k in ("no endpoints", "no allowed providers", "model is currently overloaded")):
+                                    safe_r, known_nb = True, True
+                        else:
+                            safe_r, known_nb = False, False
+                        if rec_unc != (not known_nb):
+                            errors.append(f"Non-winning http_error {req_id} uncertain_billing={rec_unc} inconsistent with HTTP {hs}")
+                        exp_csrc = "non_billed" if known_nb else "uncertain"
+                        if rec_csrc != exp_csrc:
+                            errors.append(f"Non-winning http_error {req_id} cost_source={rec_csrc!r} != {exp_csrc!r}")
+                        turn_retry_allowed[resp_turn] = safe_r
+                elif ti == "transport_error":
+                    if hs is not None:
+                        errors.append(f"Non-winning transport_error {req_id} must have http_status=None")
+                    exp_csrc = "uncertain" if rec_unc else "non_billed"
+                    if rec_csrc != exp_csrc:
+                        errors.append(f"Non-winning transport_error {req_id} cost_source={rec_csrc!r} != {exp_csrc!r}")
+                    turn_retry_allowed[resp_turn] = not rec_unc
+                elif ti == "provider_json_error":
+                    raw_r = rec.get("response")
+                    if not isinstance(raw_r, dict) or not raw_r.get("error"):
+                        errors.append(f"Non-winning provider_json_error {req_id} missing raw error response")
+                    _, known_nb = _classify_error(hs if isinstance(hs, int) else None, raw_r)
+                    if rec_unc != (not known_nb):
+                        errors.append(f"Non-winning provider_json_error {req_id} uncertain_billing inconsistent with error payload")
+                    exp_csrc = "non_billed" if known_nb else "uncertain"
+                    if rec_csrc != exp_csrc:
+                        errors.append(f"Non-winning provider_json_error {req_id} cost_source={rec_csrc!r} != {exp_csrc!r}")
+                    turn_retry_allowed[resp_turn] = False
+                elif ti == "empty_choices":
+                    if not rec_unc or rec_csrc != "uncertain":
+                        errors.append(f"Non-winning empty_choices {req_id} must be uncertain_billing=True, cost_source='uncertain'")
+                    turn_retry_allowed[resp_turn] = False
+                else:
+                    errors.append(f"Non-winning model_response {req_id} has invalid turn_issue={ti!r}")
+                    turn_retry_allowed[resp_turn] = False
 
             # Accounting checks
             if rec.get("winning_attempt") or (cost.get("cost_source") != "non_billed"):
@@ -504,15 +630,27 @@ def _verify_parsed_records(
             if adapter_type != "policy":
                 errors.append("policy_decision record forbidden in llm episode")
                 continue
+            if env.terminated:
+                errors.append(f"policy_decision {rec.get('request_id')} appeared after episode already terminated")
             if pending_turn_decision is not None:
                 errors.append(f"policy_decision {rec.get('request_id')} arrived before prior turn_result")
+            p_req_id = rec.get("request_id")
+            if not isinstance(p_req_id, str) or not p_req_id or p_req_id in seen_policy_req_ids:
+                errors.append(f"policy_decision has missing or duplicate request_id {p_req_id!r}")
+            else:
+                seen_policy_req_ids.add(p_req_id)
+            if int(rec["turn"]) != env.turn_count + 1:
+                errors.append(f"policy_decision {p_req_id} turn={rec.get('turn')} != expected {env.turn_count + 1}")
+            p_batch = rec.get("batch")
+            if not isinstance(p_batch, list) or len(p_batch) > MAX_BATCH_CALLS:
+                errors.append(f"policy_decision {p_req_id} invalid batch length")
             if rec.get("tick") != env.tick or rec.get("state_at_tick_sha256") != env.state_hash():
-                errors.append(f"policy_decision {rec.get('request_id')} tick/state hash mismatch")
+                errors.append(f"policy_decision {p_req_id} tick/state hash mismatch")
             obs = env.dynamic_state()
             pending_ids = {oid for oid, os_ in env.orders.items() if os_.status == "PENDING"}
             errors.extend(_check_no_pending_leak(obs, pending_ids))
             if rec.get("observation_sha256") != semantic_sha256(obs):
-                errors.append(f"policy_decision {rec.get('request_id')} observation_sha256 mismatch")
+                errors.append(f"policy_decision {p_req_id} observation_sha256 mismatch")
             pending_turn_decision = rec
             pending_turn_changes = []
             continue
@@ -559,6 +697,8 @@ def _verify_parsed_records(
                 errors.append(f"Turn {out.turn} events mismatch")
             if rec.get("cancelled_call_ids") != out.cancelled_call_ids:
                 errors.append(f"Turn {out.turn} cancelled_call_ids mismatch")
+            if rec.get("cancel_cause") != out.cancel_cause:
+                errors.append(f"Turn {out.turn} cancel_cause mismatch")
             if rec.get("terminated") != out.terminated or rec.get("terminal_reason") != out.terminal_reason:
                 errors.append(f"Turn {out.turn} termination status mismatch")
             rec_actions = rec.get("actions") or []
@@ -567,13 +707,30 @@ def _verify_parsed_records(
             else:
                 for ra, oa in zip(rec_actions, out.actions):
                     if (
+                        ra.get("call_index"),
+                        ra.get("call_id"),
+                        ra.get("provider_call_id"),
                         ra.get("name"),
                         ra.get("arguments"),
                         ra.get("status"),
                         ra.get("reason_code"),
+                        ra.get("note"),
+                        ra.get("arrival_tick"),
                         ra.get("start_tick"),
                         ra.get("end_tick"),
-                    ) != (oa.name, oa.arguments, oa.status, oa.reason_code, oa.start_tick, oa.end_tick):
+                    ) != (
+                        oa.call_index,
+                        oa.call_id,
+                        oa.provider_call_id,
+                        oa.name,
+                        oa.arguments,
+                        oa.status,
+                        oa.reason_code,
+                        oa.note,
+                        oa.start_tick,
+                        oa.start_tick,
+                        oa.end_tick,
+                    ):
                         errors.append(f"Turn {out.turn} call {oa.call_index} outcome mismatch")
             pending_turn_decision = None
             pending_turn_changes = []
@@ -681,7 +838,7 @@ def _verify_parsed_records(
             if ct.get("reported_usd") is not None or ct.get("list_usd") is not None:
                 errors.append("policy episode final cost_total must be null")
 
-    # 7. Optional manifest eligibility check
+    # 7. Optional manifest eligibility & setup anti-spoofing check (C1 fix)
     precommitted_primary = True
     if manifest is not None:
         ep_id = meta.get("episode_id")
@@ -690,8 +847,23 @@ def _verify_parsed_records(
             precommitted_primary = False
         else:
             p = planned[ep_id]
-            if p.get("instance_full_sha256") != instance.full_sha256 or p.get("model_setup_id") != meta.get("model_setup_id"):
+            ep_setup = meta.get("model_setup_id")
+            if (
+                p.get("instance_full_sha256") != instance.full_sha256
+                or p.get("model_setup_id") != ep_setup
+                or meta.get("campaign_id") != manifest.get("campaign_id")
+                or meta.get("attempt") != p.get("attempt")
+            ):
                 errors.append("Episode does not match immutable manifest entry")
+            manifest_setups = manifest.get("model_setups") or {}
+            if ep_setup not in manifest_setups:
+                errors.append(f"model_setup_id {ep_setup!r} missing from manifest.model_setups")
+            else:
+                exp_meta = manifest_setups[ep_setup]
+                if meta.get("model_meta") != exp_meta:
+                    errors.append(f"meta.model_meta mismatch with manifest.model_setups[{ep_setup!r}]")
+                if meta.get("adapter_type") != exp_meta.get("adapter_type"):
+                    errors.append(f"meta.adapter_type={meta.get('adapter_type')!r} != manifest {exp_meta.get('adapter_type')!r}")
 
     verified = complete and (len(errors) == 0)
     terminal = final_rec.get("terminal") if final_rec else None
@@ -746,6 +918,7 @@ def verify_campaign(
         "missing": 0,
     }
     reports: list[dict[str, Any]] = []
+    witness_cache: dict[tuple[str, str], tuple[bool, str | None]] = {}
 
     for entry in manifest.get("planned_episodes", []):
         ep_id = entry["episode_id"]
@@ -754,7 +927,7 @@ def verify_campaign(
             counts["missing"] += 1
             continue
         counts["attempted"] += 1
-        rep = verify_episode(ep_path, instances_root=instances_root, manifest=manifest)
+        rep = verify_episode(ep_path, instances_root=instances_root, manifest=manifest, witness_cache=witness_cache)
         reports.append(rep)
         if rep["complete"]:
             counts["complete"] += 1
