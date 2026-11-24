@@ -54,6 +54,17 @@ def build_logical_request_payload(
     }
 
 
+def build_wire_http_body(logical_payload: dict[str, Any], cache_policy: str) -> dict[str, Any]:
+    """Build the exact cache-decorated HTTP JSON body sent over the wire (minus auth header)."""
+    wire = apply_cache_policy(logical_payload, cache_policy)
+    http_body = dict(wire.get("params") or {})
+    http_body.pop("cache_policy", None)
+    http_body["messages"] = wire["messages"]
+    http_body["tools"] = wire["tools"]
+    http_body.setdefault("usage", {"include": True})
+    return http_body
+
+
 class EpisodeRecorder:
     """Exclusive-create, append-only, fsync-enforced JSONL recorder for kr-log-v4.2."""
 

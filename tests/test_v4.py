@@ -388,9 +388,12 @@ class TestV4RecipesSolverAndGenerator(unittest.TestCase):
         self.assertFalse(cal.accepted)
         self.assertEqual(cal.rejection_stage, "A_BAND")
 
-        # With n_orders=2 and K=1, C <= 2 always -> R_actual in {0.0, 0.5, 1.0}; R=0.25 is mathematically impossible within 0.10!
-        with self.assertRaises(UnsupportedConfiguration):
+        # L5 (spec §4.1): K=1 only permits R in {0.0, 1.0}
+        with self.assertRaises(ValueError):
             generate_kitchen(1, 0.5, 0.25, seed=99, n_orders=2, max_candidates=5)
+        # With n_orders=2 and K=2, max_candidates=2 cannot satisfy all K/P/R gates -> UnsupportedConfiguration
+        with self.assertRaises(UnsupportedConfiguration):
+            generate_kitchen(2, 0.5, 0.99, seed=99, n_orders=2, max_candidates=2)
 
     def test_cpsat_matches_exact_tiny_and_h6_offline_witness_midbatch_arrival(self) -> None:
         menu = {
@@ -1266,7 +1269,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 episode_path=ep1,
             )
             v1 = verify_episode(ep1)
-            self.assertTrue(v1["verified"] and v1["scorable"], v1["errors"])
+            self.assertTrue(v1["verified"], v1["errors"])
+            self.assertFalse(v1["scorable"])  # L1: instances_root=None is never scorable
 
             # H1 #2: >400B pre-dispatch HTTP 503 -> retries & verifies via persisted error_body!
             calls_503 = {"n": 0}
@@ -1284,7 +1288,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 episode_path=ep2,
             )
             v2 = verify_episode(ep2)
-            self.assertTrue(v2["verified"] and v2["scorable"], v2["errors"])
+            self.assertTrue(v2["verified"], v2["errors"])
+            self.assertFalse(v2["scorable"])  # L1: instances_root=None is never scorable
 
             # M2: OpenRouter mid-generation HTTP 200 with choices[0].finish_reason == "error" -> uncertain runner_error, not winning empty turn
             def _t_midgen(_p: dict, _t: int) -> tuple[int, dict]:
@@ -1541,7 +1546,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             )
             self.assertTrue(res["full_clear"])
             v_h1 = verify_episode(ep_h1)
-            self.assertTrue(v_h1["verified"] and v_h1["scorable"], v_h1["errors"])
+            self.assertTrue(v_h1["verified"], v_h1["errors"])
+            self.assertFalse(v_h1["scorable"])  # L1: instances_root=None is never scorable
 
             # M1: forging transport_error TimeoutError as uncertain_billing=False, cost_source='non_billed' must fail verify_episode!
             recs = [json.loads(ln) for ln in ep_h1.read_text(encoding="utf-8").splitlines()]
@@ -1599,6 +1605,172 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             }],
         })
         self.assertIn("| n/a | n/a |", md)
+
+    def test_round6_opus_h1_h2_m1_m2_m3_l1_to_l7(self) -> None:
+        """Round-6 Opus audit: H1 (discard non-str state), H2 (1e999 inf JSON), M1 (crash resilience), M2 (seed determinism), M3 (policy replay check), L1-L6."""
+        from kitchenrush.v4.adapters import _parse_assistant_message
+        from kitchenrush.v4.heuristics import ReferencePolicy
+        from kitchenrush.v4.record import build_wire_http_body
+
+        menu = {"R1": Recipe("R1", (RecipeItem("bun", False, None),))}
+        inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 40),), menu=menu)
+
+        # H1: discard with non-string/unhashable state must return RC_BAD_ARGUMENTS, not raise TypeError
+        env = KitchenEnv(inst, early_stop=True)
+        out_h1a = env.step_batch([
+            ToolCall("collect", {"ingredient": "bun"}),
+            ToolCall("discard", {"item": "bun", "state": ["RAW"]}),
+        ])
+        self.assertEqual(out_h1a.actions[0].status, "done")
+        self.assertEqual(out_h1a.actions[1].reason_code, RC_BAD_ARGUMENTS)
+        out_h1b = env.step_batch([ToolCall("discard", {"item": "bun", "state": {"nested": 1}})])
+        self.assertEqual(out_h1b.actions[0].reason_code, RC_BAD_ARGUMENTS)
+
+        # H2: overflowing JSON number "1e999" must be rejected as a parse error (never float('inf'))
+        calls_inf, _, errs_inf = _parse_assistant_message({
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "tc_inf", "type": "function", "function": {"name": "wait", "arguments": '{"seconds": 1e999}'}}
+            ],
+        })
+        self.assertTrue(errs_inf)
+        self.assertIn("__raw__", calls_inf[0].arguments)
+
+        # H2 end-to-end in run_episode: "1e999" does not crash canonical_json or leak reservation
+        spec = ModelSpec("m-r6", "anthropic/m-r6", "small", 1.0, 2.0)
+        turn_n = {"n": 0}
+        def _t_inf(http_body: dict, _t: int) -> tuple[int, dict]:
+            # L3: verify actual http_body has usage.include=True and no cache_policy key
+            self.assertNotIn("cache_policy", http_body)
+            self.assertEqual(http_body.get("usage"), {"include": True})
+            turn_n["n"] += 1
+            if turn_n["n"] == 1:
+                return 200, {
+                    "choices": [{"finish_reason": "tool_calls", "message": {
+                        "role": "assistant",
+                        "tool_calls": [{"id": "tc_inf", "type": "function", "function": {"name": "wait", "arguments": '{"seconds": 1e999}'}}],
+                    }}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10, "cost": 0.001},
+                }
+            return 200, {
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": "tc1", "type": "function", "function": {"name": "collect", "arguments": '{"ingredient":"bun"}'}},
+                        {"id": "tc2", "type": "function", "function": {"name": "plate", "arguments": '{"recipe_id":"R1"}'}},
+                        {"id": "tc3", "type": "function", "function": {"name": "serve", "arguments": '{"order_id":"O1"}'}},
+                    ],
+                }}],
+                "usage": {"prompt_tokens": 60, "completion_tokens": 20, "cost": 0.001},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ep_inf = root / "ep_inf.jsonl"
+            ledger = SpendLedger(root / "spend.jsonl", cap_usd=1.0)
+            res_inf = run_episode(
+                episode_id="ep_inf", campaign_id="c6", instance=inst,
+                adapter=OpenRouterToolAdapter(spec, transport=_t_inf, retry_backoff_s=0.0),
+                episode_path=ep_inf, ledger=ledger,
+            )
+            self.assertTrue(res_inf["full_clear"])
+            v_inf = verify_episode(ep_inf)
+            self.assertTrue(v_inf["verified"], v_inf["errors"])
+            # L1: without instances_root, verified=True but scorable=False
+            self.assertFalse(v_inf["scorable"])
+
+            # L6: tampering request_id format or final.unresolved_reservations_usd fails verify_episode
+            inf_recs = [json.loads(ln) for ln in ep_inf.read_text(encoding="utf-8").splitlines()]
+            bad_ur = json.loads(json.dumps(inf_recs))
+            bad_ur[-1]["unresolved_reservations_usd"] = 0.25
+            p_bad_ur = root / "bad_ur.jsonl"
+            p_bad_ur.write_text("\n".join(json.dumps(r) for r in bad_ur) + "\n", encoding="utf-8")
+            v_ur = verify_episode(p_bad_ur)
+            self.assertFalse(v_ur["verified"])
+            self.assertTrue(any("unresolved_reservations_usd" in e for e in v_ur["errors"]), v_ur["errors"])
+
+            bad_rid = json.loads(json.dumps(inf_recs))
+            for r in bad_rid:
+                if r.get("request_id") == "ep_inf:t1:a0":
+                    r["request_id"] = "ep_inf:t1:a9"
+            p_bad_rid = root / "bad_rid.jsonl"
+            p_bad_rid.write_text("\n".join(json.dumps(r) for r in bad_rid) + "\n", encoding="utf-8")
+            v_rid = verify_episode(p_bad_rid)
+            self.assertFalse(v_rid["verified"])
+            self.assertTrue(any("request_id" in e for e in v_rid["errors"]), v_rid["errors"])
+
+            # L2: early_stop=False fails verify_episode even without manifest
+            ep_no_es = root / "ep_no_es.jsonl"
+            run_episode(
+                episode_id="ep_no_es", campaign_id="c6", instance=inst,
+                adapter=PolicyAdapter(SmartOnlinePolicy()), episode_path=ep_no_es, early_stop=False,
+            )
+            v_es = verify_episode(ep_no_es)
+            self.assertFalse(v_es["verified"])
+            self.assertTrue(any("harness_limits" in e for e in v_es["errors"]), v_es["errors"])
+
+            # M3: tampering a policy_decision batch on policy:smart_online fails verify_episode
+            ep_pol = root / "ep_pol.jsonl"
+            run_episode(
+                episode_id="ep_pol", campaign_id="c6", instance=inst,
+                adapter=PolicyAdapter(SmartOnlinePolicy()), episode_path=ep_pol, early_stop=True,
+            )
+            self.assertTrue(verify_episode(ep_pol)["verified"])
+            # Record an episode driven by SequentialPolicy but stamped as SmartOnlinePolicy
+            class _FakeSmartPolicy(ReferencePolicy):
+                name = "policy:smart_online"
+                clairvoyant = False
+                def choose(self, static_ctx: dict, dyn: dict) -> list[ToolCall]:
+                    return [ToolCall("wait", {"seconds": 1})]
+            ep_spoof_pol = root / "ep_spoof_pol.jsonl"
+            run_episode(
+                episode_id="ep_spoof_pol", campaign_id="c6", instance=inst,
+                adapter=PolicyAdapter(_FakeSmartPolicy()), episode_path=ep_spoof_pol, early_stop=True,
+            )
+            v_sp = verify_episode(ep_spoof_pol)
+            self.assertFalse(v_sp["verified"])
+            self.assertTrue(any("deterministic policy" in e for e in v_sp["errors"]), v_sp["errors"])
+
+            # M1: unexpected exception inside a policy writes final(terminal="runner_error") and resume_campaign continues
+            class _BoomPolicy(ReferencePolicy):
+                name = "policy:smart_online"
+                clairvoyant = False
+                def choose(self, static_ctx: dict, dyn: dict) -> list[ToolCall]:
+                    raise RuntimeError("boom_inside_policy")
+            ep_boom = root / "ep_boom.jsonl"
+            res_boom = run_episode(
+                episode_id="ep_boom", campaign_id="c6", instance=inst,
+                adapter=PolicyAdapter(_BoomPolicy()), episode_path=ep_boom, early_stop=True,
+            )
+            self.assertEqual(res_boom["terminal"], "runner_error")
+            self.assertIn("boom_inside_policy", res_boom["runner_error"] or "")
+            boom_recs = [json.loads(ln) for ln in ep_boom.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(boom_recs[-1]["type"], "final")
+            self.assertEqual(boom_recs[-1]["terminal"], "runner_error")
+
+        # M2: seed determinism — generating the same (K, P, R, seed) twice gives identical instance & witness
+        inst_a, val_a = generate_kitchen(2, 0.5, 0.5, seed=42, max_candidates=30, time_limit_s=5.0)
+        inst_b, val_b = generate_kitchen(2, 0.5, 0.5, seed=42, max_candidates=30, time_limit_s=5.0)
+        self.assertEqual(inst_a.full_sha256, inst_b.full_sha256)
+        self.assertEqual(val_a["witness_actions"], val_b["witness_actions"])
+        self.assertEqual(val_a["diagnostics"]["h_parallel"], val_b["diagnostics"]["h_parallel"])
+
+        # L4 & L5: non-matching config_version and K=1 with R not in {0, 1} raise ValueError
+        with self.assertRaises(ValueError):
+            generate_kitchen(2, 0.5, 0.5, seed=42, config_version="kpr-v99")
+        with self.assertRaises(ValueError):
+            generate_kitchen(1, 0.5, 0.5, seed=42)
+
+        # Sanity-check build_wire_http_body helper directly
+        wb = build_wire_http_body(
+            {"messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "u"}],
+             "params": {"model": "m", "cache_policy": "anthropic_ephemeral_latest"},
+             "tools": []},
+            "anthropic_ephemeral_latest",
+        )
+        self.assertNotIn("cache_policy", wb)
+        self.assertEqual(wb["usage"], {"include": True})
+        self.assertIsInstance(wb["messages"][0]["content"], list)
 
 
 if __name__ == "__main__":

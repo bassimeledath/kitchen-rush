@@ -362,23 +362,27 @@ def run_episode(
 
         if isinstance(adapter, PolicyAdapter):
             while not env.terminated:
-                turn_idx = env.turn_count + 1
-                req_id = f"{episode_id}:t{turn_idx}:a0"
-                obs = env.dynamic_state()
-                calls = adapter.choose(static_ctx, obs)
-                batch_dicts = [{"name": c.name, "arguments": dict(c.arguments), "provider_call_id": c.provider_call_id} for c in calls]
-                rec.write_policy_decision(
-                    turn=turn_idx,
-                    request_id=req_id,
-                    tick=env.tick,
-                    state_hash=env.state_hash(),
-                    observation_sha256=semantic_sha256(obs),
-                    batch=batch_dicts,
-                    policy_name=adapter.name,
-                    clairvoyant=adapter.policy.clairvoyant,
-                )
-                out = env.step_batch(calls)
-                rec.write_turn_result(req_id, out)
+                try:
+                    turn_idx = env.turn_count + 1
+                    req_id = f"{episode_id}:t{turn_idx}:a0"
+                    obs = env.dynamic_state()
+                    calls = adapter.choose(static_ctx, obs)
+                    batch_dicts = [{"name": c.name, "arguments": dict(c.arguments), "provider_call_id": c.provider_call_id} for c in calls]
+                    rec.write_policy_decision(
+                        turn=turn_idx,
+                        request_id=req_id,
+                        tick=env.tick,
+                        state_hash=env.state_hash(),
+                        observation_sha256=semantic_sha256(obs),
+                        batch=batch_dicts,
+                        policy_name=adapter.name,
+                        clairvoyant=adapter.policy.clairvoyant,
+                    )
+                    out = env.step_batch(calls)
+                    rec.write_turn_result(req_id, out)
+                except Exception as exc:
+                    runner_error = f"internal_error: {type(exc).__name__}: {exc}"
+                    break
             usage_complete = False
             cost_complete = False
         elif isinstance(adapter, OpenRouterToolAdapter):
@@ -427,53 +431,64 @@ def run_episode(
                         usage_complete = False
                         unresolved_usd += exc.reserved_usd
                     break
-
-                # Settle spend reservation
-                rep_usd = attempt_out.cost.get("reported_usd")
-                csrc = attempt_out.cost.get("cost_source")
-                if ledger is not None:
-                    ledger.settle(attempt_out.reservation_id, rep_usd if csrc == "provider" else None, attempt_out.request_id)
-
-                if csrc == "provider" and rep_usd is not None:
-                    total_reported_usd += float(rep_usd)
-                else:
+                except Exception as exc:
+                    runner_error = f"internal_error: {type(exc).__name__}: {exc}"
                     cost_complete = False
-                    # H2 fix: account for retained missing-cost reservation in unresolved_reservations_usd
-                    unresolved_usd += attempt_out.reserved_usd
-                if attempt_out.cost.get("list_usd") is not None:
-                    total_list_usd += float(attempt_out.cost["list_usd"])
-
-                u = attempt_out.usage
-                if u.get("input_tokens") is None or u.get("output_tokens") is None:
                     usage_complete = False
-                else:
-                    total_in += int(u["input_tokens"])
-                    total_out += int(u["output_tokens"])
-                    total_reason += int(u.get("reasoning_tokens") or 0)
-                    total_cache_read += int(u.get("cache_read_tokens") or 0)
+                    break
 
-                if attempt_out.finish_reason == "length":
-                    truncated_turns += 1
-                if not attempt_out.calls:
-                    empty_turns += 1
+                try:
+                    # Settle spend reservation
+                    rep_usd = attempt_out.cost.get("reported_usd")
+                    csrc = attempt_out.cost.get("cost_source")
+                    if ledger is not None:
+                        ledger.settle(attempt_out.reservation_id, rep_usd if csrc == "provider" else None, attempt_out.request_id)
 
-                # Advance logical conversation history
-                logical_messages.extend(delta)
-                if attempt_out.assistant_message_for_history is not None:
-                    logical_messages.append(attempt_out.assistant_message_for_history)
-                prev_asst_msg = attempt_out.assistant_message_for_history
+                    if csrc == "provider" and rep_usd is not None:
+                        total_reported_usd += float(rep_usd)
+                    else:
+                        cost_complete = False
+                        # H2 fix: account for retained missing-cost reservation in unresolved_reservations_usd
+                        unresolved_usd += attempt_out.reserved_usd
+                    if attempt_out.cost.get("list_usd") is not None:
+                        total_list_usd += float(attempt_out.cost["list_usd"])
 
-                out = env.step_batch(attempt_out.calls)
-                rec.write_turn_result(attempt_out.request_id, out)
-                prev_actions = [
-                    {
-                        "provider_call_id": a.provider_call_id,
-                        "status": a.status,
-                        "reason_code": a.reason_code,
-                        "note": a.note,
-                    }
-                    for a in out.actions
-                ]
+                    u = attempt_out.usage
+                    if u.get("input_tokens") is None or u.get("output_tokens") is None:
+                        usage_complete = False
+                    else:
+                        total_in += int(u["input_tokens"])
+                        total_out += int(u["output_tokens"])
+                        total_reason += int(u.get("reasoning_tokens") or 0)
+                        total_cache_read += int(u.get("cache_read_tokens") or 0)
+
+                    if attempt_out.finish_reason == "length":
+                        truncated_turns += 1
+                    if not attempt_out.calls:
+                        empty_turns += 1
+
+                    # Advance logical conversation history
+                    logical_messages.extend(delta)
+                    if attempt_out.assistant_message_for_history is not None:
+                        logical_messages.append(attempt_out.assistant_message_for_history)
+                    prev_asst_msg = attempt_out.assistant_message_for_history
+
+                    out = env.step_batch(attempt_out.calls)
+                    rec.write_turn_result(attempt_out.request_id, out)
+                    prev_actions = [
+                        {
+                            "provider_call_id": a.provider_call_id,
+                            "status": a.status,
+                            "reason_code": a.reason_code,
+                            "note": a.note,
+                        }
+                        for a in out.actions
+                    ]
+                except Exception as exc:
+                    runner_error = f"internal_error: {type(exc).__name__}: {exc}"
+                    cost_complete = False
+                    usage_complete = False
+                    break
         else:
             raise TypeError(f"Unsupported adapter class {type(adapter)}")
 
@@ -567,21 +582,37 @@ def resume_campaign(
         adapter = by_name[entry["model_setup_id"]]
         _append_run_ledger(runs_jsonl, {"event": "started", "episode_id": ep_id, "attempt": entry["attempt"]})
         limits = manifest.get("harness_limits") or {}
-        res = run_episode(
-            episode_id=ep_id,
-            campaign_id=manifest["campaign_id"],
-            instance=inst,
-            adapter=adapter,
-            episode_path=ep_path,
-            ledger=ledger,
-            attempt=int(entry["attempt"]),
-            source_hash=str(manifest.get("source_hash", "dev")),
-            early_stop=bool(limits.get("early_stop", True)),
-            max_actions=int(limits.get("max_actions", MAX_ACTIONS)),
-            max_turns=int(limits.get("max_turns", MAX_TURNS)),
-            stall_turns=int(limits.get("stall_turns", STALL_TURNS)),
-            pricing_ref=manifest.get("pricing_sha256"),
-        )
+        try:
+            res = run_episode(
+                episode_id=ep_id,
+                campaign_id=manifest["campaign_id"],
+                instance=inst,
+                adapter=adapter,
+                episode_path=ep_path,
+                ledger=ledger,
+                attempt=int(entry["attempt"]),
+                source_hash=str(manifest.get("source_hash", "dev")),
+                early_stop=bool(limits.get("early_stop", True)),
+                max_actions=int(limits.get("max_actions", MAX_ACTIONS)),
+                max_turns=int(limits.get("max_turns", MAX_TURNS)),
+                stall_turns=int(limits.get("stall_turns", STALL_TURNS)),
+                pricing_ref=manifest.get("pricing_sha256"),
+            )
+        except Exception as exc:
+            _append_run_ledger(
+                runs_jsonl,
+                {
+                    "event": "crashed",
+                    "episode_id": ep_id,
+                    "terminal": "runner_error",
+                    "file_sha256": compute_episode_file_sha256(ep_path) if ep_path.exists() else None,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+            executed += 1
+            if verbose:
+                print(f"  {ep_id}: CRASHED ({type(exc).__name__}: {exc})", flush=True)
+            continue
         _append_run_ledger(
             runs_jsonl,
             {

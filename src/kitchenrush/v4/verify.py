@@ -10,6 +10,7 @@ from .adapters import (
     _classify_error,
     _parse_assistant_message,
     _reject_nan_constant,
+    _reject_nonfinite_float,
     _safe_nonneg_finite_float,
     _safe_nonneg_int,
     build_followup_delta,
@@ -18,7 +19,8 @@ from .adapters import (
 from .env import KitchenEnv, apply_changes_to_flat_state
 from .exact_solver import replay_verify_witness
 from .generator import load_instance
-from .record import apply_cache_policy, build_logical_request_payload
+from .heuristics import OfflineWitnessPolicy, ReferencePolicy, make_online_policy
+from .record import build_logical_request_payload, build_wire_http_body
 from .schema import (
     CONFIG_VERSION,
     LOG_SCHEMA,
@@ -109,7 +111,7 @@ def verify_episode(
             errors.append(f"Empty line at {i + 1}")
             continue
         try:
-            obj = json.loads(line, parse_constant=_reject_nan_constant)
+            obj = json.loads(line, parse_constant=_reject_nan_constant, parse_float=_reject_nonfinite_float)
             if not isinstance(obj, dict):
                 errors.append(f"Line {i + 1} is not a JSON object")
             else:
@@ -270,7 +272,7 @@ def _verify_parsed_records(
         harness.get("max_actions") != expected_limits["max_actions"]
         or harness.get("max_turns") != expected_limits["max_turns"]
         or harness.get("stall_turns") != expected_limits["stall_turns"]
-        or not isinstance(harness.get("early_stop"), bool)
+        or harness.get("early_stop") is not True
     ):
         errors.append(f"meta harness_limits {harness!r} violates frozen v4 limits {expected_limits!r}")
     harness_safe = harness if isinstance(harness, dict) else expected_limits
@@ -313,9 +315,32 @@ def _verify_parsed_records(
     turn_won: set[int] = set()
     seen_policy_req_ids: set[str] = set()
 
+    ref_policy: ReferencePolicy | None = None
+    if adapter_type == "policy":
+        p_name = model_meta.get("policy_name")
+        if p_name == "policy:offline_witness_clairvoyant":
+            if validation_sidecar is not None and isinstance(validation_sidecar.get("witness_batches"), list):
+                w_batches = [
+                    [ToolCall(c["name"], dict(c["arguments"])) for c in b]
+                    for b in validation_sidecar["witness_batches"]
+                ]
+                ref_policy = OfflineWitnessPolicy(w_batches)
+                ref_policy.reset()
+            elif instances_root is not None:
+                errors.append("Cannot verify offline_witness_clairvoyant without validation_sidecar.witness_batches")
+        elif isinstance(p_name, str) and p_name:
+            try:
+                ref_policy = make_online_policy(p_name)
+                ref_policy.reset()
+            except ValueError as exc:
+                errors.append(f"Invalid policy_name in meta.model_meta: {exc}")
+        else:
+            errors.append("Missing policy_name in meta.model_meta for policy episode")
+
     final_rec: dict[str, Any] | None = None
     total_reported_usd = 0.0
     total_list_usd = 0.0
+    expected_unresolved_usd = 0.0
     any_missing_cost = False
     any_estimated_cost = False
     any_uncertain_billing = False
@@ -361,6 +386,10 @@ def _verify_parsed_records(
                 errors.append(f"Duplicate request_intent request_id {req_id!r}")
                 continue
             turn_n = int(rec["turn"])
+            exp_attempt_idx = turn_attempts.get(turn_n, 0)
+            exp_req_id = f"{meta.get('episode_id')}:t{turn_n}:a{exp_attempt_idx}"
+            if req_id != exp_req_id:
+                errors.append(f"request_intent request_id {req_id!r} != expected {exp_req_id!r}")
             if turn_n in turn_won:
                 errors.append(f"request_intent {req_id} issued on turn {turn_n} after winning attempt already recorded")
             elif turn_n in turn_attempts:
@@ -436,8 +465,8 @@ def _verify_parsed_records(
             if cache_policy != "none" and wire_expected is None:
                 errors.append(f"request_intent {req_id} missing wire_sha256 under cache_policy={cache_policy!r}")
             elif wire_expected is not None:
-                wire_payload = apply_cache_policy(logical_payload, cache_policy)
-                calc_wire = semantic_sha256(wire_payload)
+                http_body = build_wire_http_body(logical_payload, cache_policy)
+                calc_wire = semantic_sha256(http_body)
                 if calc_wire != wire_expected:
                     errors.append(f"request_intent {req_id} wire_sha256 mismatch under cache_policy={cache_policy!r}")
             continue
@@ -667,6 +696,9 @@ def _verify_parsed_records(
                     any_missing_cost = True
                     if csrc == "estimated":
                         any_estimated_cost = True
+                    if rec.get("uncertain_billing") or rec.get("winning_attempt"):
+                        res_amt = intents_by_id[req_id].get("spend_reservation_usd") if req_id in intents_by_id else 0.0
+                        expected_unresolved_usd += float(res_amt or 0.0)
             continue
 
         if rtype == "policy_decision":
@@ -678,11 +710,15 @@ def _verify_parsed_records(
             if pending_turn_decision is not None:
                 errors.append(f"policy_decision {rec.get('request_id')} arrived before prior turn_result")
             p_req_id = rec.get("request_id")
+            p_turn_n = int(rec["turn"])
+            exp_p_req_id = f"{meta.get('episode_id')}:t{p_turn_n}:a0"
             if not isinstance(p_req_id, str) or not p_req_id or p_req_id in seen_policy_req_ids:
                 errors.append(f"policy_decision has missing or duplicate request_id {p_req_id!r}")
             else:
                 seen_policy_req_ids.add(p_req_id)
-            if int(rec["turn"]) != env.turn_count + 1:
+                if p_req_id != exp_p_req_id:
+                    errors.append(f"policy_decision request_id {p_req_id!r} != expected {exp_p_req_id!r}")
+            if p_turn_n != env.turn_count + 1:
                 errors.append(f"policy_decision {p_req_id} turn={rec.get('turn')} != expected {env.turn_count + 1}")
             p_batch = rec.get("batch")
             if not isinstance(p_batch, list) or len(p_batch) > MAX_BATCH_CALLS:
@@ -694,6 +730,16 @@ def _verify_parsed_records(
             errors.extend(_check_no_pending_leak(obs, pending_ids))
             if rec.get("observation_sha256") != semantic_sha256(obs):
                 errors.append(f"policy_decision {p_req_id} observation_sha256 mismatch")
+            if ref_policy is not None and isinstance(p_batch, list):
+                exp_calls = ref_policy.choose(static_ctx, obs)
+                exp_batch = [
+                    {"name": c.name, "arguments": dict(c.arguments), "provider_call_id": c.provider_call_id}
+                    for c in exp_calls
+                ]
+                if p_batch != exp_batch:
+                    errors.append(
+                        f"policy_decision {p_req_id} batch mismatch with deterministic policy {model_meta.get('policy_name')!r}"
+                    )
             pending_turn_decision = rec
             pending_turn_changes = []
             continue
@@ -884,6 +930,10 @@ def _verify_parsed_records(
             else:
                 if ct.get("list_usd") is not None:
                     errors.append("final list_usd must be null when usage_complete is False")
+            if not _float_close(final_rec.get("unresolved_reservations_usd"), expected_unresolved_usd, tol=1e-4):
+                errors.append(
+                    f"final unresolved_reservations_usd={final_rec.get('unresolved_reservations_usd')} != expected {round(expected_unresolved_usd, 6)}"
+                )
         else:
             # Policy episodes must never claim API usage or cost completeness (C1 fix)
             if final_rec.get("usage_complete") is not False or final_rec.get("cost_complete") is not False:
@@ -891,6 +941,8 @@ def _verify_parsed_records(
             ct = final_rec.get("cost_total") or {}
             if ct.get("reported_usd") is not None or ct.get("list_usd") is not None:
                 errors.append("policy episode final cost_total must be null")
+            if not _float_close(final_rec.get("unresolved_reservations_usd"), 0.0, tol=1e-6):
+                errors.append("policy episode final unresolved_reservations_usd must be 0.0")
 
     # 7. Optional manifest eligibility, filename binding & setup anti-spoofing check (C1 & H3 fixes)
     ep_id = meta.get("episode_id")
@@ -923,11 +975,17 @@ def _verify_parsed_records(
                 if meta.get("adapter_type") != exp_meta.get("adapter_type"):
                     errors.append(f"meta.adapter_type={meta.get('adapter_type')!r} != manifest {exp_meta.get('adapter_type')!r}")
 
+    checks["instance_certified"] = bool(
+        instances_root is not None
+        and validation_sidecar is not None
+        and validation_sidecar.get("certification") == "KPR_CERTIFIED"
+    )
     verified = complete and (len(errors) == 0)
     terminal = final_rec.get("terminal") if final_rec else None
     scorable = bool(
         verified
         and precommitted_primary
+        and instances_root is not None
         and terminal in EVALUABLE_TERMINALS
         and not any_uncertain_billing
     )

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .heuristics import ReferencePolicy
-from .record import apply_cache_policy, build_logical_request_payload
+from .record import build_logical_request_payload, build_wire_http_body
 from .schema import (
     MAX_BATCH_CALLS,
     TOOL_SCHEMAS,
@@ -132,6 +132,13 @@ def _reject_nan_constant(val: str) -> Any:
     raise ValueError(f"Non-finite JSON constant: {val}")
 
 
+def _reject_nonfinite_float(val: str) -> float:
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"Non-finite JSON number: {val}")
+    return fv
+
+
 def _safe_nonneg_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
         return None
@@ -162,7 +169,11 @@ def _normalize_tool_call(raw_tc: dict[str, Any]) -> tuple[ToolCall, str | None]:
     raw_args = fn.get("arguments", "{}")
     if isinstance(raw_args, str):
         try:
-            args = json.loads(raw_args, parse_constant=_reject_nan_constant) if raw_args.strip() else {}
+            args = (
+                json.loads(raw_args, parse_constant=_reject_nan_constant, parse_float=_reject_nonfinite_float)
+                if raw_args.strip()
+                else {}
+            )
         except (json.JSONDecodeError, ValueError) as exc:
             return ToolCall(name=name, arguments={"__raw__": raw_args}, provider_call_id=pid), f"json parse error: {exc}"
         if not isinstance(args, dict):
@@ -485,15 +496,10 @@ class OpenRouterToolAdapter(AgentAdapter):
         est_in_tok = max(1000, len(wire_body_bytes) // 3)
         return (est_in_tok * 1.25 * self.spec.input_price_per_m + self.spec.max_tokens * self.spec.output_price_per_m) / 1e6
 
-    def _send_http(self, wire_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _send_http(self, http_body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if self._transport is not None:
-            return self._transport(wire_payload, self.timeout)
+            return self._transport(http_body, self.timeout)
         api_key = self._api_key or load_openrouter_key()
-        http_body = dict(wire_payload["params"])
-        http_body.pop("cache_policy", None)
-        http_body["messages"] = wire_payload["messages"]
-        http_body["tools"] = wire_payload["tools"]
-        http_body.setdefault("usage", {"include": True})
         body_bytes = canonical_json(http_body).encode("utf-8")
         req = urllib.request.Request(
             self.ENDPOINT,
@@ -507,7 +513,11 @@ class OpenRouterToolAdapter(AgentAdapter):
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return int(resp.status), json.loads(resp.read().decode("utf-8"), parse_constant=_reject_nan_constant)
+            return int(resp.status), json.loads(
+                resp.read().decode("utf-8"),
+                parse_constant=_reject_nan_constant,
+                parse_float=_reject_nonfinite_float,
+            )
 
     def execute_turn(
         self,
@@ -531,9 +541,9 @@ class OpenRouterToolAdapter(AgentAdapter):
         cand_messages = logical_messages + delta
         logical_payload = build_logical_request_payload(cand_messages, params, TOOL_SCHEMAS)
         full_sha = semantic_sha256(logical_payload)
-        wire_payload = apply_cache_policy(logical_payload, self.cache_policy)
-        wire_sha = semantic_sha256(wire_payload)
-        reserve_usd = self.estimate_payload_reserve_usd(canonical_json(wire_payload).encode("utf-8"))
+        http_body = build_wire_http_body(logical_payload, self.cache_policy)
+        wire_sha = semantic_sha256(http_body)
+        reserve_usd = self.estimate_payload_reserve_usd(canonical_json(http_body).encode("utf-8"))
 
         empty_usage = {
             "input_tokens": None,
@@ -567,7 +577,7 @@ class OpenRouterToolAdapter(AgentAdapter):
             sent_wall = round(time.time(), 6)
             t0 = time.monotonic()
             try:
-                http_status, raw = self._send_http(wire_payload)
+                http_status, raw = self._send_http(http_body)
                 latency_s = round(time.monotonic() - t0, 4)
                 recv_wall = round(time.time(), 6)
             except urllib.error.HTTPError as exc:

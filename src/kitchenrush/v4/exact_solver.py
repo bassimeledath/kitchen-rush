@@ -96,7 +96,7 @@ def solve_parallel_cpsat(
     b_ticks: dict[str, int] | None = None,
     time_limit_s: float = 15.0,
     horizon: int = 900,
-    num_workers: int = 8,
+    num_workers: int = 1,
     solver_seed: int = 42,
     fungible: bool = True,
     allow_speculative: bool = False,
@@ -256,15 +256,18 @@ def solve_parallel_cpsat(
         hv = model.NewIntVar(0, horizon, "h_pad")
         for oi, o in enumerate(orders):
             model.Add(hv >= end[ord_n[oi]["serve"]] - b_ticks[o.order_id])
-        model.Minimize(hv)
+        # Lexicographic objective: minimize h_pad first, then minimize makespan (M2 fix)
+        model.Minimize(hv * (horizon + 1) + ms)
         obj_var = hv
     else:
         raise ValueError(f"Unknown objective {objective!r}")
 
-    eff_workers = 1 if len(orders) == 1 else num_workers
+    eff_workers = 1 if len(orders) == 1 else max(1, int(num_workers))
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = time_limit_s
+    solver.parameters.max_deterministic_time = time_limit_s
     solver.parameters.num_search_workers = eff_workers
+    if eff_workers > 1:
+        solver.parameters.interleave_search = True
     solver.parameters.random_seed = solver_seed
     st_code = solver.Solve(model)
     elapsed = time.perf_counter() - t0
@@ -309,11 +312,13 @@ def solve_parallel_cpsat(
             actions.append(ToolCall("serve", {"order_id": nd.oid}))
         cur_t = e_t
 
+    raw_bound = float(solver.BestObjectiveBound())
+    rep_bound = float(int(raw_bound) // (horizon + 1)) if objective == "minimax_pad" else raw_bound
     return SolverRunRecord(
         purpose=purpose,
         status=status,
         objective=int(solver.Value(obj_var)),
-        best_bound=float(solver.BestObjectiveBound()),
+        best_bound=rep_bound,
         solve_s=elapsed,
         seed=solver_seed,
         workers=eff_workers,

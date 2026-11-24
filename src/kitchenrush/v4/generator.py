@@ -38,12 +38,16 @@ class UnsupportedConfiguration(RuntimeError):
         self.rejections = rejections
 
 
-def _validate_kpr(K: int, P: float, R: float, n_orders: int) -> None:
+def _validate_kpr(K: int, P: float, R: float, n_orders: int, config_version: str = CONFIG_VERSION) -> None:
+    if config_version != CONFIG_VERSION:
+        raise ValueError(f"Unsupported config_version {config_version!r}; expected {CONFIG_VERSION!r}")
     recipe_targets(K)  # raises UnsupportedK if invalid
     if not (0.0 <= P <= 1.0):
         raise ValueError(f"P must be in [0, 1], got {P}")
     if not (0.0 <= R <= 1.0):
         raise ValueError(f"R must be in [0, 1], got {R}")
+    if K == 1 and not (abs(R - 0.0) <= 1e-9 or abs(R - 1.0) <= 1e-9):
+        raise ValueError(f"For K=1, R must be 0.0 or 1.0 (spec §4.1), got {R}")
     if n_orders < 2:
         raise ValueError(f"n_orders must be >= 2, got {n_orders}")
 
@@ -130,7 +134,7 @@ def generate_kitchen(
     allow_speculative_preparation: bool = False,
 ) -> tuple[KitchenInstance, dict[str, Any]]:
     """Generate one certified K/P/R KitchenInstance plus its private validation sidecar."""
-    _validate_kpr(K, P, R, n_orders)
+    _validate_kpr(K, P, R, n_orders, config_version)
     rejections: list[dict[str, Any]] = []
 
     for cand_id in range(max_candidates):
@@ -246,7 +250,7 @@ def generate_matched_r_family(
     if not R_values:
         raise ValueError("R_values must be non-empty")
     for R in R_values:
-        _validate_kpr(K, P, R, n_orders)
+        _validate_kpr(K, P, R, n_orders, config_version)
     rejections: list[dict[str, Any]] = []
 
     for cand_id in range(max_candidates):

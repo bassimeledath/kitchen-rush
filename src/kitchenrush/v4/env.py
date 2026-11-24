@@ -1036,7 +1036,7 @@ class KitchenEnv:
             want_state = args.get("state")
             if set(args.keys()) - {"item", "state"} or not isinstance(target, str):
                 return self._fail_call(call_idx, call_id, call, RC_BAD_ARGUMENTS, "item string required", events_out, changes_out)
-            if want_state is not None and want_state not in DISCARD_STATE_ORDER:
+            if want_state is not None and (not isinstance(want_state, str) or want_state not in DISCARD_STATE_ORDER):
                 return self._fail_call(call_idx, call_id, call, RC_BAD_ARGUMENTS, "state must be RAW, CHOPPED, or COOKED", events_out, changes_out)
 
             chosen_hid: str | None = None
