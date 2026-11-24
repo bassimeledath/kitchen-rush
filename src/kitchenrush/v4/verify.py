@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import (
+    MAX_PRE_SEND_RETRIES,
     _classify_error,
     _parse_assistant_message,
     _reject_nan_constant,
@@ -20,13 +21,21 @@ from .env import KitchenEnv, apply_changes_to_flat_state
 from .exact_solver import replay_verify_witness
 from .generator import load_instance
 from .heuristics import OfflineWitnessPolicy, ReferencePolicy, make_online_policy
+from .recipes import UnsupportedK, recipe_diagnostics, recipe_targets
 from .record import build_logical_request_payload, build_wire_http_body
 from .schema import (
+    ALL_INGREDIENTS,
+    APPLIANCES,
+    ARRIVAL_MAX_TICKS,
+    ARRIVAL_MIN_TICKS,
     CONFIG_VERSION,
     LOG_SCHEMA,
     MAX_ACTIONS,
     MAX_BATCH_CALLS,
     MAX_TURNS,
+    N_INITIAL_VISIBLE,
+    N_MENU_RECIPES,
+    N_ORDERS_DEFAULT,
     PROTOCOL,
     REASON_CODE_VERSION,
     STALL_TURNS,
@@ -53,6 +62,56 @@ def _float_close(a: float | None, b: float | None, tol: float = 1e-6) -> bool:
     if a is None or b is None:
         return a is None and b is None
     return abs(float(a) - float(b)) <= tol
+
+
+def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, Any]) -> list[str]:
+    """Validate full KPR_CERTIFIED instance contract against frozen v4 rules (H1 fix)."""
+    errs: list[str] = []
+    if sidecar.get("certification") != "KPR_CERTIFIED":
+        errs.append(f"Instance certification is {sidecar.get('certification')!r}, not KPR_CERTIFIED")
+    if sidecar.get("instance_full_sha256") != instance.full_sha256 or sidecar.get("instance_id") != instance.instance_id:
+        errs.append("Validation sidecar instance identity mismatch")
+    if len(instance.orders) != N_ORDERS_DEFAULT:
+        errs.append(f"Certified instance has {len(instance.orders)} orders != required {N_ORDERS_DEFAULT}")
+    else:
+        n_t0 = sum(1 for o in instance.orders if o.arrival_tick == 0)
+        if n_t0 != N_INITIAL_VISIBLE:
+            errs.append(f"Certified instance has {n_t0} t=0 orders != required {N_INITIAL_VISIBLE}")
+        for o in instance.orders:
+            if o.arrival_tick != 0 and not (ARRIVAL_MIN_TICKS <= o.arrival_tick <= ARRIVAL_MAX_TICKS):
+                errs.append(f"Certified order {o.order_id} arrival_tick={o.arrival_tick} outside [{ARRIVAL_MIN_TICKS}, {ARRIVAL_MAX_TICKS}]")
+    if set(instance.ingredient_rules.keys()) != set(ALL_INGREDIENTS):
+        errs.append("Certified instance ingredient_rules catalog mismatch")
+    if set(instance.capacities.keys()) != set(APPLIANCES):
+        errs.append("Certified instance appliance capacities mismatch")
+    try:
+        n_prep_t, q_types_t = recipe_targets(instance.K)
+    except UnsupportedK as exc:
+        errs.append(f"Invalid certified K={instance.K}: {exc}")
+    else:
+        if len(instance.menu) != N_MENU_RECIPES:
+            errs.append(f"Certified instance has {len(instance.menu)} menu recipes != expected {N_MENU_RECIPES}")
+        for rid, rec in instance.menu.items():
+            d = recipe_diagnostics(rec)
+            if d["n_prep"] != n_prep_t or d["q_types"] != q_types_t or d["n_cook"] < 1:
+                errs.append(f"Certified recipe {rid} violates K={instance.K} shape: {d}")
+            if instance.K == 1 and d["n_cook"] != 1:
+                errs.append(f"Certified K=1 recipe {rid} must have n_cook=1, got {d['n_cook']}")
+    solver_runs = sidecar.get("solver_runs")
+    if not isinstance(solver_runs, list) or not solver_runs:
+        errs.append("Validation sidecar missing required OPTIMAL solver_runs records")
+    else:
+        by_purpose = {
+            r.get("purpose"): r
+            for r in solver_runs
+            if isinstance(r, dict) and isinstance(r.get("purpose"), str)
+        }
+        req_purposes = {"T_parallel", "h_parallel"} | {f"solo_L:{o.order_id}" for o in instance.orders}
+        for purp in sorted(req_purposes):
+            sr = by_purpose.get(purp)
+            if sr is None or sr.get("status") != "OPTIMAL":
+                errs.append(f"Validation sidecar missing OPTIMAL solver_run for {purp!r}")
+    return errs
 
 
 def _is_planned_primary(episode_path: Path, manifest: dict[str, Any] | None, episode_id: str | None = None) -> bool:
@@ -225,18 +284,24 @@ def _verify_parsed_records(
         errors.append("meta instance identity mismatch with kitchen_ref")
 
     validation_sidecar: dict[str, Any] | None = None
+    cert_errors: list[str] = []
     if instances_root is not None:
         inst_dir = instances_root / instance.instance_id
         if not inst_dir.exists():
             errors.append(f"Missing stored instance directory {inst_dir}")
         else:
-            stored_inst, validation_sidecar = load_instance(inst_dir)
-            if stored_inst.full_sha256 != instance.full_sha256:
-                errors.append("Embedded kitchen differs from stored kitchen.json")
-            if validation_sidecar is None:
-                errors.append(f"Missing private validation.json sidecar in {inst_dir}")
-            elif validation_sidecar.get("certification") != "KPR_CERTIFIED":
-                errors.append(f"Instance certification is {validation_sidecar.get('certification')!r}, not KPR_CERTIFIED")
+            try:
+                stored_inst, validation_sidecar = load_instance(inst_dir)
+            except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+                errors.append(f"Failed to load stored instance {inst_dir}: {exc}")
+            else:
+                if stored_inst.full_sha256 != instance.full_sha256:
+                    errors.append("Embedded kitchen differs from stored kitchen.json")
+                if validation_sidecar is None:
+                    errors.append(f"Missing private validation.json sidecar in {inst_dir}")
+                else:
+                    cert_errors = validate_certified_instance(instance, validation_sidecar)
+                    errors.extend(cert_errors)
 
     checks["instance_identity"] = len(errors) == 0
 
@@ -393,8 +458,10 @@ def _verify_parsed_records(
             if turn_n in turn_won:
                 errors.append(f"request_intent {req_id} issued on turn {turn_n} after winning attempt already recorded")
             elif turn_n in turn_attempts:
-                if turn_attempts[turn_n] >= 3:
-                    errors.append(f"request_intent {req_id} exceeds max 3 attempts (1 + 2 retries) on turn {turn_n}")
+                if turn_attempts[turn_n] >= MAX_PRE_SEND_RETRIES + 1:
+                    errors.append(
+                        f"request_intent {req_id} exceeds max {MAX_PRE_SEND_RETRIES + 1} attempts (1 + {MAX_PRE_SEND_RETRIES} retries) on turn {turn_n}"
+                    )
                 elif not turn_retry_allowed.get(turn_n, False):
                     errors.append(f"request_intent {req_id} retried turn {turn_n} after non-retryable failure")
             intents_by_id[req_id] = rec
@@ -513,9 +580,12 @@ def _verify_parsed_records(
                 if pending_turn_decision is not None:
                     errors.append(f"Winning model_response {req_id} arrived before prior turn_result")
 
-                # C1, C2 & M2 fixes: authenticate batch, assistant_message_for_history, finish_reason, usage, cost against raw response!
+                # C1, C2, M2, H3 & M1 fixes: authenticate batch, assistant_message_for_history, finish_reason, usage, cost against raw response!
                 raw_resp = rec.get("response")
                 raw_choices = raw_resp.get("choices") if isinstance(raw_resp, dict) else None
+                raw_reported_usd: float | None = None
+                raw_list_usd: float | None = None
+                has_raw_list_usd = False
                 if (
                     not isinstance(raw_resp, dict)
                     or raw_resp.get("error")
@@ -524,11 +594,12 @@ def _verify_parsed_records(
                     or not isinstance(raw_choices[0], dict)
                     or raw_choices[0].get("error")
                     or raw_choices[0].get("finish_reason") == "error"
+                    or not isinstance(raw_choices[0].get("message"), dict)
                 ):
-                    errors.append(f"Winning model_response {req_id} missing valid error-free raw response.choices[0]")
+                    errors.append(f"Winning model_response {req_id} missing valid error-free raw response.choices[0].message")
                 else:
                     choice0 = raw_choices[0]
-                    raw_msg0 = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+                    raw_msg0 = choice0["message"]
                     exp_calls, exp_asst_msg, _ = _parse_assistant_message(raw_msg0)
                     exp_batch = [
                         {
@@ -561,8 +632,19 @@ def _verify_parsed_records(
                         errors.append(f"Winning model_response {req_id} usage does not match raw response.usage")
 
                     exp_cost_val = _safe_nonneg_finite_float(usage_raw.get("cost"))
+                    raw_reported_usd = exp_cost_val
                     exp_csrc = "provider" if exp_cost_val is not None else "missing"
-                    if cost.get("cost_source") != exp_csrc or not _float_close(cost.get("reported_usd"), exp_cost_val):
+                    rec_rep_usd = cost.get("reported_usd")
+                    exact_cost_ok = (
+                        (rec_rep_usd is None and exp_cost_val is None)
+                        or (
+                            rec_rep_usd is not None
+                            and not isinstance(rec_rep_usd, bool)
+                            and exp_cost_val is not None
+                            and float(rec_rep_usd) == float(exp_cost_val)
+                        )
+                    )
+                    if cost.get("cost_source") != exp_csrc or not exact_cost_ok:
                         errors.append(f"Winning model_response {req_id} cost does not match raw response.usage.cost")
                     in_ppm = model_meta.get("input_price_per_m")
                     out_ppm = model_meta.get("output_price_per_m")
@@ -572,7 +654,19 @@ def _verify_parsed_records(
                             if (exp_in is not None and exp_out is not None)
                             else None
                         )
-                        if not _float_close(cost.get("list_usd"), exp_list_usd):
+                        raw_list_usd = exp_list_usd
+                        has_raw_list_usd = True
+                        rec_list_usd = cost.get("list_usd")
+                        exact_list_ok = (
+                            (rec_list_usd is None and exp_list_usd is None)
+                            or (
+                                rec_list_usd is not None
+                                and not isinstance(rec_list_usd, bool)
+                                and exp_list_usd is not None
+                                and float(rec_list_usd) == float(exp_list_usd)
+                            )
+                        )
+                        if not exact_list_ok:
                             errors.append(f"Winning model_response {req_id} list_usd does not match raw response tokens")
 
                 if not rec.get("batch"):
@@ -660,9 +754,9 @@ def _verify_parsed_records(
                     if rec_csrc != exp_csrc:
                         errors.append(f"Non-winning provider_json_error {req_id} cost_source={rec_csrc!r} != {exp_csrc!r}")
                     turn_retry_allowed[resp_turn] = False
-                elif ti == "empty_choices":
+                elif ti in ("empty_choices", "malformed_message"):
                     if not rec_unc or rec_csrc != "uncertain":
-                        errors.append(f"Non-winning empty_choices {req_id} must be uncertain_billing=True, cost_source='uncertain'")
+                        errors.append(f"Non-winning {ti} {req_id} must be uncertain_billing=True, cost_source='uncertain'")
                     turn_retry_allowed[resp_turn] = False
                 else:
                     errors.append(f"Non-winning model_response {req_id} has invalid turn_issue={ti!r}")
@@ -673,7 +767,7 @@ def _verify_parsed_records(
                 elif rec_csrc == "uncertain" and cost.get("reported_usd") is not None:
                     errors.append(f"Non-winning uncertain {req_id} must have reported_usd=None")
 
-            # Accounting checks
+            # Accounting checks (M1 fix: sum raw-derived charges on winning attempts)
             if rec.get("winning_attempt") or (cost.get("cost_source") != "non_billed"):
                 in_t = usage.get("input_tokens")
                 out_t = usage.get("output_tokens")
@@ -684,21 +778,37 @@ def _verify_parsed_records(
                     total_output_tok += int(out_t)
                     total_reasoning_tok += int(usage.get("reasoning_tokens") or 0)
                     total_cache_read_tok += int(usage.get("cache_read_tokens") or 0)
-                if cost.get("list_usd") is not None:
-                    total_list_usd += float(cost["list_usd"])
-                rep_usd = cost.get("reported_usd")
-                csrc = cost.get("cost_source")
-                if csrc == "provider" and rep_usd is not None:
-                    total_reported_usd += float(rep_usd)
-                elif csrc == "non_billed" and rep_usd == 0.0:
-                    pass
-                else:
-                    any_missing_cost = True
-                    if csrc == "estimated":
-                        any_estimated_cost = True
-                    if rec.get("uncertain_billing") or rec.get("winning_attempt"):
+                if rec.get("winning_attempt"):
+                    if has_raw_list_usd:
+                        if raw_list_usd is not None:
+                            total_list_usd += float(raw_list_usd)
+                    elif cost.get("list_usd") is not None:
+                        total_list_usd += float(cost["list_usd"])
+                    csrc = cost.get("cost_source")
+                    if csrc == "provider" and raw_reported_usd is not None:
+                        total_reported_usd += float(raw_reported_usd)
+                    else:
+                        any_missing_cost = True
+                        if csrc == "estimated":
+                            any_estimated_cost = True
                         res_amt = intents_by_id[req_id].get("spend_reservation_usd") if req_id in intents_by_id else 0.0
                         expected_unresolved_usd += float(res_amt or 0.0)
+                else:
+                    if cost.get("list_usd") is not None:
+                        total_list_usd += float(cost["list_usd"])
+                    rep_usd = cost.get("reported_usd")
+                    csrc = cost.get("cost_source")
+                    if csrc == "provider" and rep_usd is not None:
+                        total_reported_usd += float(rep_usd)
+                    elif csrc == "non_billed" and rep_usd == 0.0:
+                        pass
+                    else:
+                        any_missing_cost = True
+                        if csrc == "estimated":
+                            any_estimated_cost = True
+                        if rec.get("uncertain_billing"):
+                            res_amt = intents_by_id[req_id].get("spend_reservation_usd") if req_id in intents_by_id else 0.0
+                            expected_unresolved_usd += float(res_amt or 0.0)
             continue
 
         if rtype == "policy_decision":
@@ -919,14 +1029,18 @@ def _verify_parsed_records(
 
             ct = final_rec.get("cost_total") or {}
             if expected_cost_complete:
-                if not _float_close(ct.get("reported_usd"), total_reported_usd):
-                    errors.append(f"final reported_usd={ct.get('reported_usd')} != summed {total_reported_usd}")
+                exp_rep_round = round(total_reported_usd, 8)
+                rec_rep_tot = ct.get("reported_usd")
+                if rec_rep_tot is None or isinstance(rec_rep_tot, bool) or float(rec_rep_tot) != exp_rep_round:
+                    errors.append(f"final reported_usd={rec_rep_tot} != expected {exp_rep_round}")
             else:
                 if ct.get("reported_usd") is not None:
                     errors.append("final reported_usd must be null when cost_complete is False")
             if expected_usage_complete:
-                if not _float_close(ct.get("list_usd"), total_list_usd):
-                    errors.append(f"final list_usd={ct.get('list_usd')} != summed {total_list_usd}")
+                exp_list_round = round(total_list_usd, 8)
+                rec_list_tot = ct.get("list_usd")
+                if rec_list_tot is None or isinstance(rec_list_tot, bool) or float(rec_list_tot) != exp_list_round:
+                    errors.append(f"final list_usd={rec_list_tot} != expected {exp_list_round}")
             else:
                 if ct.get("list_usd") is not None:
                     errors.append("final list_usd must be null when usage_complete is False")
@@ -944,19 +1058,18 @@ def _verify_parsed_records(
             if not _float_close(final_rec.get("unresolved_reservations_usd"), 0.0, tol=1e-6):
                 errors.append("policy episode final unresolved_reservations_usd must be 0.0")
 
-    # 7. Optional manifest eligibility, filename binding & setup anti-spoofing check (C1 & H3 fixes)
+    # 7. Manifest eligibility, primary gating, filename binding & setup anti-spoofing check (C1, C3, H1 & H3 fixes)
     ep_id = meta.get("episode_id")
     if expected_episode_id is not None and ep_id != expected_episode_id:
         errors.append(f"meta.episode_id={ep_id!r} != expected_episode_id={expected_episode_id!r}")
-    precommitted_primary = True
+    precommitted_primary = False
     if manifest is not None:
         if ep_id != episode_path.stem:
             errors.append(f"meta.episode_id={ep_id!r} != episode filename stem {episode_path.stem!r}")
         planned = {e["episode_id"]: e for e in manifest.get("planned_episodes", [])}
-        if ep_id not in planned:
-            precommitted_primary = False
-        else:
+        if ep_id in planned:
             p = planned[ep_id]
+            precommitted_primary = p.get("primary") is True
             ep_setup = meta.get("model_setup_id")
             if (
                 p.get("instance_full_sha256") != instance.full_sha256
@@ -965,6 +1078,9 @@ def _verify_parsed_records(
                 or meta.get("attempt") != p.get("attempt")
             ):
                 errors.append("Episode does not match immutable manifest entry")
+            if p.get("validation_sha256") is not None and validation_sidecar is not None:
+                if semantic_sha256(validation_sidecar) != p["validation_sha256"]:
+                    errors.append("Validation sidecar digest mismatch with manifest validation_sha256")
             manifest_setups = manifest.get("model_setups") or {}
             if ep_setup not in manifest_setups:
                 errors.append(f"model_setup_id {ep_setup!r} missing from manifest.model_setups")
@@ -978,14 +1094,15 @@ def _verify_parsed_records(
     checks["instance_certified"] = bool(
         instances_root is not None
         and validation_sidecar is not None
-        and validation_sidecar.get("certification") == "KPR_CERTIFIED"
+        and not cert_errors
     )
     verified = complete and (len(errors) == 0)
     terminal = final_rec.get("terminal") if final_rec else None
     scorable = bool(
         verified
         and precommitted_primary
-        and instances_root is not None
+        and checks["instance_certified"]
+        and checks.get("witness_replay") is True
         and terminal in EVALUABLE_TERMINALS
         and not any_uncertain_billing
     )

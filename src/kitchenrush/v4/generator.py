@@ -48,8 +48,8 @@ def _validate_kpr(K: int, P: float, R: float, n_orders: int, config_version: str
         raise ValueError(f"R must be in [0, 1], got {R}")
     if K == 1 and not (abs(R - 0.0) <= 1e-9 or abs(R - 1.0) <= 1e-9):
         raise ValueError(f"For K=1, R must be 0.0 or 1.0 (spec §4.1), got {R}")
-    if n_orders < 2:
-        raise ValueError(f"n_orders must be >= 2, got {n_orders}")
+    if type(n_orders) is not int or n_orders != N_ORDERS_DEFAULT:
+        raise ValueError(f"Certified v4 instances require n_orders={N_ORDERS_DEFAULT}, got {n_orders!r}")
 
 
 def _deterministic_rng(seed: int, candidate_id: int, config_version: str, salt: str = "") -> random.Random:
@@ -345,8 +345,8 @@ def save_instance(
             _atomic_write_text(v_path, v_text)
         return inst_dir
 
-    _atomic_write_text(v_path, v_text)
     _atomic_write_text(k_path, k_text)
+    _atomic_write_text(v_path, v_text)
     return inst_dir
 
 

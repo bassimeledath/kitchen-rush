@@ -16,16 +16,13 @@ from .schema import GRID_SIZE, STATION_COORDS, KitchenInstance, ToolCall
 
 
 def build_v4_replay_from_jsonl(episode_jsonl_path: Path) -> dict[str, Any]:
-    """Deterministically replay a v4 JSONL episode and return a `kr-replay-v4` replay document (H4 & M2 fixes)."""
+    """Deterministically replay a v4 JSONL episode and verify turn_result/final consistency (H4 & M2 fixes)."""
     records = _parse_jsonl_defensive(episode_jsonl_path)
     meta = next((r for r in records if r.get("type") == "meta"), None)
     kref = next((r for r in records if r.get("type") == "kitchen_ref"), None)
     if meta is None or kref is None:
         raise ValueError(f"Episode JSONL {episode_jsonl_path} missing required meta/kitchen_ref records")
     final = next((r for r in reversed(records) if r.get("type") == "final"), None)
-    executed_req_ids = {
-        r.get("request_id") for r in records if r.get("type") == "turn_result" and r.get("request_id") is not None
-    }
 
     instance = KitchenInstance.from_dict(kref["kitchen"])
     harness = meta.get("harness_limits") or {}
@@ -46,20 +43,28 @@ def build_v4_replay_from_jsonl(episode_jsonl_path: Path) -> dict[str, Any]:
         }
     ]
 
+    pending_decision: dict[str, Any] | None = None
     for rec in records:
         rtype = rec.get("type")
         if rtype == "model_response":
             # H4 fix: NEVER execute failed retry responses as phantom empty turns!
             if not rec.get("winning_attempt", False):
                 continue
-        elif rtype != "policy_decision":
+            pending_decision = rec
+            continue
+        if rtype == "policy_decision":
+            pending_decision = rec
+            continue
+        if rtype != "turn_result":
             continue
 
-        # M2 fix: skip dangling unexecuted decision records without a recorded turn_result
-        if rec.get("request_id") not in executed_req_ids:
-            continue
-
-        batch_raw = rec.get("batch") or []
+        if pending_decision is None or rec.get("request_id") != pending_decision.get("request_id"):
+            raise ValueError(
+                f"Inconsistent turn_result request_id={rec.get('request_id')!r} "
+                f"(pending={pending_decision.get('request_id') if pending_decision else None!r})"
+            )
+        batch_raw = pending_decision.get("batch") or []
+        pending_decision = None
         calls = [
             ToolCall(
                 name=c["name"],
@@ -68,25 +73,56 @@ def build_v4_replay_from_jsonl(episode_jsonl_path: Path) -> dict[str, Any]:
             )
             for c in batch_raw
         ]
-        if not env.terminated:
-            out = env.step_batch(calls)
-            frames.append({
-                "tick": env.tick,
-                "turn": out.turn,
-                "chef": {"cell": list(env.chef_cell), "station": env.chef_station},
-                "state": env.dynamic_state(),
-                "actions": [
-                    {
-                        "name": a.name,
-                        "arguments": a.arguments,
-                        "status": a.status,
-                        "reason_code": a.reason_code,
-                        "note": a.note,
-                    }
-                    for a in out.actions
-                ],
-                "events": out.events,
-            })
+        if env.terminated:
+            raise ValueError(f"turn_result {rec.get('request_id')!r} appeared after episode terminated")
+        out = env.step_batch(calls)
+        if rec.get("tick_after") != env.tick or rec.get("state_at_tick_sha256") != env.state_hash():
+            raise ValueError(
+                f"turn_result {rec.get('request_id')!r} tick/state hash mismatch: "
+                f"recorded=({rec.get('tick_after')}, {rec.get('state_at_tick_sha256')}) vs replayed=({env.tick}, {env.state_hash()})"
+            )
+        rec_actions = rec.get("actions") or []
+        if len(rec_actions) != len(out.actions):
+            raise ValueError(f"turn_result {rec.get('request_id')!r} action count mismatch")
+        for ra, oa in zip(rec_actions, out.actions):
+            if (
+                ra.get("name") != oa.name
+                or ra.get("arguments") != oa.arguments
+                or ra.get("status") != oa.status
+                or ra.get("reason_code") != oa.reason_code
+            ):
+                raise ValueError(f"turn_result {rec.get('request_id')!r} action mismatch: recorded={ra!r} vs replayed={oa!r}")
+        frames.append({
+            "tick": env.tick,
+            "turn": out.turn,
+            "chef": {"cell": list(env.chef_cell), "station": env.chef_station},
+            "state": env.dynamic_state(),
+            "actions": [
+                {
+                    "name": a.name,
+                    "arguments": a.arguments,
+                    "status": a.status,
+                    "reason_code": a.reason_code,
+                    "note": a.note,
+                }
+                for a in out.actions
+            ],
+            "events": out.events,
+        })
+
+    if final is not None:
+        if (
+            final.get("tick") != env.tick
+            or final.get("served") != env.served_count
+            or final.get("turns") != env.turn_count
+            or final.get("tool_calls") != env.action_count
+            or final.get("full_clear") != env.full_clear
+        ):
+            raise ValueError("Replay final record counters contradict replayed engine state")
+        if env.terminated and final.get("terminal") != env.terminal_reason:
+            raise ValueError(f"Replay final terminal={final.get('terminal')!r} != replayed {env.terminal_reason!r}")
+        if not env.terminated and final.get("terminal") != "runner_error":
+            raise ValueError(f"Replay final terminal={final.get('terminal')!r} invalid for non-terminated episode")
 
     return {
         "schema": "kr-replay-v4",

@@ -388,12 +388,14 @@ class TestV4RecipesSolverAndGenerator(unittest.TestCase):
         self.assertFalse(cal.accepted)
         self.assertEqual(cal.rejection_stage, "A_BAND")
 
-        # L5 (spec §4.1): K=1 only permits R in {0.0, 1.0}
+        # L5 (spec §4.1): K=1 only permits R in {0.0, 1.0}; H1: certified n_orders must equal 4
         with self.assertRaises(ValueError):
-            generate_kitchen(1, 0.5, 0.25, seed=99, n_orders=2, max_candidates=5)
-        # With n_orders=2 and K=2, max_candidates=2 cannot satisfy all K/P/R gates -> UnsupportedConfiguration
+            generate_kitchen(1, 0.5, 0.25, seed=99, max_candidates=5)
+        with self.assertRaises(ValueError):
+            generate_kitchen(2, 0.5, 0.5, seed=99, n_orders=2, max_candidates=2)
+        # max_candidates=0 cannot certify -> UnsupportedConfiguration
         with self.assertRaises(UnsupportedConfiguration):
-            generate_kitchen(2, 0.5, 0.99, seed=99, n_orders=2, max_candidates=2)
+            generate_kitchen(1, 0.0, 0.0, seed=99, max_candidates=0)
 
     def test_cpsat_matches_exact_tiny_and_h6_offline_witness_midbatch_arrival(self) -> None:
         menu = {
@@ -645,21 +647,21 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_u1','c','i1','test_m','llm',0,1,0.0,0.0,0,2,2,'p','l','c','full_clear',1,1,1,1,1,1,100,200,0,0,0.01,0.01,0,0,0,0,5,10,'h','p','s',100,50
+                    'ep_u1','c','i1','test_m','sha_a','llm',0,1,0.0,0.0,0,2,2,'p','l','c','full_clear',1,1,1,1,1,1,100,200,0,0,0.01,0.01,0,0,0,0,5,10,'h','p','s',100,50
                 )
                 """
             )
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_u2','c','i2','test_m','llm',0,1,0.0,0.0,0,6,0,'p','l','c','partial',1,1,1,1,1,1,300,400,0,0,0.03,0.03,0,0,0,0,5,10,'h','p','s',100,50
+                    'ep_u2','c','i2','test_m','sha_a','llm',0,1,0.0,0.0,0,6,0,'p','l','c','partial',1,1,1,1,1,1,300,400,0,0,0.03,0.03,0,0,0,0,5,10,'h','p','s',100,50
                 )
                 """
             )
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_mc','c','i1','missing_cost_m','llm',0,1,0.0,0.0,0,4,4,'p','l','c','full_clear',1,1,1,1,1,0,100,200,0,0,NULL,0.01,0,0,0,0,5,10,'h','p','s',100,50
+                    'ep_mc','c','i1','missing_cost_m','sha_b','llm',0,1,0.0,0.0,0,4,4,'p','l','c','full_clear',1,1,1,1,1,0,100,200,0,0,NULL,0.01,0,0,0,0,5,10,'h','p','s',100,50
                 )
                 """
             )
@@ -1412,19 +1414,17 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
 
             # M4: speculative LLM episode uses RULES_TEXT_SPECULATIVE and passes verify_episode
             cdir = root / "camp_spec"
-            ep_spec = cdir / "episodes" / "ep_spec.jsonl"
             spec = ModelSpec("m:sp", "openai/gpt-test", "small", 1.0, 2.0, cache_policy="none")
-            run_episode(
-                episode_id="ep_spec", campaign_id="camp_spec", instance=inst_s,
-                adapter=OpenRouterToolAdapter(spec, transport=lambda _p, _t: (200, {
-                    "model": "openai/gpt-test",
-                    "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "w1", "type": "function", "function": {"name": "wait", "arguments": '{"seconds":120}'}}]}}],
-                    "usage": {"prompt_tokens": 50, "completion_tokens": 10, "cost": 0.001},
-                }), retry_backoff_s=0.0),
-                episode_path=ep_spec,
-            )
-            vs = verify_episode(ep_spec, instances_root=inst_root)
-            self.assertTrue(vs["verified"], vs["errors"])
+            ad_sp = OpenRouterToolAdapter(spec, transport=lambda _p, _t: (200, {
+                "model": "openai/gpt-test",
+                "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [{"id": "w1", "type": "function", "function": {"name": "wait", "arguments": '{"seconds":120}'}}]}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10, "cost": 0.001},
+            }), retry_backoff_s=0.0)
+            man_sp = create_campaign(cdir, campaign_id="camp_spec", instances=[inst_s], adapters=[ad_sp], campaign_cap_usd=1.0, instances_root=inst_root)
+            resume_campaign(cdir, instances_root=inst_root, adapters=[ad_sp], verbose=False)
+            ep_spec = cdir / "episodes" / f"{man_sp['planned_episodes'][0]['episode_id']}.jsonl"
+            vs = verify_episode(ep_spec, instances_root=inst_root, manifest=man_sp)
+            self.assertTrue(vs["verified"] and vs["scorable"], vs["errors"])
 
             # Add corrupt episode with campaign_id=None (triggers sqlite3.IntegrityError NOT NULL)
             corrupt_p = cdir / "episodes" / "corrupt_null.jsonl"
@@ -1771,6 +1771,272 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertNotIn("cache_policy", wb)
         self.assertEqual(wb["usage"], {"include": True})
         self.assertIsInstance(wb["messages"][0]["content"], list)
+
+    def test_round7_codex_c1_to_c3_h1_to_h5_m1_to_m6_l1_to_l3(self) -> None:
+        """Round-7 Codex audit: C1-C3, H1-H5, M1-M6, L1-L3 regressions."""
+        import subprocess
+        import sys
+        from kitchenrush.v4.calibrate import compute_abundant_peaks
+        from kitchenrush.v4.metrics import compute_cell_metrics
+        from kitchenrush.v4.runner import _campaign_lock
+
+        # C1: exact solver enforces Order.deadline_tick (85 -> INFEASIBLE, 86 -> OPTIMAL + replayable)
+        c1_rules = {
+            "beef": IngredientRule("beef", "pan", "RAW", 80, 15, False),
+            "bun": IngredientRule("bun", None, None, 0, 0, False),
+        }
+        c1_menu = {"R1": Recipe("R1", (RecipeItem("beef", False, "pan"), RecipeItem("bun", False, None)))}
+        c1_caps = {"pan": 1, "pot": 1, "oven": 1, "grill": 1}
+        res_85 = solve_parallel_cpsat([Order("O1", "R1", 0, 85)], c1_menu, c1_rules, c1_caps, objective="makespan", time_limit_s=5.0)
+        self.assertEqual(res_85.status, "INFEASIBLE")
+        res_86 = solve_parallel_cpsat([Order("O1", "R1", 0, 86)], c1_menu, c1_rules, c1_caps, objective="makespan", time_limit_s=5.0)
+        self.assertEqual(res_86.status, "OPTIMAL")
+        self.assertEqual(res_86.objective, 86)
+        c1_inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 86),), menu=c1_menu, capacities=c1_caps)
+        c1_inst_r = KitchenInstance(
+            protocol=c1_inst.protocol, config_version=c1_inst.config_version,
+            K=1, P=0.0, R=0.0, seed=1, horizon_tick=c1_inst.horizon_tick,
+            capacities=c1_caps, ingredient_rules=c1_rules, menu=c1_menu,
+            orders=(Order("O1", "R1", 0, 86),),
+            allow_speculative_preparation=False,
+        )
+        self.assertTrue(replay_verify_witness(c1_inst_r, res_86.actions)["ok"])
+
+        # M4: K=1 menu always has n_cook == 1 and C <= 3 across seeds (including seed=3)
+        for s in range(1, 15):
+            rng = random.Random(s)
+            rls = generate_ingredient_rules(rng)
+            mn = generate_recipe_menu(1, rls, rng)
+            for rec in mn.values():
+                d = recipe_diagnostics(rec)
+                self.assertEqual(d["n_cook"], 1)
+                self.assertEqual(d["n_chop"], 1)
+            ords = tuple(Order(f"O{i+1}", rng.choice(sorted(mn)), 0, 1000) for i in range(4))
+            peaks = compute_abundant_peaks(ords, mn, rls)
+            C = sum(max(0, v - 1) for v in peaks.values())
+            self.assertLessEqual(C, 3)
+
+        # M5: SmartOnline picks earliest-burning ready item first (broth burning at 100 before beef burning at 103)
+        m5_rules = {
+            "beef": IngredientRule("beef", "pan", "RAW", 40, 10, False),
+            "broth": IngredientRule("broth", "pot", "RAW", 40, 10, False),
+            "bun": IngredientRule("bun", None, None, 0, 0, False),
+        }
+        m5_menu = {"R1": Recipe("R1", (RecipeItem("beef", False, "pan"), RecipeItem("broth", False, "pot"), RecipeItem("bun", False, None)))}
+        m5_inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 200),), menu=m5_menu, capacities={"pan": 1, "pot": 1, "oven": 1, "grill": 1})
+        m5_static = KitchenEnv(m5_inst).static_context()
+        # Fake dyn state at tick 99: beef ready burn_tick=103, broth ready burn_tick=100
+        m5_dyn = {
+            "tick": 99,
+            "chef": {"cell": [0, 0], "station": "pantry"},
+            "hands": [],
+            "free_hands": 4,
+            "slots": [
+                {"slot_id": "pan_1", "appliance": "pan", "status": "READY", "ingredient": "beef", "ready_tick": 93, "burn_tick": 103},
+                {"slot_id": "pot_1", "appliance": "pot", "status": "READY", "ingredient": "broth", "ready_tick": 90, "burn_tick": 100},
+            ],
+            "orders": [{"order_id": "O1", "recipe_id": "R1", "status": "ACTIVE", "arrival_tick": 0, "deadline_tick": 200, "time_left_s": 101}],
+        }
+        m5_calls = SmartOnlinePolicy().choose(m5_static, m5_dyn)
+        self.assertEqual(m5_calls[0].name, "collect_cooked")
+        self.assertEqual(m5_calls[0].arguments["ingredient"], "broth")
+
+        # L2: dynamic_state() includes chef cell and station
+        env_l2 = KitchenEnv(m5_inst, early_stop=True)
+        obs_l2 = env_l2.dynamic_state()
+        self.assertIn("chef", obs_l2)
+        self.assertEqual(obs_l2["chef"]["cell"], list(env_l2.chef_cell))
+        self.assertEqual(obs_l2["chef"]["station"], env_l2.chef_station)
+
+        # M6: OpenRouterToolAdapter rejects max_pre_send_retries > 2 or non-int
+        spec = ModelSpec("m-r7", "openai/m-r7", "small", 1.0, 2.0)
+        with self.assertRaises(ValueError):
+            OpenRouterToolAdapter(spec, max_pre_send_retries=3)
+        with self.assertRaises(ValueError):
+            OpenRouterToolAdapter(spec, max_pre_send_retries=-1)
+
+        # L1: zero-action cell returns None for action-normalized rates and renders '—'
+        m_zero = compute_cell_metrics([{
+            "verified": True, "scorable": True, "terminal": "stalled", "adapter_type": "llm",
+            "served_orders": 0, "n_orders": 4, "invalids": 0, "burns": 0, "tool_calls": 0,
+            "empty_turns": 12, "truncated_turns": 0, "usage_complete": True, "cost_complete": True,
+            "output_tokens": 0, "reported_usd": 0.0, "reason_counts": {},
+        }])
+        self.assertIsNone(m_zero["empty_turns_per_100"])
+        self.assertIsNone(m_zero["combined_reliability_per_100"])
+        md_zero = format_markdown_report({
+            "counts": {"planned": 1, "attempted": 1, "complete": 1, "verified": 1, "scorable": 1, "excluded": 0, "missing": 0},
+            "cells": [{"model_setup": "m-zero", "K": 1, "P": 0.0, "R": 0.0, "allow_speculative_preparation": False, **m_zero}],
+        })
+        self.assertIn("| — | 0 |", md_zero)
+
+        # Generate one real certified K=1 instance for C2, C3, H1-H5, M1, M2, L3 checks
+        cert_inst, cert_val = generate_kitchen(1, 0.0, 0.0, seed=42001, max_candidates=30, time_limit_s=5.0)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inst_root = root / "instances"
+            save_instance(inst_root, cert_inst, cert_val)
+
+            # H3: missing choices[0].message becomes malformed_message + runner_error (NOT scored stall!)
+            ep_h3 = root / "ep_h3.jsonl"
+            res_h3 = run_episode(
+                episode_id="ep_h3", campaign_id="c7", instance=cert_inst,
+                adapter=OpenRouterToolAdapter(spec, transport=lambda _p, _t: (200, {"choices": [{"index": 0}]}), retry_backoff_s=0.0),
+                episode_path=ep_h3,
+            )
+            self.assertEqual(res_h3["terminal"], "runner_error")
+            v_h3 = verify_episode(ep_h3, instances_root=inst_root)
+            self.assertTrue(v_h3["verified"], v_h3["errors"])
+            self.assertFalse(v_h3["scorable"])
+
+            # C3 + H1 + H4 + H2: primary: false is non-scorable; verify_witness=False is non-scorable;
+            # H4 resume reconciles missing verification JSON; H2 concurrent lock raises BlockingIOError
+            cdir = root / "camp_c7"
+            pol_ad = PolicyAdapter(SmartOnlinePolicy())
+            man = create_campaign(cdir, campaign_id="c7", instances=[cert_inst], adapters=[pol_ad], campaign_cap_usd=0.0, instances_root=inst_root)
+            self.assertIn("validation_sha256", man["planned_episodes"][0])
+            resume_campaign(cdir, instances_root=inst_root, adapters=[pol_ad], verbose=False)
+            ep_id = man["planned_episodes"][0]["episode_id"]
+            ep_p = cdir / "episodes" / f"{ep_id}.jsonl"
+            ver_p = cdir / "verification" / f"{ep_id}.json"
+
+            # C3: primary=False must make precommitted_primary=False and scorable=False
+            man_nonprim = json.loads(json.dumps(man))
+            man_nonprim["planned_episodes"][0]["primary"] = False
+            v_np = verify_episode(ep_p, instances_root=inst_root, manifest=man_nonprim)
+            self.assertTrue(v_np["verified"], v_np["errors"])
+            self.assertFalse(v_np["precommitted_primary"])
+            self.assertFalse(v_np["scorable"])
+
+            # C3: manifest=None must also be non-scorable
+            v_noman = verify_episode(ep_p, instances_root=inst_root, manifest=None)
+            self.assertTrue(v_noman["verified"], v_noman["errors"])
+            self.assertFalse(v_noman["precommitted_primary"])
+            self.assertFalse(v_noman["scorable"])
+
+            # H1: verify_witness=False cannot be scorable
+            v_nowit = verify_episode(ep_p, instances_root=inst_root, manifest=man, verify_witness=False)
+            self.assertTrue(v_nowit["verified"], v_nowit["errors"])
+            self.assertFalse(v_nowit["scorable"])
+
+            # H4: delete verification report & resume -> reconciles report without re-running episode
+            ver_p.unlink()
+            res_rec = resume_campaign(cdir, instances_root=inst_root, adapters=[pol_ad], verbose=False)
+            self.assertEqual(res_rec["executed"], 0)
+            self.assertEqual(res_rec["reconciled"], 1)
+            self.assertTrue(ver_p.exists())
+
+            # H2: holding campaign lock blocks a second resume_campaign immediately
+            with _campaign_lock(cdir):
+                with self.assertRaises(BlockingIOError):
+                    resume_campaign(cdir, instances_root=inst_root, adapters=[pol_ad], verbose=False)
+
+            # M2: replay.py rejects tampered decision / contradictory final
+            recs_ok = [json.loads(ln) for ln in ep_p.read_text(encoding="utf-8").splitlines()]
+            recs_bad = json.loads(json.dumps(recs_ok))
+            for r in recs_bad:
+                if r.get("type") == "policy_decision":
+                    r["batch"] = [{"name": "wait", "arguments": {"seconds": 1}, "provider_call_id": None}]
+                    break
+            bad_rep_p = root / "bad_replay.jsonl"
+            bad_rep_p.write_text("\n".join(json.dumps(r) for r in recs_bad) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_v4_replay_from_jsonl(bad_rep_p)
+
+            # M1: zeroing sub-microdollar provider charge ($0.0000005 -> 0.0) fails verify_episode!
+            tiny_menu = {"R1": Recipe("R1", (RecipeItem("bun", False, None),))}
+            tiny_inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 40),), menu=tiny_menu)
+            ep_m1 = root / "ep_m1_cost.jsonl"
+            run_episode(
+                episode_id="ep_m1_cost", campaign_id="c7", instance=tiny_inst,
+                adapter=OpenRouterToolAdapter(
+                    spec,
+                    transport=lambda _p, _t: (200, {
+                        "choices": [{"finish_reason": "tool_calls", "message": {
+                            "role": "assistant", "content": None,
+                            "tool_calls": [
+                                {"id": "t1", "type": "function", "function": {"name": "collect", "arguments": '{"ingredient":"bun"}'}},
+                                {"id": "t2", "type": "function", "function": {"name": "plate", "arguments": '{"recipe_id":"R1"}'}},
+                                {"id": "t3", "type": "function", "function": {"name": "serve", "arguments": '{"order_id":"O1"}'}},
+                            ],
+                        }}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.0000005},
+                    }),
+                    retry_backoff_s=0.0,
+                ),
+                episode_path=ep_m1,
+            )
+            self.assertTrue(verify_episode(ep_m1)["verified"])
+            m1_recs = [json.loads(ln) for ln in ep_m1.read_text(encoding="utf-8").splitlines()]
+            for r in m1_recs:
+                if r.get("type") == "model_response":
+                    r["cost"]["reported_usd"] = 0.0
+            m1_recs[-1]["cost_total"]["reported_usd"] = 0.0
+            p_m1_zero = root / "ep_m1_zeroed.jsonl"
+            p_m1_zero.write_text("\n".join(json.dumps(r) for r in m1_recs) + "\n", encoding="utf-8")
+            v_m1z = verify_episode(p_m1_zero)
+            self.assertFalse(v_m1z["verified"])
+            self.assertTrue(any("cost" in e or "reported_usd" in e for e in v_m1z["errors"]), v_m1z["errors"])
+
+            # H5: missing kitchen.json in stored instance returns verified=False instead of raising FileNotFoundError;
+            # corrupt sidecar does not abort build_index
+            bad_inst_root = root / "bad_instances"
+            bad_dir = bad_inst_root / cert_inst.instance_id
+            bad_dir.mkdir(parents=True)
+            (bad_dir / "validation.json").write_text("{corrupt", encoding="utf-8")
+            v_h5 = verify_episode(ep_p, instances_root=bad_inst_root, manifest=man)
+            self.assertFalse(v_h5["verified"])
+            self.assertTrue(any("Failed to load stored instance" in e for e in v_h5["errors"]), v_h5["errors"])
+            build_index([cdir], bad_inst_root, root / "idx_h5.sqlite")
+
+            # C2: two campaigns sharing setup key "shared_m" with different model_meta stay separate in SQL & metrics!
+            cdir_a = root / "camp_a"
+            cdir_b = root / "camp_b"
+            spec_a = ModelSpec("shared_m", "openai/model-a", "small", 1.0, 2.0)
+            spec_b = ModelSpec("shared_m", "anthropic/model-b", "frontier", 3.0, 15.0)
+            w_batches = [[ToolCall(c["name"], dict(c["arguments"])) for c in b] for b in cert_val["witness_batches"]]
+            idx_a = {"i": 0}
+            def _tr_a(_p: dict, _t: int) -> tuple[int, dict]:
+                b = w_batches[idx_a["i"]] if idx_a["i"] < len(w_batches) else [ToolCall("wait", {"seconds": 1})]
+                idx_a["i"] += 1
+                return 200, {
+                    "choices": [{"finish_reason": "tool_calls", "message": {
+                        "role": "assistant", "content": None,
+                        "tool_calls": [
+                            {"id": f"a_{idx_a['i']}_{j}", "type": "function", "function": {"name": c.name, "arguments": json.dumps(c.arguments)}}
+                            for j, c in enumerate(b)
+                        ],
+                    }}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10, "cost": 0.001},
+                }
+            def _tr_b(_p: dict, _t: int) -> tuple[int, dict]:
+                return 200, {
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "noop"}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10, "cost": 0.001},
+                }
+            ad_a = OpenRouterToolAdapter(spec_a, transport=_tr_a, retry_backoff_s=0.0)
+            ad_b = OpenRouterToolAdapter(spec_b, transport=_tr_b, retry_backoff_s=0.0)
+            create_campaign(cdir_a, campaign_id="ca", instances=[cert_inst], adapters=[ad_a], campaign_cap_usd=1.0, instances_root=inst_root)
+            create_campaign(cdir_b, campaign_id="cb", instances=[cert_inst], adapters=[ad_b], campaign_cap_usd=1.0, instances_root=inst_root)
+            resume_campaign(cdir_a, instances_root=inst_root, adapters=[ad_a], verbose=False)
+            resume_campaign(cdir_b, instances_root=inst_root, adapters=[ad_b], verbose=False)
+            db_c2 = build_index([cdir_a, cdir_b], inst_root, root / "idx_c2.sqlite")
+            sql_rows = query_cell_summary(db_c2)
+            self.assertEqual(len(sql_rows), 2)
+            self.assertEqual(sorted(r["clears"] for r in sql_rows), [0, 1])
+            sum_c2 = summarize_from_db(db_c2)
+            self.assertEqual(len(sum_c2["cells"]), 2)
+            self.assertTrue(all("shared_m [" in c["model_setup"] for c in sum_c2["cells"]))
+
+            # L3: run_v4.py verify exits non-zero when planned episode files are missing
+            cdir_miss = root / "camp_miss"
+            create_campaign(cdir_miss, campaign_id="cmiss", instances=[cert_inst], adapters=[pol_ad], campaign_cap_usd=0.0, instances_root=inst_root)
+            repo_root = Path(__file__).resolve().parents[1]
+            r_miss = subprocess.run(
+                [sys.executable, str(repo_root / "scripts/run_v4.py"), "verify", "--instances-dir", str(inst_root), "--campaign-dir", str(cdir_miss)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(r_miss.returncode, 0)
 
 
 if __name__ == "__main__":

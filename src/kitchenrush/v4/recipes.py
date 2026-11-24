@@ -115,6 +115,8 @@ def generate_recipe_menu(
                 n_cook = sum(1 for it in choice if it.cook is not None)
                 if n_cook < 1 or (n_chop + n_cook) != n_prep_target:
                     continue
+                if K == 1 and n_cook != 1:
+                    continue
                 rtypes = {it.cook for it in choice if it.cook is not None}
                 if n_chop > 0:
                     rtypes.add("board")

@@ -29,6 +29,7 @@ from .schema import (
 
 DEFAULT_MAX_TOKENS = 32768
 DEFAULT_REQUEST_TIMEOUT_S = 300
+MAX_PRE_SEND_RETRIES = 2
 
 
 class ProviderError(RuntimeError):
@@ -423,6 +424,10 @@ class OpenRouterToolAdapter(AgentAdapter):
         self._api_key = api_key
         self.timeout = timeout
         self._transport = transport
+        if type(max_pre_send_retries) is not int or not (0 <= max_pre_send_retries <= MAX_PRE_SEND_RETRIES):
+            raise ValueError(
+                f"max_pre_send_retries must be an int in [0, {MAX_PRE_SEND_RETRIES}], got {max_pre_send_retries!r}"
+            )
         self.max_pre_send_retries = max_pre_send_retries
         self.retry_backoff_s = float(retry_backoff_s)
         self.cache_policy = _default_cache_policy(spec.model_id) if spec.cache_policy == "auto" else spec.cache_policy
@@ -754,7 +759,32 @@ class OpenRouterToolAdapter(AgentAdapter):
                     f"Mid-generation provider error: {err_str}", http_status, uncertain_billing=True, reserved_usd=reserve_usd
                 )
             raw_msg = choice.get("message")
-            msg = raw_msg if isinstance(raw_msg, dict) else {}
+            if not isinstance(raw_msg, dict):
+                release_attempt(res_id, True, "Missing or malformed choices[0].message in provider response")
+                recorder.write_model_response(
+                    turn=turn,
+                    request_id=req_id,
+                    response=raw,
+                    assistant_message_for_history=None,
+                    batch=[],
+                    http_status=http_status,
+                    error="Missing or malformed choices[0].message",
+                    finish_reason=choice.get("finish_reason"),
+                    turn_issue="malformed_message",
+                    usage=empty_usage,
+                    cost={"reported_usd": None, "cost_source": "uncertain", "list_usd": None, "price_id": self.spec.key},
+                    timing={"sent_wall": sent_wall, "received_wall": recv_wall, "latency_s": latency_s},
+                    served_by={"model": raw.get("model") or self.spec.model_id, "provider": raw.get("provider")},
+                    uncertain_billing=True,
+                    winning_attempt=False,
+                )
+                raise ProviderError(
+                    "Missing or malformed choices[0].message in response",
+                    http_status,
+                    uncertain_billing=True,
+                    reserved_usd=reserve_usd,
+                )
+            msg = raw_msg
             calls, asst_msg, parse_errors = _parse_assistant_message(msg)
             usage_raw = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
             in_tok = _safe_nonneg_int(usage_raw.get("prompt_tokens"))

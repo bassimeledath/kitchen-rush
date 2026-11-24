@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from .schema import semantic_sha256
 from .verify import verify_episode
 
 SCHEMA_SQL = """
@@ -42,6 +43,7 @@ CREATE TABLE episodes (
     campaign_id TEXT NOT NULL,
     instance_id TEXT NOT NULL,
     model_setup TEXT NOT NULL,
+    model_meta_sha256 TEXT NOT NULL,
     adapter_type TEXT NOT NULL,
     attempt INTEGER NOT NULL,
     K INTEGER NOT NULL,
@@ -178,7 +180,7 @@ def build_index(
     try:
         conn.executescript(SCHEMA_SQL)
 
-        # 1. Load instance_features from validation.json sidecars
+        # 1. Load instance_features defensively from validation.json sidecars (H5 fix)
         if instances_root is not None and instances_root.exists():
             for inst_dir in sorted(instances_root.iterdir()):
                 if not inst_dir.is_dir():
@@ -186,32 +188,37 @@ def build_index(
                 v_path = inst_dir / "validation.json"
                 if not v_path.exists():
                     continue
-                val = json.loads(v_path.read_text(encoding="utf-8"))
-                iid = val["instance_id"]
-                req = val.get("requested") or {}
-                diag = val.get("diagnostics") or {}
-                conn.execute(
-                    "INSERT OR REPLACE INTO instance_features VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        iid,
-                        int(req.get("K", 0)),
-                        float(req.get("P", 0.0)),
-                        float(req.get("R", 0.0)),
-                        diag.get("R_actual"),
-                        diag.get("A"),
-                        diag.get("T_serial"),
-                        diag.get("T_parallel"),
-                        diag.get("h_serial"),
-                        diag.get("h_parallel"),
-                        diag.get("h_P"),
-                        diag.get("chef_busy_share"),
-                        diag.get("chef_busy_ticks"),
-                        json.dumps(diag.get("capacities_m_k") or {}, sort_keys=True),
-                        json.dumps(diag.get("peaks_M_k") or {}, sort_keys=True),
-                        json.dumps(val.get("rejection_counts") or {}, sort_keys=True),
-                        val.get("certification"),
-                    ),
-                )
+                try:
+                    val = json.loads(v_path.read_text(encoding="utf-8"))
+                    if not isinstance(val, dict):
+                        continue
+                    iid = val["instance_id"]
+                    req = val.get("requested") or {}
+                    diag = val.get("diagnostics") or {}
+                    conn.execute(
+                        "INSERT OR REPLACE INTO instance_features VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            iid,
+                            int(req.get("K", 0)),
+                            float(req.get("P", 0.0)),
+                            float(req.get("R", 0.0)),
+                            diag.get("R_actual"),
+                            diag.get("A"),
+                            diag.get("T_serial"),
+                            diag.get("T_parallel"),
+                            diag.get("h_serial"),
+                            diag.get("h_parallel"),
+                            diag.get("h_P"),
+                            diag.get("chef_busy_share"),
+                            diag.get("chef_busy_ticks"),
+                            json.dumps(diag.get("capacities_m_k") or {}, sort_keys=True),
+                            json.dumps(diag.get("peaks_M_k") or {}, sort_keys=True),
+                            json.dumps(val.get("rejection_counts") or {}, sort_keys=True),
+                            val.get("certification"),
+                        ),
+                    )
+                except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, sqlite3.Error):
+                    continue
 
         # 2. Load episodes defensively from each unique campaign directory (H3, H4, M1, M4, L1 fixes)
         witness_cache: dict[tuple[str, str], tuple[bool, str | None]] = {}
@@ -353,10 +360,11 @@ def build_index(
                     usage_tot = (final or {}).get("usage_total") or {}
                     cost_tot = (final or {}).get("cost_total") or {}
 
+                    model_meta_sha = semantic_sha256(meta.get("model_meta") if isinstance(meta.get("model_meta"), dict) else {})
                     conn.execute(
                         """
                         INSERT INTO episodes VALUES (
-                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                         )
                         """,
                         (
@@ -364,6 +372,7 @@ def build_index(
                             meta["campaign_id"],
                             meta["instance_id"],
                             meta["model_setup_id"],
+                            model_meta_sha,
                             adapter_type,
                             int(meta.get("attempt", 0)),
                             int(kitchen["K"]),
@@ -435,6 +444,7 @@ def query_cell_summary(db_path: Path) -> list[dict[str, Any]]:
             """
             SELECT
                 model_setup,
+                model_meta_sha256,
                 adapter_type,
                 K,
                 P,
@@ -461,8 +471,8 @@ def query_cell_summary(db_path: Path) -> list[dict[str, Any]]:
                 END AS usd_per_cleared_order
             FROM episodes
             WHERE verified = 1 AND scorable = 1
-            GROUP BY model_setup, adapter_type, K, P, R, allow_speculative_preparation
-            ORDER BY allow_speculative_preparation, K, P, R, model_setup
+            GROUP BY model_setup, model_meta_sha256, adapter_type, K, P, R, allow_speculative_preparation
+            ORDER BY allow_speculative_preparation, K, P, R, model_setup, model_meta_sha256
             """
         ).fetchall()
         return [dict(r) for r in rows]

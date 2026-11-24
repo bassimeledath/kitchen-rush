@@ -303,16 +303,22 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
 
         if target_o is not None:
             rec = menu[target_o["recipe_id"]]
+            missing_cooked = {
+                it["ingredient"]
+                for it in rec
+                if it["cook"] and not any(h["ingredient"] == it["ingredient"] and h["state"] == "COOKED" for h in unp)
+            }
+            target_rdy = [sl for sl in rdy_all if sl.get("ingredient") in missing_cooked]
+            # Rescue urgent target cooked item before chopping (M5 fix)
+            if target_rdy and dyn["free_hands"] > 0 and (target_rdy[0]["burn_tick"] - tick) <= 5:
+                return [ToolCall("collect_cooked", {"ingredient": target_rdy[0]["ingredient"], "slot_id": target_rdy[0]["slot_id"]})]
             # Chop any held RAW non-cookable item ONLY if target_o requires it chopped
             target_chop_noncook = {it["ingredient"] for it in rec if it["cook"] is None and it["chop"]}
             for h in unp:
                 if h["state"] == "RAW" and h["ingredient"] in target_chop_noncook and _capped_allows_from_obs(static_ctx, dyn, h["ingredient"], "chop"):
                     return [ToolCall("chop", {"ingredient": h["ingredient"]})]
-            for it in rec:
-                if it["cook"] and not any(h["ingredient"] == it["ingredient"] and h["state"] == "COOKED" for h in unp):
-                    match_rdy = [sl for sl in rdy_all if sl.get("ingredient") == it["ingredient"]]
-                    if match_rdy and dyn["free_hands"] > 0:
-                        return [ToolCall("collect_cooked", {"ingredient": it["ingredient"], "slot_id": match_rdy[0]["slot_id"]})]
+            if target_rdy and dyn["free_hands"] > 0:
+                return [ToolCall("collect_cooked", {"ingredient": target_rdy[0]["ingredient"], "slot_id": target_rdy[0]["slot_id"]})]
             # Collect non-cookables once all cooked items are within 8s of ready
             all_close = True
             for it in rec:

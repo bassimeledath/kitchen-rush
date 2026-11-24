@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .adapters import (
     AgentAdapter,
@@ -201,6 +204,46 @@ def _append_run_ledger(runs_jsonl: Path, event: dict[str, Any]) -> None:
         os.fsync(f.fileno())
 
 
+def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(obj, indent=2, sort_keys=True) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+@contextmanager
+def _campaign_lock(campaign_dir: Path) -> Iterator[None]:
+    """Acquire an exclusive non-blocking campaign lock to prevent concurrent resume spend races (H2 fix)."""
+    lock_path = campaign_dir / ".campaign.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BlockingIOError(f"Campaign already locked by another resume_campaign process: {lock_path}") from exc
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def make_episode_id(campaign_id: str, instance_id: str, model_setup_id: str, attempt: int = 0) -> str:
     safe_camp = campaign_id.replace("..", "_").replace("\\", "_").replace("/", "_").replace(":", "_")
     safe_model = model_setup_id.replace("..", "_").replace("\\", "_").replace("/", "_").replace(":", "_")
@@ -217,6 +260,7 @@ def create_campaign(
     pricing_snapshot: dict[str, Any] | None = None,
     source_hash: str = "dev",
     split: str = "dev",
+    instances_root: Path | None = None,
 ) -> dict[str, Any]:
     """Create a new immutable campaign manifest & pricing snapshot; refuses accidental overwrite."""
     manifest_path = campaign_dir / "manifest.json"
@@ -229,6 +273,15 @@ def create_campaign(
     planned_episodes: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
     seen_ep_ids: set[str] = set()
+    val_shas: dict[str, str | None] = {}
+    if instances_root is not None:
+        for inst in instances:
+            if inst.instance_id not in val_shas:
+                v_path = instances_root / inst.instance_id / "validation.json"
+                if v_path.exists():
+                    val_shas[inst.instance_id] = semantic_sha256(json.loads(v_path.read_text(encoding="utf-8")))
+                else:
+                    val_shas[inst.instance_id] = None
     for inst in instances:
         for adapter in adapters:
             pair = (inst.instance_id, adapter.name)
@@ -239,7 +292,7 @@ def create_campaign(
             if ep_id in seen_ep_ids:
                 raise ValueError(f"Sanitized episode_id collision: {ep_id!r} for {pair}")
             seen_ep_ids.add(ep_id)
-            planned_episodes.append({
+            entry_obj: dict[str, Any] = {
                 "episode_id": ep_id,
                 "instance_id": inst.instance_id,
                 "instance_full_sha256": inst.full_sha256,
@@ -251,7 +304,10 @@ def create_campaign(
                 "model_setup_id": adapter.name,
                 "attempt": 0,
                 "primary": True,
-            })
+            }
+            if val_shas.get(inst.instance_id) is not None:
+                entry_obj["validation_sha256"] = val_shas[inst.instance_id]
+            planned_episodes.append(entry_obj)
 
     pricing = pricing_snapshot or {
         "retrieved_wall": round(time.time(), 6),
@@ -539,6 +595,33 @@ def run_episode(
     }
 
 
+def _load_existing_run_events(runs_jsonl: Path) -> tuple[set[tuple[str, str | None]], set[tuple[str, str | None]]]:
+    """Return sets of (episode_id, file_sha256) already recorded for finished/crashed and verified/verification_failed."""
+    done_ev: set[tuple[str, str | None]] = set()
+    ver_ev: set[tuple[str, str | None]] = set()
+    if not runs_jsonl.exists():
+        return done_ev, ver_ev
+    for line in runs_jsonl.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev = obj.get("event")
+        ep_id = obj.get("episode_id")
+        fsha = obj.get("file_sha256")
+        if not isinstance(ep_id, str):
+            continue
+        if ev in ("finished", "crashed"):
+            done_ev.add((ep_id, fsha if isinstance(fsha, str) else None))
+        elif ev in ("verified", "verification_failed"):
+            ver_ev.add((ep_id, fsha if isinstance(fsha, str) else None))
+    return done_ev, ver_ev
+
+
 def resume_campaign(
     campaign_dir: Path,
     *,
@@ -546,7 +629,7 @@ def resume_campaign(
     adapters: list[AgentAdapter],
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Resume safely pending work declared in immutable manifest.json without overwriting existing files."""
+    """Resume safely pending work declared in immutable manifest.json without overwriting existing files (H2 & H4 fixes)."""
     manifest_path = campaign_dir / "manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"Campaign manifest not found: {manifest_path}")
@@ -558,88 +641,153 @@ def resume_campaign(
         if dict(by_name[m_name].metadata) != m_meta:
             raise ValueError(f"Adapter metadata mismatch for manifest model_setup {m_name!r}")
 
-    ledger = SpendLedger(campaign_dir / "spend.jsonl", float(manifest.get("campaign_cap_usd", 12.0)))
-    runs_jsonl = campaign_dir / "runs.jsonl"
-    ep_dir = campaign_dir / "episodes"
-    ver_dir = campaign_dir / "verification"
-    ver_dir.mkdir(parents=True, exist_ok=True)
-    witness_cache: dict[tuple[str, str], tuple[bool, str | None]] = {}
+    with _campaign_lock(campaign_dir):
+        ledger = SpendLedger(campaign_dir / "spend.jsonl", float(manifest.get("campaign_cap_usd", 12.0)))
+        runs_jsonl = campaign_dir / "runs.jsonl"
+        ep_dir = campaign_dir / "episodes"
+        ver_dir = campaign_dir / "verification"
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        witness_cache: dict[tuple[str, str], tuple[bool, str | None]] = {}
+        done_events, verified_events = _load_existing_run_events(runs_jsonl)
 
-    executed = 0
-    skipped = 0
-    for entry in manifest["planned_episodes"]:
-        ep_id = entry["episode_id"]
-        ep_path = ep_dir / f"{ep_id}.jsonl"
-        if ep_path.exists():
-            # Never overwrite finished or incomplete existing episode files
-            skipped += 1
-            continue
+        executed = 0
+        skipped = 0
+        incomplete = 0
+        reconciled = 0
+        for entry in manifest["planned_episodes"]:
+            ep_id = entry["episode_id"]
+            ep_path = ep_dir / f"{ep_id}.jsonl"
+            if ep_path.exists():
+                # Never overwrite existing episode files; reconcile verification & runs.jsonl locally (H4 fix)
+                ver = verify_episode(
+                    ep_path,
+                    instances_root=instances_root,
+                    manifest=manifest,
+                    witness_cache=witness_cache,
+                    expected_episode_id=ep_id,
+                )
+                ep_sha = ver.get("episode_file_sha256")
+                ver_path = ver_dir / f"{ep_id}.json"
+                need_ver_write = not ver_path.exists()
+                if not need_ver_write:
+                    try:
+                        prev_v = json.loads(ver_path.read_text(encoding="utf-8"))
+                        if prev_v.get("episode_file_sha256") != ep_sha or prev_v.get("verified") != ver.get("verified"):
+                            need_ver_write = True
+                    except (OSError, json.JSONDecodeError):
+                        need_ver_write = True
+                if need_ver_write:
+                    _atomic_write_json(ver_path, ver)
+                    reconciled += 1
+                if ver.get("complete"):
+                    if (ep_id, ep_sha) not in done_events:
+                        _append_run_ledger(
+                            runs_jsonl,
+                            {
+                                "event": "finished" if ver.get("terminal") != "runner_error" else "crashed",
+                                "episode_id": ep_id,
+                                "terminal": ver.get("terminal"),
+                                "file_sha256": ep_sha,
+                                "reconciled": True,
+                            },
+                        )
+                        done_events.add((ep_id, ep_sha))
+                    if (ep_id, ep_sha) not in verified_events and (ep_id, None) not in verified_events:
+                        _append_run_ledger(
+                            runs_jsonl,
+                            {
+                                "event": "verified" if ver["verified"] else "verification_failed",
+                                "episode_id": ep_id,
+                                "file_sha256": ep_sha,
+                                "scorable": ver["scorable"],
+                                "errors": ver["errors"][:5],
+                                "reconciled": True,
+                            },
+                        )
+                        verified_events.add((ep_id, ep_sha))
+                    skipped += 1
+                else:
+                    incomplete += 1
+                continue
 
-        inst, _ = load_instance(instances_root / entry["instance_id"])
-        if inst.full_sha256 != entry["instance_full_sha256"]:
-            raise ValueError(f"Instance hash mismatch for {entry['instance_id']} vs manifest")
+            inst, _ = load_instance(instances_root / entry["instance_id"])
+            if inst.full_sha256 != entry["instance_full_sha256"]:
+                raise ValueError(f"Instance hash mismatch for {entry['instance_id']} vs manifest")
 
-        adapter = by_name[entry["model_setup_id"]]
-        _append_run_ledger(runs_jsonl, {"event": "started", "episode_id": ep_id, "attempt": entry["attempt"]})
-        limits = manifest.get("harness_limits") or {}
-        try:
-            res = run_episode(
-                episode_id=ep_id,
-                campaign_id=manifest["campaign_id"],
-                instance=inst,
-                adapter=adapter,
-                episode_path=ep_path,
-                ledger=ledger,
-                attempt=int(entry["attempt"]),
-                source_hash=str(manifest.get("source_hash", "dev")),
-                early_stop=bool(limits.get("early_stop", True)),
-                max_actions=int(limits.get("max_actions", MAX_ACTIONS)),
-                max_turns=int(limits.get("max_turns", MAX_TURNS)),
-                stall_turns=int(limits.get("stall_turns", STALL_TURNS)),
-                pricing_ref=manifest.get("pricing_sha256"),
-            )
-        except Exception as exc:
+            adapter = by_name[entry["model_setup_id"]]
+            _append_run_ledger(runs_jsonl, {"event": "started", "episode_id": ep_id, "attempt": entry["attempt"]})
+            limits = manifest.get("harness_limits") or {}
+            try:
+                res = run_episode(
+                    episode_id=ep_id,
+                    campaign_id=manifest["campaign_id"],
+                    instance=inst,
+                    adapter=adapter,
+                    episode_path=ep_path,
+                    ledger=ledger,
+                    attempt=int(entry["attempt"]),
+                    source_hash=str(manifest.get("source_hash", "dev")),
+                    early_stop=bool(limits.get("early_stop", True)),
+                    max_actions=int(limits.get("max_actions", MAX_ACTIONS)),
+                    max_turns=int(limits.get("max_turns", MAX_TURNS)),
+                    stall_turns=int(limits.get("stall_turns", STALL_TURNS)),
+                    pricing_ref=manifest.get("pricing_sha256"),
+                )
+            except Exception as exc:
+                _append_run_ledger(
+                    runs_jsonl,
+                    {
+                        "event": "crashed",
+                        "episode_id": ep_id,
+                        "terminal": "runner_error",
+                        "file_sha256": compute_episode_file_sha256(ep_path) if ep_path.exists() else None,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+                executed += 1
+                if verbose:
+                    print(f"  {ep_id}: CRASHED ({type(exc).__name__}: {exc})", flush=True)
+                continue
             _append_run_ledger(
                 runs_jsonl,
                 {
-                    "event": "crashed",
+                    "event": "finished" if res["runner_error"] is None else "crashed",
                     "episode_id": ep_id,
-                    "terminal": "runner_error",
-                    "file_sha256": compute_episode_file_sha256(ep_path) if ep_path.exists() else None,
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "terminal": res["terminal"],
+                    "file_sha256": res["file_sha256"],
+                    "error": res["runner_error"],
+                },
+            )
+            ver = verify_episode(
+                ep_path,
+                instances_root=instances_root,
+                manifest=manifest,
+                witness_cache=witness_cache,
+                expected_episode_id=ep_id,
+            )
+            _atomic_write_json(ver_dir / f"{ep_id}.json", ver)
+            _append_run_ledger(
+                runs_jsonl,
+                {
+                    "event": "verified" if ver["verified"] else "verification_failed",
+                    "episode_id": ep_id,
+                    "file_sha256": res["file_sha256"],
+                    "scorable": ver["scorable"],
+                    "errors": ver["errors"][:5],
                 },
             )
             executed += 1
             if verbose:
-                print(f"  {ep_id}: CRASHED ({type(exc).__name__}: {exc})", flush=True)
-            continue
-        _append_run_ledger(
-            runs_jsonl,
-            {
-                "event": "finished" if res["runner_error"] is None else "crashed",
-                "episode_id": ep_id,
-                "terminal": res["terminal"],
-                "file_sha256": res["file_sha256"],
-                "error": res["runner_error"],
-            },
-        )
-        ver = verify_episode(ep_path, instances_root=instances_root, manifest=manifest, witness_cache=witness_cache)
-        (ver_dir / f"{ep_id}.json").write_text(json.dumps(ver, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        _append_run_ledger(
-            runs_jsonl,
-            {
-                "event": "verified" if ver["verified"] else "verification_failed",
-                "episode_id": ep_id,
-                "scorable": ver["scorable"],
-                "errors": ver["errors"][:5],
-            },
-        )
-        executed += 1
-        if verbose:
-            print(
-                f"  {ep_id}: term={res['terminal']:14s} served={res['served']}/{res['requested']} "
-                f"inv={res['invalids']} burn={res['burns']} acts={res['actions']:2d} verified={ver['verified']}",
-                flush=True,
-            )
+                print(
+                    f"  {ep_id}: term={res['terminal']:14s} served={res['served']}/{res['requested']} "
+                    f"inv={res['invalids']} burn={res['burns']} acts={res['actions']:2d} verified={ver['verified']}",
+                    flush=True,
+                )
 
-    return {"campaign_id": manifest["campaign_id"], "executed": executed, "already_present": skipped}
+    return {
+        "campaign_id": manifest["campaign_id"],
+        "executed": executed,
+        "already_present": skipped,
+        "incomplete": incomplete,
+        "reconciled": reconciled,
+    }

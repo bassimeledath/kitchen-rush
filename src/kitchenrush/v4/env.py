@@ -422,6 +422,7 @@ class KitchenEnv:
 
         obs: dict[str, Any] = {
             "tick": self.tick,
+            "chef": {"cell": list(self.chef_cell), "station": self.chef_station},
             "hands": hands_view,
             "free_hands": MAX_HANDS - len(self.hands),
             "slots": slots_view,

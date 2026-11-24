@@ -91,13 +91,13 @@ def compute_cell_metrics(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         "cost_complete_episodes": len(cost_ok),
         "missing_cost_episodes": missing_cost,
         "partial_cost": bool(missing_cost > 0 and cost_ok),
-        "invalids_per_100": (100.0 * total_invalids / total_actions) if total_actions else 0.0,
-        "burns_per_100": (100.0 * total_burns / total_actions) if total_actions else 0.0,
-        "combined_reliability_per_100": (100.0 * (non_burn_invalids + total_burns) / total_actions) if total_actions else 0.0,
+        "invalids_per_100": (100.0 * total_invalids / total_actions) if total_actions else None,
+        "burns_per_100": (100.0 * total_burns / total_actions) if total_actions else None,
+        "combined_reliability_per_100": (100.0 * (non_burn_invalids + total_burns) / total_actions) if total_actions else None,
         "empty_turns": (empty_turns_tot := sum(int(e.get("empty_turns") or 0) for e in scorable)),
         "truncated_turns": (trunc_turns_tot := sum(int(e.get("truncated_turns") or 0) for e in scorable)),
-        "empty_turns_per_100": (100.0 * empty_turns_tot / total_actions) if total_actions else 0.0,
-        "truncated_turns_per_100": (100.0 * trunc_turns_tot / total_actions) if total_actions else 0.0,
+        "empty_turns_per_100": (100.0 * empty_turns_tot / total_actions) if total_actions else None,
+        "truncated_turns_per_100": (100.0 * trunc_turns_tot / total_actions) if total_actions else None,
         "reason_counts": dict(sorted(reason_totals.items())),
     }
 
@@ -176,15 +176,30 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
     for e in ep_rows:
         e["reason_counts"] = rc_by_ep.get(e["episode_id"], {})
 
-    by_cell: dict[tuple[str, int, float, float, int], list[dict[str, Any]]] = defaultdict(list)
+    digests_by_setup: dict[str, set[str]] = defaultdict(set)
+    by_cell: dict[tuple[str, str, int, float, float, int], list[dict[str, Any]]] = defaultdict(list)
     for e in ep_rows:
         spec_flag = int(e.get("allow_speculative_preparation", 0))
-        by_cell[(e["model_setup"], int(e["K"]), float(e["P"]), float(e["R"]), spec_flag)].append(e)
+        digest = str(e.get("model_meta_sha256") or "")
+        digests_by_setup[e["model_setup"]].add(digest)
+        by_cell[(e["model_setup"], digest, int(e["K"]), float(e["P"]), float(e["R"]), spec_flag)].append(e)
 
     cells = []
-    for (model, K, P, R, spec_flag), eps in sorted(by_cell.items(), key=lambda kv: (kv[0][4], kv[0][1], kv[0][2], kv[0][3], kv[0][0])):
+    for (model, digest, K, P, R, spec_flag), eps in sorted(
+        by_cell.items(), key=lambda kv: (kv[0][5], kv[0][2], kv[0][3], kv[0][4], kv[0][0], kv[0][1])
+    ):
         m = compute_cell_metrics(eps)
-        cells.append({"model_setup": model, "K": K, "P": P, "R": R, "allow_speculative_preparation": bool(spec_flag), **m})
+        label = f"{model} [{digest[:8]}]" if (len(digests_by_setup[model]) > 1 and digest) else model
+        cells.append({
+            "model_setup": label,
+            "model_setup_raw": model,
+            "model_meta_sha256": digest,
+            "K": K,
+            "P": P,
+            "R": R,
+            "allow_speculative_preparation": bool(spec_flag),
+            **m,
+        })
 
     primary_attempted = sum(1 for e in ep_rows if e.get("precommitted_primary", 1))
     eff_planned = planned_total if planned_total is not None else primary_attempted
@@ -234,7 +249,8 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
             tok_s = f"{cell['out_tok_per_cleared_order']:,.0f}{tok_star}" if cell["out_tok_per_cleared_order"] is not None else "missing usage"
             usd_s = f"${cell['usd_per_cleared_order']:.4f}{usd_star}" if cell["usd_per_cleared_order"] is not None else "missing cost"
 
-        rel_s = f"{cell['combined_reliability_per_100']:.1f}"
+        rel_val = cell.get("combined_reliability_per_100")
+        rel_s = f"{rel_val:.1f}" if rel_val is not None else "—"
         miss_s = "—" if is_policy else str(cell["missing_cost_episodes"])
         lines.append(f"| {kpr} | `{cell['model_setup']}` | {clr_s} | {comp_s} | {tok_s} | {usd_s} | {rel_s} | {miss_s} |")
     return "\n".join(lines)

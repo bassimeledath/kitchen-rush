@@ -137,7 +137,14 @@ def cmd_run_baselines(args: argparse.Namespace) -> None:
 
     manifest_path = cdir / "manifest.json"
     if not manifest_path.exists():
-        manifest = create_campaign(cdir, campaign_id=args.campaign_id, instances=instances, adapters=adapters, campaign_cap_usd=0.0)
+        manifest = create_campaign(
+            cdir,
+            campaign_id=args.campaign_id,
+            instances=instances,
+            adapters=adapters,
+            campaign_cap_usd=0.0,
+            instances_root=inst_root,
+        )
     else:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     resume_campaign(cdir, instances_root=inst_root, adapters=adapters, verbose=True)
@@ -158,6 +165,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
     if failed:
         for r in failed:
             print(f"FAILED {r['episode_id']}: {r['errors']}")
+    if failed or res["counts"]["missing"] > 0:
         raise SystemExit(1)
 
 

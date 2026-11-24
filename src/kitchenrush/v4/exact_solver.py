@@ -185,6 +185,7 @@ def solve_parallel_cpsat(
     for oi, o in enumerate(orders):
         pl, sv = ord_n[oi]["plate"], ord_n[oi]["serve"]
         model.Add(start[sv] >= end[pl])
+        model.Add(end[sv] <= o.deadline_tick)
         dd = model.NewIntVar(DUR_SHORT, horizon, f"dd_{oi}")
         model.Add(dd == end[sv] - end[pl])
         hand_ivs.append((oi, model.NewIntervalVar(end[pl], dd, end[sv], f"div_{oi}"), False))
@@ -264,6 +265,7 @@ def solve_parallel_cpsat(
 
     eff_workers = 1 if len(orders) == 1 else max(1, int(num_workers))
     solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = time_limit_s
     solver.parameters.max_deterministic_time = time_limit_s
     solver.parameters.num_search_workers = eff_workers
     if eff_workers > 1:
