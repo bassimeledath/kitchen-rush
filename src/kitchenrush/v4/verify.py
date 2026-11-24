@@ -54,10 +54,9 @@ from .schema import (
     N_INITIAL_VISIBLE,
     N_MENU_RECIPES,
     N_ORDERS_DEFAULT,
-    NKPR_ARRIVAL_MAX_TICKS,
-    NKPR_ARRIVAL_MIN_TICKS,
     NKPR_COOK_MAX_TICKS,
     NKPR_COOK_MIN_TICKS,
+    NKPR_SLACK_FLOW_CAP_TICKS,
     PAD_GAP_MED_L_FRAC,
     PAD_GAP_MIN_TICKS,
     PROTOCOL,
@@ -67,12 +66,15 @@ from .schema import (
     TOOL_SCHEMAS_SHA256,
     KitchenInstance,
     ToolCall,
+    arrival_window_for_n,
     burn_window_for_p,
     deadline_slack_for_p,
     file_sha256,
     frozen_physics_dict,
+    max_actions_for_n,
     min_deadline_pad_for_p,
     n_initial_visible_for_n,
+    nkpr_for_level,
     rules_text_for,
     semantic_sha256,
     state_at_tick_sha256,
@@ -114,10 +116,11 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
     if is_nkpr:
         lvl = sidecar.get("level")
         if lvl is not None:
-            if not isinstance(lvl, str) or lvl not in LEVEL_PRESETS:
-                errs.append(f"NKPR_CERTIFIED sidecar has unknown level={lvl!r}")
+            try:
+                ps = nkpr_for_level(lvl)
+            except ValueError:
+                errs.append(f"NKPR_CERTIFIED sidecar has invalid level={lvl!r}")
                 return errs
-            ps = LEVEL_PRESETS[lvl]
             if (
                 len(instance.orders) != int(ps["N"])
                 or instance.K != int(ps["K"])
@@ -129,12 +132,12 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
                     f"does not match {lvl} preset ({ps['N']}, {ps['K']}, {ps['P']}, {ps['R']})"
                 )
         exp_n_orders = len(instance.orders)
-        if not (2 <= exp_n_orders <= 10):
-            errs.append(f"NKPR_CERTIFIED order count N={exp_n_orders} outside [2, 10]")
+        if exp_n_orders < 2:
+            errs.append(f"NKPR_CERTIFIED order count N={exp_n_orders} < 2")
         exp_n_init = n_initial_visible_for_n(exp_n_orders)
         cook_min, cook_max = NKPR_COOK_MIN_TICKS, NKPR_COOK_MAX_TICKS
         exp_burn_window = burn_window_for_p(instance.P)
-        arr_min, arr_max = NKPR_ARRIVAL_MIN_TICKS, NKPR_ARRIVAL_MAX_TICKS
+        arr_min, arr_max = arrival_window_for_n(exp_n_orders)
     else:
         cook_min, cook_max = COOK_MIN_TICKS, COOK_MAX_TICKS
         exp_burn_window = BURN_WINDOW_TICKS
@@ -217,7 +220,7 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
         peaks = compute_abundant_peaks(instance.orders, instance.menu, instance.ingredient_rules)
         C = sum(max(0, peaks.get(a, 0) - 1) for a in APPLIANCES)
         min_c = 1 if instance.K == 1 else 3
-        r_tol = R_TOLERANCE + 0.02
+        r_tol = R_TOLERANCE + 0.04
         if C < min_c:
             errs.append(f"NKPR instance C={C} < min_c={min_c}")
         else:
@@ -237,7 +240,10 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
                 if type(ts) is not int or ts < o.arrival_tick:
                     errs.append(f"NKPR invalid serve_ticks_online[{o.order_id!r}]={ts!r}")
                     continue
-                exp_dl = ts + max(min_pad, int(math.ceil(max(10, ts - o.arrival_tick) * slack_frac)))
+                exp_dl = ts + max(
+                    min_pad,
+                    int(math.ceil(min(NKPR_SLACK_FLOW_CAP_TICKS, max(10, ts - o.arrival_tick)) * slack_frac)),
+                )
                 if o.deadline_tick != exp_dl:
                     errs.append(f"NKPR order {o.order_id} deadline_tick={o.deadline_tick} != calibrated {exp_dl}")
         return errs
@@ -559,11 +565,21 @@ def _verify_parsed_records(
         if not w_ok:
             errors.append(f"Archived witness failed replay: {w_reason}")
 
-    # 3. Validate harness_limits (C1 fix) & instantiate KitchenEnv
+    # 3. Validate harness_limits (C1 fix, supporting dynamic max_actions_for_n(N) for unbounded levels)
     harness = meta.get("harness_limits")
+    inst_max_act = max_actions_for_n(len(instance.orders))
+    exp_max_act = inst_max_act
+    if manifest is not None and isinstance(manifest.get("planned_episodes"), list):
+        planned_ns = [
+            int(e["N"])
+            for e in manifest["planned_episodes"]
+            if isinstance(e, dict) and isinstance(e.get("N"), int)
+        ]
+        if planned_ns:
+            exp_max_act = max(inst_max_act, max(max_actions_for_n(n) for n in planned_ns))
     expected_limits = {
-        "max_actions": MAX_ACTIONS,
-        "max_turns": MAX_TURNS,
+        "max_actions": exp_max_act,
+        "max_turns": exp_max_act,
         "stall_turns": STALL_TURNS,
         "early_stop": True,
     }

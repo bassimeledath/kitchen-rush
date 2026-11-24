@@ -21,6 +21,7 @@ from .schema import (
     Order,
     Recipe,
     ToolCall,
+    max_actions_for_n,
 )
 
 try:
@@ -410,7 +411,8 @@ def replay_verify_witness(
     actions: tuple[ToolCall, ...] | list[ToolCall],
 ) -> dict[str, Any]:
     """Replay witness actions one-by-one through KitchenEnv to prove zero-invalid, zero-burn full clear."""
-    env = KitchenEnv(instance, early_stop=False)
+    act_cap = max_actions_for_n(len(instance.orders))
+    env = KitchenEnv(instance, early_stop=False, max_actions=act_cap, max_turns=act_cap)
     for call in actions:
         if env.terminated:
             break
@@ -433,7 +435,7 @@ def replay_verify_witness(
         env.full_clear
         and env.invalid_count == 0
         and env.burn_count == 0
-        and env.action_count <= MAX_ACTIONS
+        and env.action_count <= act_cap
     )
     return {
         "ok": ok,

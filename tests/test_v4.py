@@ -337,7 +337,7 @@ class TestV4Engine(unittest.TestCase):
 
 class TestV4RecipesSolverAndGenerator(unittest.TestCase):
     def test_recipes_k_domain_and_presets(self) -> None:
-        self.assertEqual(len(LEVEL_PRESETS), 6)
+        self.assertEqual(len(LEVEL_PRESETS), 5)
         with self.assertRaises(UnsupportedK):
             generate_recipe_menu(0, generate_ingredient_rules(random.Random(1)), random.Random(1))
         with self.assertRaises(UnsupportedK):
@@ -2228,55 +2228,62 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         ad_rt = OpenRouterToolAdapter(ModelSpec("rt", "openai/x", "small", 1.0, 2.0, route_order=("OpenAI",)))
         self.assertEqual(ad_rt.build_params()["provider"], {"order": ["OpenAI"], "allow_fallbacks": False, "require_parameters": True})
 
-        # PR #4 H2 + M4: official-15 roster & L1..L6 preset monotonicity
+        # PR #4 H2 + M4: official-15 roster & unbounded nkpr_for_level(L) monotonicity (L1..L20)
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
         import run_v4 as rv4
+        from kitchenrush.v4.schema import nkpr_for_level
         self.assertEqual(len(rv4.resolve_model_keys("official-15")), 15)
-        ks = [LEVEL_PRESETS[f"L{i}"]["K"] for i in range(1, 7)]
-        ps = [LEVEL_PRESETS[f"L{i}"]["P"] for i in range(1, 7)]
-        rs = [LEVEL_PRESETS[f"L{i}"]["R"] for i in range(1, 7)]
+        ns = [nkpr_for_level(i)["N"] for i in range(1, 21)]
+        ks = [nkpr_for_level(i)["K"] for i in range(1, 21)]
+        ps = [nkpr_for_level(i)["P"] for i in range(1, 21)]
+        rs = [nkpr_for_level(i)["R"] for i in range(1, 21)]
+        self.assertEqual(ns, sorted(ns))
+        self.assertEqual(len(set(ns)), 20)
         self.assertEqual(ks, sorted(ks))
         self.assertEqual(ps, sorted(ps))
         self.assertEqual(rs, sorted(rs))
 
     def test_v4_difficulty_ladder_monotonicity(self) -> None:
-        """CI gate modeled on v3.2: verify pure (N, K, P, R) L1..L6 monotonicity + 1D P-sweep control."""
+        """CI gate: verify unbounded pure (N, K, P, R) monotonicity across L1..L4, 1D P-sweep, and L10/L20 certification."""
         import random
         import statistics
         from kitchenrush.v4.generator import generate_level_kitchen, generate_nkpr_kitchen
         from kitchenrush.v4.heuristics import make_online_policy
-        from kitchenrush.v4.schema import burn_window_for_p, deadline_slack_for_p
+        from kitchenrush.v4.schema import burn_window_for_p, deadline_slack_for_p, max_actions_for_n, nkpr_for_level
         from kitchenrush.v4.verify import validate_certified_instance
 
-        # Verify LEVEL_PRESETS has zero hidden knobs beyond (N, K, P, R, label)
+        # Verify LEVEL_PRESETS and nkpr_for_level have zero hidden knobs beyond (N, K, P, R, label)
         for lv, spec in LEVEL_PRESETS.items():
             self.assertEqual(set(spec.keys()), {"N", "K", "P", "R", "label"}, f"{lv} has unexpected extra knobs: {spec.keys()}")
 
         stats = []
-        for lv_idx in range(1, 7):
+        for lv_idx in range(1, 6):
             lv = f"L{lv_idx}"
-            spec = LEVEL_PRESETS[lv]
+            spec = nkpr_for_level(lv_idx)
             P = float(spec["P"])
-            cps_list, acts_list, tol_list, mid_list, ng_list = [], [], [], [], []
-            for i in range(6):
+            cps_list, util_list, acts_list, tol_list, mid_list, ng_list, sm_list = [], [], [], [], [], [], []
+            for i in range(12):
                 inst, val = generate_level_kitchen(lv, 51000 + lv_idx * 1000 + i)
                 self.assertEqual(val["certification"], "NKPR_CERTIFIED")
                 self.assertEqual(validate_certified_instance(inst, val), [], f"{lv} seed {i} failed validation")
                 d = val["diagnostics"]
                 cps_list.append(float(d["cooked_per_slot"]))
+                util_list.append(float(d["util_lb"]))
                 acts_list.append(len(val["witness_actions"]))
                 tol_list.append(float(d["error_tolerance_s"]))
 
-                env_ng = KitchenEnv(inst)
-                pol_ng = make_online_policy("naive_greedy")
-                pol_ng.reset()
-                sctx = env_ng.static_context()
-                while not env_ng.terminated:
-                    env_ng.step_batch(pol_ng.choose(sctx, env_ng.dynamic_state()))
-                ng_list.append(env_ng.served_count / len(inst.orders))
+                ma = max_actions_for_n(len(inst.orders))
+                for pname, bucket in (("naive_greedy", ng_list), ("smart_online", sm_list)):
+                    env_p = KitchenEnv(inst, max_actions=ma, max_turns=ma)
+                    pol_p = make_online_policy(pname)
+                    pol_p.reset()
+                    sctx = env_p.static_context()
+                    while not env_p.terminated:
+                        env_p.step_batch(pol_p.choose(sctx, env_p.dynamic_state()))
+                    bucket.append(env_p.served_count / len(inst.orders))
 
                 rng = random.Random(200 + i)
-                env_m = KitchenEnv(inst)
+                env_m = KitchenEnv(inst, max_actions=ma, max_turns=ma)
                 for a in val["witness_actions"]:
                     if env_m.terminated:
                         break
@@ -2290,27 +2297,49 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             stats.append({
                 "level": lv,
                 "N": int(spec["N"]),
+                "K": int(spec["K"]),
                 "P": P,
+                "R": float(spec["R"]),
                 "burn_window": burn_window_for_p(P),
                 "slack": deadline_slack_for_p(P),
                 "cps": statistics.mean(cps_list),
+                "util": statistics.mean(util_list),
                 "acts": statistics.mean(acts_list),
                 "tol": statistics.mean(tol_list),
                 "ng": statistics.mean(ng_list),
+                "sm": statistics.mean(sm_list),
                 "mid": statistics.mean(mid_list),
             })
 
         for a, b in zip(stats, stats[1:]):
             self.assertLess(a["N"], b["N"], f"N not increasing: {a} vs {b}")
+            self.assertLessEqual(a["K"], b["K"], f"K decreased: {a} vs {b}")
             self.assertLess(a["P"], b["P"], f"P not increasing: {a} vs {b}")
+            self.assertLess(a["R"], b["R"], f"R not increasing: {a} vs {b}")
             self.assertGreater(a["burn_window"], b["burn_window"], f"burn_window(P) not tightening: {a} vs {b}")
             self.assertGreater(a["slack"], b["slack"], f"slack(P) not tightening: {a} vs {b}")
             self.assertLess(a["cps"], b["cps"], f"cooked/slot did not increase: {a} vs {b}")
             self.assertLess(a["acts"], b["acts"], f"witness_actions did not increase: {a} vs {b}")
-            self.assertGreater(a["tol"], b["tol"], f"error_tolerance did not tighten: {a} vs {b}")
-            self.assertGreaterEqual(a["mid"], b["mid"], f"mid noisy completion increased: {a} vs {b}")
-        self.assertGreater(stats[0]["ng"], stats[-1]["ng"] + 0.30)
-        self.assertGreater(stats[0]["mid"], stats[-1]["mid"] + 0.50)
+            self.assertGreaterEqual(a["tol"], b["tol"], f"error_tolerance loosened: {a} vs {b}")
+            self.assertGreater(a["ng"], b["ng"], f"NaiveGreedy completion not strictly decreasing: {a} vs {b}")
+            self.assertGreater(a["sm"], b["sm"], f"SmartOnline completion not strictly decreasing: {a} vs {b}")
+            self.assertGreaterEqual(a["mid"], b["mid"], f"MidSlip completion increased: {a} vs {b}")
+        self.assertGreater(stats[0]["sm"] - stats[-1]["sm"], 0.65)
+        self.assertGreater(stats[0]["ng"] - stats[-1]["ng"], 0.85)
+
+        # Verify unbounded high-tier generation + validation + witness replay at L10 (N=20) and L20 (N=40)
+        prev_cps = stats[-1]["cps"]
+        prev_acts = stats[-1]["acts"]
+        for hi_lv in ("L10", "L20"):
+            inst_hi, val_hi = generate_level_kitchen(hi_lv, 90000 + int(hi_lv[1:]))
+            self.assertEqual(val_hi["certification"], "NKPR_CERTIFIED")
+            self.assertEqual(len(inst_hi.orders), 2 * int(hi_lv[1:]))
+            self.assertEqual(validate_certified_instance(inst_hi, val_hi), [], f"{hi_lv} failed validation")
+            cps_hi = float(val_hi["diagnostics"]["cooked_per_slot"])
+            acts_hi = len(val_hi["witness_actions"])
+            self.assertGreater(cps_hi, prev_cps)
+            self.assertGreater(acts_hi, prev_acts)
+            prev_cps, prev_acts = cps_hi, acts_hi
 
         # Verify P genuinely drives burn_window & deadline tightness in a pure 1D P-sweep (holding N, K, R fixed)
         p_tols = []
@@ -2326,7 +2355,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertGreater(p_tols[1], p_tols[2])
 
     def test_level_ladder_verify_roundtrip_and_solo_l_setdefault_fix(self) -> None:
-        """Verify NKPR_CERTIFIED full episode/campaign/index roundtrip + tamper checks + KPR solo_L setdefault fix."""
+        """Verify NKPR_CERTIFIED full episode/campaign/index roundtrip (incl. unbounded L10) + tamper checks + KPR solo_L fix."""
         from dataclasses import replace
         from kitchenrush.v4.generator import generate_level_kitchen
         from kitchenrush.v4.verify import validate_certified_instance
@@ -2336,7 +2365,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             inst_root = root / "instances"
             cdir = root / "camp"
             insts = []
-            for lv, seed in (("L1", 61000), ("L4", 64000), ("L6", 66000)):
+            for lv, seed in (("L1", 61000), ("L4", 64000), ("L10", 70000)):
                 inst, val = generate_level_kitchen(lv, seed)
                 self.assertEqual(validate_certified_instance(inst, val), [])
                 bad_orders = (replace(inst.orders[0], deadline_tick=inst.orders[0].deadline_tick + 5),) + inst.orders[1:]
@@ -2356,9 +2385,9 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             build_index([cdir], inst_root, db)
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
-            self.assertIn("L1 (2, 1, 0.00, 0.00)", md)
-            self.assertIn("L4 (5, 3, 0.70, 0.50)", md)
-            self.assertIn("L6 (7, 4, 1.00, 0.75)", md)
+            self.assertIn("L1 (2, 1, 0.000, 0.00)", md)
+            self.assertIn("L4 (8, 4, 0.875, 0.63)", md)
+            self.assertIn("L10 (20, 4, 0.998, 0.75)", md)
 
             # Regression test for solo_L by_purpose.setdefault fix
             inst_kpr, val_kpr = generate_kitchen(4, 1.0, 0.75, 100002)

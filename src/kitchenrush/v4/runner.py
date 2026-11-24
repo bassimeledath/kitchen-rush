@@ -37,6 +37,7 @@ from .schema import (
     KitchenInstance,
     ToolCall,
     canonical_json,
+    max_actions_for_n,
     semantic_sha256,
 )
 from .verify import validate_certified_instance, verify_episode
@@ -381,6 +382,7 @@ def create_campaign(
                 "episode_id": ep_id,
                 "instance_id": inst.instance_id,
                 "instance_full_sha256": inst.full_sha256,
+                "N": len(inst.orders),
                 "K": inst.K,
                 "P": inst.P,
                 "R": inst.R,
@@ -408,6 +410,7 @@ def create_campaign(
     pricing_path = campaign_dir / "pricing.json"
     _atomic_write_json(pricing_path, pricing)
 
+    camp_max_actions = max([MAX_ACTIONS] + [max_actions_for_n(len(inst.orders)) for inst in instances])
     manifest = {
         "campaign_id": campaign_id,
         "protocol": PROTOCOL,
@@ -417,8 +420,8 @@ def create_campaign(
         "campaign_cap_usd": campaign_cap_usd,
         "pricing_sha256": semantic_sha256(pricing),
         "harness_limits": {
-            "max_actions": MAX_ACTIONS,
-            "max_turns": MAX_TURNS,
+            "max_actions": camp_max_actions,
+            "max_turns": camp_max_actions,
             "stall_turns": STALL_TURNS,
             "early_stop": True,
         },

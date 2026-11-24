@@ -40,7 +40,7 @@ from kitchenrush.v4.heuristics import make_online_policy  # noqa: E402
 from kitchenrush.v4.index import build_index  # noqa: E402
 from kitchenrush.v4.metrics import format_markdown_report, summarize_from_db  # noqa: E402
 from kitchenrush.v4.runner import create_campaign, resume_campaign  # noqa: E402
-from kitchenrush.v4.schema import LEVEL_PRESETS, MAX_BATCH_CALLS, TOOL_SCHEMAS  # noqa: E402
+from kitchenrush.v4.schema import MAX_BATCH_CALLS, TOOL_SCHEMAS, parse_level_number  # noqa: E402
 from kitchenrush.v4.verify import verify_campaign  # noqa: E402
 
 TOOL_NAMES = [t["function"]["name"] for t in TOOL_SCHEMAS]
@@ -599,6 +599,12 @@ def main() -> None:
         default=None,
         help="Optional path to a frozen bank.json created by run_v4.py build-bank (skips generation and reuses exact instances)",
     )
+    parser.add_argument(
+        "--bank-seeds-per-level",
+        type=int,
+        default=None,
+        help="Optional cap on how many seeds per level to take from --bank (default: all seeds in bank)",
+    )
     parser.add_argument("--instances-dir", default=str(ROOT / "runs/v4_local_cli_smoke/instances"))
     parser.add_argument("--campaign-dir", default=str(ROOT / "runs/v4_local_cli_smoke/campaign"))
     parser.add_argument("--campaign-id", default="v4_local_cli_smoke")
@@ -662,6 +668,8 @@ def main() -> None:
             if lv not in by_level:
                 by_level[lv] = []
                 lv_order.append(lv)
+            if args.bank_seeds_per_level is not None and len(by_level[lv]) >= args.bank_seeds_per_level:
+                continue
             by_level[lv].append(e)
         ordered_entries: list[dict[str, Any]] = []
         max_len = max((len(v) for v in by_level.values()), default=0)
@@ -678,15 +686,13 @@ def main() -> None:
             instances.append(loaded_inst)
         print(f"[bank] Loaded {len(instances)} frozen certified instance(s) from {args.bank}")
     else:
-        level_order = list(LEVEL_PRESETS.keys())
         levels = [x.strip() for x in args.levels.split(",") if x.strip()]
         for lname in levels:
-            if lname not in LEVEL_PRESETS:
-                raise SystemExit(f"Unknown level {lname!r}; available: {sorted(LEVEL_PRESETS)}")
-            level_stride = (level_order.index(lname) + 1) * 10000
+            lv_num = parse_level_number(lname)
+            level_stride = lv_num * 10000
             for i in range(args.seeds_per_level):
                 seed = args.start_seed + level_stride + i
-                inst, val = generate_level_kitchen(lname, seed)
+                inst, val = generate_level_kitchen(lv_num, seed)
                 save_instance(inst_root, inst, val)
                 loaded_inst, _ = load_instance(inst_root / inst.instance_id)
                 instances.append(loaded_inst)

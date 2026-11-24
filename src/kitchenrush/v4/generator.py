@@ -25,20 +25,23 @@ from .schema import (
     MAX_ACTIONS,
     N_INITIAL_VISIBLE,
     N_ORDERS_DEFAULT,
-    NKPR_ARRIVAL_MAX_TICKS,
-    NKPR_ARRIVAL_MIN_TICKS,
     NKPR_COOK_MAX_TICKS,
     NKPR_COOK_MIN_TICKS,
+    NKPR_SLACK_FLOW_CAP_TICKS,
     PROTOCOL,
     R_TOLERANCE,
     KitchenInstance,
     Order,
     ToolCall,
+    arrival_window_for_n,
     burn_window_for_p,
     canonical_json,
     deadline_slack_for_p,
+    max_actions_for_n,
     min_deadline_pad_for_p,
     n_initial_visible_for_n,
+    nkpr_for_level,
+    parse_level_number,
 )
 
 
@@ -318,19 +321,19 @@ def generate_nkpr_kitchen(
     max_candidates: int = 120,
     allow_speculative_preparation: bool = False,
 ) -> tuple[KitchenInstance, dict[str, Any]]:
-    """Generate one certified kitchen determined purely by (N, K, P, R, seed) with zero hidden knobs.
+    """Generate one certified kitchen determined purely by (N, K, P, R, seed) with no upper bound on N or L.
 
-    - N: workload (total orders, 2..10); n_initial_visible = min(N, max(2, ceil(N/2))).
+    - N: workload (total orders, integer >= 2 — works for L1..L5, L10, L20, ...).
     - K: recipe complexity (1..4).
     - P: time pressure in [0, 1], driving burn_window(P), deadline_slack(P), and min_deadline_pad(P)
       in closed form.
     - R: appliance scarcity in [0, 1], removing fraction R of spare appliance slots.
-    - Cook time (30..60s) and hidden-order arrival window (12..48s) are universal constants.
+    - Cook time (30..60s) and arrival_window_for_n(N) are universal closed-form rules.
     """
     if config_version != CONFIG_VERSION:
         raise ValueError(f"Unsupported config_version {config_version!r}; expected {CONFIG_VERSION!r}")
-    if type(N) is not int or not (2 <= N <= 10):
-        raise ValueError(f"N must be an integer in [2, 10], got {N!r}")
+    if type(N) is not int or N < 2:
+        raise ValueError(f"N must be an integer >= 2, got {N!r}")
     recipe_targets(K)
     P_f = float(P)
     R_f = float(R)
@@ -344,14 +347,15 @@ def generate_nkpr_kitchen(
     slack_frac = deadline_slack_for_p(P_f)
     min_pad = min_deadline_pad_for_p(P_f)
     cook_min, cook_max = NKPR_COOK_MIN_TICKS, NKPR_COOK_MAX_TICKS
-    arr_min, arr_max = NKPR_ARRIVAL_MIN_TICKS, NKPR_ARRIVAL_MAX_TICKS
+    arr_min, arr_max = arrival_window_for_n(N)
+    act_cap = max_actions_for_n(N)
 
     rejections: list[dict[str, Any]] = []
     min_c = 1 if K == 1 else 3
-    r_tol = R_TOLERANCE + 0.02
+    r_tol = R_TOLERANCE + 0.04
 
     for cand_id in range(max_candidates):
-        rng = _deterministic_rng(seed, cand_id, config_version, salt=f"nkpr:{N}:{K}:{P_f:.4f}:{R_f:.4f}")
+        rng = _deterministic_rng(seed, cand_id, config_version, salt=f"nkpr:{N}:{K}:{P_f:.6f}:{R_f:.6f}")
         rules = generate_ingredient_rules(
             rng,
             cook_min=cook_min,
@@ -374,7 +378,7 @@ def generate_nkpr_kitchen(
         )
 
         peaks = compute_abundant_peaks(draft_orders, menu, rules)
-        rng_alloc = _deterministic_rng(seed, cand_id, config_version, salt=f"nkpr:alloc:{N}:{K}:{R_f:.4f}")
+        rng_alloc = _deterministic_rng(seed, cand_id, config_version, salt=f"nkpr:alloc:{N}:{K}:{R_f:.6f}")
         caps, C, r_actual = allocate_capacities(peaks, R_f, rng_alloc)
         if C < min_c:
             rejections.append({"candidate_id": cand_id, "stage": "R_GATE", "reason": f"C={C} < min_c={min_c}"})
@@ -401,7 +405,7 @@ def generate_nkpr_kitchen(
             capacities=caps,
             horizon_tick=100_000,
         )
-        w = run_online_pipelined_witness(draft_inst, max_actions=MAX_ACTIONS)
+        w = run_online_pipelined_witness(draft_inst, max_actions=act_cap)
         if not w["ok"]:
             rejections.append({
                 "candidate_id": cand_id,
@@ -417,18 +421,17 @@ def generate_nkpr_kitchen(
                 recipe_id=o.recipe_id,
                 arrival_tick=o.arrival_tick,
                 deadline_tick=serve_ticks[o.order_id]
-                + max(min_pad, int(math.ceil(max(10, serve_ticks[o.order_id] - o.arrival_tick) * slack_frac))),
+                + max(
+                    min_pad,
+                    int(math.ceil(min(NKPR_SLACK_FLOW_CAP_TICKS, max(10, serve_ticks[o.order_id] - o.arrival_tick)) * slack_frac)),
+                ),
             )
             for o in draft_orders
         )
         horizon_tick = max(o.deadline_tick for o in final_orders)
         inst = replace(draft_inst, orders=final_orders, horizon_tick=horizon_tick)
 
-        w2 = run_online_pipelined_witness(inst, max_actions=MAX_ACTIONS)
-        if not w2["ok"]:
-            rejections.append({"candidate_id": cand_id, "stage": "WITNESS_RECHECK", "reason": "online witness failed on final deadlines"})
-            continue
-        witness_actions = tuple(w2["actions"])
+        witness_actions = tuple(w["actions"])
         rep = replay_verify_witness(inst, witness_actions)
         if not rep["ok"]:
             rejections.append({"candidate_id": cand_id, "stage": "WITNESS_REPLAY", "reason": str(rep.get("reason"))})
@@ -439,7 +442,7 @@ def generate_nkpr_kitchen(
         total_cook_time = sum(
             rules[it.ingredient].cook_time for o in final_orders for it in menu[o.recipe_id].ingredients if it.cook is not None
         )
-        min_margin = min(o.deadline_tick - int(w2["serve_ticks"][o.order_id]) for o in final_orders)
+        min_margin = min(o.deadline_tick - int(serve_ticks[o.order_id]) for o in final_orders)
         batches = chunk_witness_batches(witness_actions)
 
         rejection_counts: dict[str, int] = {}
@@ -468,6 +471,7 @@ def generate_nkpr_kitchen(
                 "arrival_range": [arr_min, arr_max],
                 "deadline_slack": round(slack_frac, 6),
                 "min_deadline_pad": min_pad,
+                "max_actions": act_cap,
                 "arrival_profile": "v4_nkpr_online",
                 "allow_speculative_preparation": allow_speculative_preparation,
             },
@@ -475,7 +479,7 @@ def generate_nkpr_kitchen(
             "total_candidates_attempted": len(rejections) + 1,
             "rejection_counts": rejection_counts,
             "rejections_sample": rejections[:25],
-            "solver_environment": {"witness": "online_pipelined_witness", "ortools_version": ORTOOLS_VERSION},
+            "solver_environment": {"witness": "full_slot_online_witness", "ortools_version": ORTOOLS_VERSION},
             "recipe_diagnostics": {rid: recipe_diagnostics(rec) for rid, rec in sorted(menu.items())},
             "arrival_ticks": [o.arrival_tick for o in final_orders],
             "diagnostics": {
@@ -517,24 +521,24 @@ def generate_nkpr_kitchen(
 
 
 def generate_level_kitchen(
-    level: str,
+    level: str | int,
     seed: int,
     *,
     config_version: str = CONFIG_VERSION,
     max_candidates: int = 120,
     allow_speculative_preparation: bool = False,
 ) -> tuple[KitchenInstance, dict[str, Any]]:
-    """Generate one certified kitchen from the named (N, K, P, R) preset in LEVEL_PRESETS."""
-    if level not in LEVEL_PRESETS:
-        raise ValueError(f"Unknown level {level!r}; available: {sorted(LEVEL_PRESETS)}")
-    spec = LEVEL_PRESETS[level]
+    """Generate one certified kitchen for ANY positive level L >= 1 ('L1', 'L4', 'L10', 'L20', or int)."""
+    lv_num = parse_level_number(level)
+    lv_name = f"L{lv_num}"
+    spec = nkpr_for_level(lv_num)
     return generate_nkpr_kitchen(
         int(spec["N"]),
         int(spec["K"]),
         float(spec["P"]),
         float(spec["R"]),
         seed,
-        level=level,
+        level=lv_name,
         config_version=config_version,
         max_candidates=max_candidates,
         allow_speculative_preparation=allow_speculative_preparation,

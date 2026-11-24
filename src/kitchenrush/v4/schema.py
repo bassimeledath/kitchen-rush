@@ -50,52 +50,112 @@ PAD_GAP_MED_L_FRAC = 0.15
 SUPPORTED_K = (1, 2, 3, 4)
 
 # =============================================================================
-# Pure (N, K, P, R) Ladder Physics & Closed-Form P-Mapping (Zero Hidden Knobs)
+# Unbounded Pure (N, K, P, R) Physics & Closed-Form Level Mapping (L >= 1)
 # =============================================================================
 NKPR_COOK_MIN_TICKS = 30
 NKPR_COOK_MAX_TICKS = 60
 NKPR_ARRIVAL_MIN_TICKS = 12
 NKPR_ARRIVAL_MAX_TICKS = 48
+NKPR_SLACK_FLOW_CAP_TICKS = 60
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 6
-NKPR_SLACK_MAX = 0.65
-NKPR_SLACK_MIN = 0.012
-NKPR_MIN_PAD_MAX = 16
+NKPR_SLACK_MAX = 0.55
+NKPR_SLACK_MIN = 0.010
+NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
+NKPR_R_ASYMPTOTE = 0.75
+
+_NAMED_LEVEL_LABELS: dict[int, str] = {
+    1: "Serial Warmup",
+    2: "Basic Overlap",
+    3: "Scarce Pipeline",
+    4: "Frontier Rush",
+    5: "Super-Frontier Marathon",
+}
+
+
+def parse_level_number(level: str | int) -> int:
+    """Parse any positive level specifier ('L1', 'L4', 'L10', 'L20', or int >= 1) with no upper bound."""
+    if isinstance(level, bool):
+        raise ValueError(f"Invalid level {level!r}")
+    if isinstance(level, int):
+        if level < 1:
+            raise ValueError(f"Level must be >= 1, got {level}")
+        return level
+    s = str(level).strip()
+    if s.startswith(("L", "l")) and s[1:].isdigit():
+        lv = int(s[1:])
+        if lv >= 1:
+            return lv
+    if s.isdigit():
+        lv = int(s)
+        if lv >= 1:
+            return lv
+    raise ValueError(f"Invalid level {level!r}; expected 'L<k>' or integer >= 1 (e.g. 'L1', 'L4', 'L10', 'L20')")
+
+
+def max_actions_for_n(n_orders: int) -> int:
+    """Scale action/turn budget linearly with workload N so L10/L20 never hit an artificial cap."""
+    return max(MAX_ACTIONS, 30 * int(n_orders))
 
 
 def n_initial_visible_for_n(n_orders: int) -> int:
-    """Deterministic t=0 visible order count as a pure function of workload N."""
-    return min(int(n_orders), max(2, (int(n_orders) + 1) // 2))
+    """Deterministic t=0 visible order count as a pure function of workload N (2..4)."""
+    n = int(n_orders)
+    return min(n, max(2, min(4, (n + 1) // 2)))
+
+
+def arrival_window_for_n(n_orders: int) -> tuple[int, int]:
+    """Universal fixed hidden-order arrival window [12 s, 48 s] (or (0, 0) when all orders start visible).
+
+    Keeping the arrival window bounded prevents higher N from degenerating into a decoupled
+    stationary renewal queue and ensures WIP/concurrency rises monotonically with N.
+    """
+    n = int(n_orders)
+    n_hid = max(0, n - n_initial_visible_for_n(n))
+    if n_hid == 0:
+        return (0, 0)
+    return (NKPR_ARRIVAL_MIN_TICKS, NKPR_ARRIVAL_MAX_TICKS)
 
 
 def burn_window_for_p(P: float) -> int:
     """Burn window (seconds) as a pure linear function of Time Pressure P in [0, 1] (18s -> 6s)."""
     p = float(P)
-    return int(round(NKPR_BURN_MAX_TICKS - (NKPR_BURN_MAX_TICKS - NKPR_BURN_MIN_TICKS) * p))
+    return max(NKPR_BURN_MIN_TICKS, int(round(NKPR_BURN_MAX_TICKS - (NKPR_BURN_MAX_TICKS - NKPR_BURN_MIN_TICKS) * p)))
 
 
 def deadline_slack_for_p(P: float) -> float:
-    """Per-order fractional deadline slack sigma(P) as a pure exponential decay of P in [0, 1] (65% -> 1.2%)."""
+    """Per-order fractional deadline slack sigma(P) as a pure exponential decay of P in [0, 1] (55% -> 1.0%)."""
     p = float(P)
     return float(NKPR_SLACK_MAX * ((NKPR_SLACK_MIN / NKPR_SLACK_MAX) ** p))
 
 
 def min_deadline_pad_for_p(P: float) -> int:
-    """Per-order minimum deadline pad p_min(P) as a pure exponential decay of P in [0, 1] (16s -> 1s)."""
+    """Per-order minimum deadline pad p_min(P) as a pure exponential decay of P in [0, 1] (14s -> 1s)."""
     p = float(P)
     return max(NKPR_MIN_PAD_MIN, int(round(NKPR_MIN_PAD_MAX * ((NKPR_MIN_PAD_MIN / NKPR_MIN_PAD_MAX) ** p))))
 
 
-# Canonical 6-level pure (N, K, P, R) staircase — zero hidden per-level knobs!
-LEVEL_PRESETS: dict[str, dict[str, Any]] = {
-    "L1": {"N": 2, "K": 1, "P": 0.00, "R": 0.00, "label": "Serial Warmup"},
-    "L2": {"N": 3, "K": 2, "P": 0.25, "R": 0.25, "label": "Basic Overlap"},
-    "L3": {"N": 4, "K": 2, "P": 0.50, "R": 0.40, "label": "Multi-Wave Overlap"},
-    "L4": {"N": 5, "K": 3, "P": 0.70, "R": 0.50, "label": "Tight Pipeline"},
-    "L5": {"N": 6, "K": 3, "P": 0.85, "R": 0.65, "label": "High-Pressure Rush"},
-    "L6": {"N": 7, "K": 4, "P": 1.00, "R": 0.75, "label": "Frontier Stress"},
-}
+def nkpr_for_level(level: str | int) -> dict[str, Any]:
+    """Unbounded closed-form mapping L >= 1 -> pure 4-knob coordinates (N, K, P, R).
+
+    - N(L) = 2 * L  (unbounded workload: L1=2, L2=4, L3=6, L4=8, L5=10, L10=20, L20=40, ...)
+    - K(L) = min(4, L)  (recipe complexity: 1->2->3->4, saturating at physical 4-hand cap)
+    - P(L) = 1 - 0.50^(L-1)  (asymptotic time pressure driving burn_window & per-order slack)
+    - R(L) = 0.75 * (1 - 0.55^(L-1))  (asymptotic appliance scarcity preserving multi-slot parallelism)
+    """
+    lv = parse_level_number(level)
+    return {
+        "N": 2 * lv,
+        "K": min(4, lv),
+        "P": round(1.0 - (0.50 ** (lv - 1)), 6),
+        "R": round(NKPR_R_ASYMPTOTE * (1.0 - (0.55 ** (lv - 1))), 6),
+        "label": _NAMED_LEVEL_LABELS.get(lv, f"Unbounded Tier {lv}"),
+    }
+
+
+# Default 5-level evaluation slice (L1..L5) of the unbounded nkpr_for_level(L) family (L >= 1 supported everywhere)
+LEVEL_PRESETS: dict[str, dict[str, Any]] = {f"L{lv}": nkpr_for_level(lv) for lv in range(1, 6)}
 
 INTERRUPT_EVENTS = frozenset({"order_arrived", "burned", "order_expired", "invalid_action", "terminal"})
 

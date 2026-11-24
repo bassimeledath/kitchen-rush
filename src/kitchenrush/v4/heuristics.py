@@ -470,13 +470,20 @@ class NaiveGreedyPolicy(ReferencePolicy):
 def run_online_pipelined_witness(
     instance: Any,
     *,
-    max_actions: int = 160,
+    max_actions: int | None = None,
+    clear_pad: int = 5,
+    burn_safety: int = 2,
 ) -> dict[str, Any]:
-    """Non-clairvoyant, slot-owned, burn-safe parallel pipelining witness (0 future peeking, 0 invalids, 0 burns)."""
-    from .env import KitchenEnv
-    from .schema import DUR_LONG, DUR_SHORT
+    """Unthrottled v3.2-style full-slot online pipelining witness (non-clairvoyant, 0 invalids, 0 burns).
 
-    env = KitchenEnv(instance, early_stop=False, max_actions=max_actions, max_turns=max_actions)
+    Packs all free appliance slots across active orders in serve-order sequence with precise
+    earliest-launch wakeups so deadlines reflect true parallel throughput for any N >= 2 (L1..L20+).
+    """
+    from .env import KitchenEnv
+    from .schema import DUR_LONG, DUR_SHORT, max_actions_for_n
+
+    act_cap = int(max_actions) if max_actions is not None else max_actions_for_n(len(instance.orders))
+    env = KitchenEnv(instance, early_stop=False, max_actions=act_cap, max_turns=act_cap)
     sctx = env.static_context()
     rules = sctx["ingredient_rules"]
     menu = sctx["menu"]
@@ -501,7 +508,7 @@ def run_online_pipelined_witness(
 
     def step(call: ToolCall) -> bool:
         nonlocal hand_owner
-        if env.terminated or len(actions) >= max_actions:
+        if env.terminated or len(actions) >= act_cap:
             return False
         out = env.step_batch([call])
         if not out.actions:
@@ -543,6 +550,7 @@ def run_online_pipelined_witness(
                 owned.remove(it["ingredient"])
             else:
                 rem2.append(it)
+        rem2.sort(key=lambda it: -rules[it["ingredient"]]["cook_time_s"])
         return rem2
 
     def order_noncook_needed(dyn: dict[str, Any], o: dict[str, Any]) -> list[dict[str, Any]]:
@@ -566,31 +574,61 @@ def run_online_pipelined_witness(
                 return sl["slot_id"]
         return None
 
-    def prep_time_to_cook(ing: str) -> int:
+    def prep_cost(ing: str) -> int:
         r = rules[ing]
         return DUR_SHORT + (DUR_LONG if r["cookable_from"] == "CHOPPED" else 0) + DUR_SHORT
 
-    def focus_finish_est(dyn: dict[str, Any], focus: dict[str, Any]) -> int:
+    def estimate_order_finish(dyn: dict[str, Any], o: dict[str, Any], t_after_prev: int) -> int:
         tick = dyn["tick"]
-        owned_slots = [sl for sl in dyn["slots"] if sl["status"] != "FREE" and slot_owner.get(sl["slot_id"]) == focus["order_id"]]
-        unstarted = order_cooked_needed(dyn, focus)
-        max_rdy = tick
-        for sl in owned_slots:
-            if sl["status"] == "COOKING":
-                max_rdy = max(max_rdy, sl["ready_tick"])
+        owned = [sl for sl in dyn["slots"] if sl["status"] != "FREE" and slot_owner.get(sl["slot_id"]) == o["order_id"]]
+        unstarted = order_cooked_needed(dyn, o)
+        t_ready = max([tick] + [sl["ready_tick"] for sl in owned if sl["status"] == "COOKING"])
         t_cur = tick
         for it in unstarted:
-            pt = prep_time_to_cook(it["ingredient"])
-            t_cur += pt
-            max_rdy = max(max_rdy, t_cur + rules[it["ingredient"]]["cook_time_s"])
-        n_pick = len(owned_slots) + len(unstarted)
-        noncook = order_noncook_needed(dyn, focus)
-        nc_time = sum(DUR_SHORT + (DUR_LONG if it["chop"] else 0) for it in noncook)
-        return max(tick, max_rdy) + n_pick * DUR_SHORT + nc_time + DUR_LONG + 2
+            t_cur += prep_cost(it["ingredient"])
+            t_ready = max(t_ready, t_cur + rules[it["ingredient"]]["cook_time_s"])
+        nc = order_noncook_needed(dyn, o)
+        nc_cost = sum(DUR_SHORT + (DUR_LONG if it["chop"] else 0) for it in nc)
+        pick_cost = len(owned) * DUR_SHORT
+        start_clear = max(t_after_prev, t_ready)
+        return start_clear + pick_cost + nc_cost + DUR_LONG + DUR_SHORT + clear_pad
 
-    def earliest_burn_any(dyn: dict[str, Any]) -> int:
-        bs = [sl["burn_tick"] for sl in dyn["slots"] if sl["status"] != "FREE" and sl.get("burn_tick") is not None]
-        return min(bs) if bs else 10**9
+    def can_start_cook(
+        dyn: dict[str, Any],
+        cand: dict[str, Any],
+        it: dict[str, Any],
+        ordered: list[dict[str, Any]],
+    ) -> tuple[bool, int]:
+        if dyn["free_hands"] <= 0 or free_slot_for(dyn, it["cook"]) is None:
+            return False, 10**9
+        tick = dyn["tick"]
+        ing = it["ingredient"]
+        pc = prep_cost(ing)
+        r = rules[ing]
+
+        for sl in dyn["slots"]:
+            if sl["status"] != "FREE" and tick + pc + burn_safety >= sl["burn_tick"]:
+                return False, 10**9
+
+        t_prev_done = tick
+        for o in ordered:
+            if o["order_id"] == cand["order_id"]:
+                break
+            if order_cooked_needed(dyn, o):
+                return False, 10**9
+            t_prev_done = estimate_order_finish(dyn, o, t_prev_done)
+
+        cand_slots = [sl for sl in dyn["slots"] if sl["status"] != "FREE" and slot_owner.get(sl["slot_id"]) == cand["order_id"]]
+        target_burn_min = 0 if cand["order_id"] == ordered[0]["order_id"] else t_prev_done + burn_safety
+        for sl in cand_slots:
+            if cand["order_id"] != ordered[0]["order_id"]:
+                target_burn_min = max(target_burn_min, sl["ready_tick"] + 2)
+
+        new_burn = tick + pc + r["cook_time_s"] + r["burn_window_s"]
+        if new_burn >= target_burn_min:
+            return True, tick
+        earliest_launch = target_burn_min - (pc + r["cook_time_s"] + r["burn_window_s"])
+        return False, max(tick + 1, earliest_launch)
 
     def start_cook(dyn: dict[str, Any], o: dict[str, Any], ing: str) -> bool:
         r = rules[ing]
@@ -607,7 +645,7 @@ def run_online_pipelined_witness(
         slot_owner[sid] = o["order_id"]
         return True
 
-    while not env.terminated and len(actions) < max_actions:
+    while not env.terminated and len(actions) < act_cap:
         dyn = env.dynamic_state()
         tick = dyn["tick"]
         active = sorted(
@@ -631,18 +669,16 @@ def run_online_pipelined_witness(
                 break
             continue
 
-        # 2. Choose focus order (preserve hand_owner; else earliest burning slot; else earliest deadline)
-        active_map = {o["order_id"]: o for o in active}
-        if hand_owner in active_map:
-            focus = active_map[hand_owner]
-        else:
-            def fkey(o: dict[str, Any]) -> tuple[int, int, int, str]:
-                bs = [sl["burn_tick"] for sl in dyn["slots"] if sl["status"] != "FREE" and slot_owner.get(sl["slot_id"]) == o["order_id"]]
-                if bs:
-                    return (0, min(bs), o["deadline_tick"], o["order_id"])
-                return (1, o["deadline_tick"], o["arrival_tick"], o["order_id"])
-            focus = min(active, key=fkey)
+        # 2. Serve-order sequence (hand_owner first, then earliest burning slot, then deadline/arrival)
+        def okey(o: dict[str, Any]) -> tuple[int, int, int, int, str]:
+            is_ho = 0 if o["order_id"] == hand_owner else 1
+            bs = [sl["burn_tick"] for sl in dyn["slots"] if sl["status"] != "FREE" and slot_owner.get(sl["slot_id"]) == o["order_id"]]
+            if bs:
+                return (is_ho, 0, min(bs), o["deadline_tick"], o["order_id"])
+            return (is_ho, 1, 10**9, o["deadline_tick"], o["order_id"])
 
+        ordered = sorted(active, key=okey)
+        focus = ordered[0]
         unp = [h for h in dyn["hands"] if h["kind"] == "ingredient"]
         have_set = {(h["ingredient"], h["state"]) for h in unp}
 
@@ -654,7 +690,7 @@ def run_online_pipelined_witness(
                     return _fail()
                 continue
 
-        # 4. Lift READY item owned by focus
+        # 4. Lift READY item owned by focus immediately
         focus_rdy = sorted(
             [sl for sl in dyn["slots"] if sl["status"] == "READY" and slot_owner.get(sl["slot_id"]) == focus["order_id"]],
             key=lambda sl: (sl["burn_tick"], sl["slot_id"]),
@@ -665,48 +701,28 @@ def run_online_pipelined_witness(
                 return _fail()
             continue
 
-        # 5. Start cooking focus's unstarted items (longest cook_time first) if burn-safe
-        min_burn = earliest_burn_any(dyn)
-        focus_to_cook = sorted(order_cooked_needed(dyn, focus), key=lambda it: -rules[it["ingredient"]]["cook_time_s"])
-        started = False
+        # 5. Unthrottled full-slot packing across ordered active orders
+        launched = False
+        next_launch = 10**9
         if dyn["free_hands"] > 0:
-            for it in focus_to_cook:
-                ing = it["ingredient"]
-                pt = prep_time_to_cook(ing)
-                if free_slot_for(dyn, it["cook"]) is not None and tick + pt + 1 < min_burn:
-                    if not start_cook(dyn, focus, ing):
-                        return _fail()
-                    started = True
-                    break
-        if started:
-            continue
-
-        # 6. Pre-start cooking OTHER active orders on free slots ONLY when burn_tick falls safely after focus clears hands
-        if not unp and dyn["free_hands"] > 0:
-            f_fin = focus_finish_est(dyn, focus)
-            for other in active:
-                if other["order_id"] == focus["order_id"]:
-                    continue
-                other_to_cook = sorted(order_cooked_needed(dyn, other), key=lambda it: -rules[it["ingredient"]]["cook_time_s"])
-                for it in other_to_cook:
-                    ing = it["ingredient"]
-                    pt = prep_time_to_cook(ing)
-                    r = rules[ing]
-                    if free_slot_for(dyn, it["cook"]) is None or tick + pt + 1 >= min_burn:
-                        continue
-                    est_burn = tick + pt + r["cook_time_s"] + r["burn_window_s"]
-                    if est_burn >= f_fin + 3:
-                        if not start_cook(dyn, other, ing):
+            for cand in ordered:
+                for it in order_cooked_needed(dyn, cand):
+                    ok_now, lt = can_start_cook(dyn, cand, it, ordered)
+                    if ok_now:
+                        if not start_cook(dyn, cand, it["ingredient"]):
                             return _fail()
-                        started = True
+                        launched = True
                         break
-                if started:
+                    elif lt < next_launch:
+                        next_launch = lt
+                if launched:
                     break
-        if started:
+        if launched:
             continue
 
-        # 7. Prep non-cooked items for focus once its cooked items are all started
-        if not focus_to_cook:
+        # 6. Prep non-cooked items for focus once its cooked items are all started
+        min_burn = min((sl["burn_tick"] for sl in dyn["slots"] if sl["status"] != "FREE"), default=10**9)
+        if not order_cooked_needed(dyn, focus):
             chopped_now = False
             for h in unp:
                 if h["state"] == "RAW" and any(
@@ -730,34 +746,23 @@ def run_online_pipelined_witness(
                         return _fail()
                     continue
 
-        # 8. Wait precisely to next relevant event (focus ready, pipeline launch window, or burn guard)
+        # 7. Wait precisely to earliest of: focus ready_tick, next_launch wakeup, or burn guard
         focus_cooking = [
             sl["ready_tick"]
             for sl in dyn["slots"]
             if sl["status"] == "COOKING" and slot_owner.get(sl["slot_id"]) == focus["order_id"] and sl["ready_tick"] > tick
         ]
         all_cooking = [sl["ready_tick"] for sl in dyn["slots"] if sl["status"] == "COOKING" and sl["ready_tick"] > tick]
+        cands_t = []
         if focus_cooking:
-            target_t = min(focus_cooking)
-            if not unp and dyn["free_hands"] > 0:
-                f_fin = focus_finish_est(dyn, focus)
-                for other in active:
-                    if other["order_id"] == focus["order_id"]:
-                        continue
-                    for it in order_cooked_needed(dyn, other):
-                        if free_slot_for(dyn, it["cook"]) is not None:
-                            r = rules[it["ingredient"]]
-                            pt = prep_time_to_cook(it["ingredient"])
-                            launch_t = (f_fin + 3) - (pt + r["cook_time_s"] + r["burn_window_s"])
-                            if tick < launch_t < target_t:
-                                target_t = launch_t
-            dt = max(1, min(MAX_WAIT_SECONDS, target_t - tick))
-            if tick + dt >= min_burn:
-                dt = max(1, min_burn - tick - 1)
-            if not step(ToolCall("wait", {"seconds": dt})):
-                return _fail()
+            cands_t.append(min(focus_cooking))
         elif all_cooking:
-            dt = max(1, min(MAX_WAIT_SECONDS, min(all_cooking) - tick))
+            cands_t.append(min(all_cooking))
+        if tick < next_launch < 10**9:
+            cands_t.append(next_launch)
+        if cands_t:
+            target_t = min(cands_t)
+            dt = max(1, min(MAX_WAIT_SECONDS, target_t - tick))
             if tick + dt >= min_burn:
                 dt = max(1, min_burn - tick - 1)
             if not step(ToolCall("wait", {"seconds": dt})):

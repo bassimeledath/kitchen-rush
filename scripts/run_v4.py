@@ -32,7 +32,7 @@ from kitchenrush.v4.index import build_index  # noqa: E402
 from kitchenrush.v4.metrics import format_markdown_report, summarize_from_db  # noqa: E402
 from kitchenrush.v4.replay import export_v4_replay  # noqa: E402
 from kitchenrush.v4.runner import create_campaign, resume_campaign  # noqa: E402
-from kitchenrush.v4.schema import LEVEL_PRESETS, ToolCall, burn_window_for_p  # noqa: E402
+from kitchenrush.v4.schema import ToolCall, burn_window_for_p, nkpr_for_level, parse_level_number  # noqa: E402
 from kitchenrush.v4.verify import verify_campaign  # noqa: E402
 
 
@@ -195,25 +195,24 @@ def cmd_build_bank(args: argparse.Namespace) -> None:
         raise SystemExit(f"Refusing to overwrite existing bank {out}; pass --force or specify a new --bank path.")
     inst_root = Path(args.instances_dir)
     levels = [x.strip() for x in args.levels.split(",") if x.strip()]
-    if len(levels) != len(set(levels)):
+    parsed_levels = [parse_level_number(x) for x in levels]
+    canonical_levels = [f"L{lv}" for lv in parsed_levels]
+    if len(canonical_levels) != len(set(canonical_levels)):
         raise SystemExit(f"Duplicate levels in --levels: {levels}")
-    level_order = list(LEVEL_PRESETS.keys())
     bank_entries = []
-    for lname in levels:
-        if lname not in LEVEL_PRESETS:
-            raise SystemExit(f"Unknown level {lname!r}; available: {sorted(LEVEL_PRESETS)}")
-        spec = LEVEL_PRESETS[lname]
+    for lv_num, lname in zip(parsed_levels, canonical_levels):
+        spec = nkpr_for_level(lv_num)
         N, K, P, R = int(spec["N"]), int(spec["K"]), float(spec["P"]), float(spec["R"])
         bw = burn_window_for_p(P)
-        # Non-overlapping stride of 10,000 per level prevents seed collisions across levels
-        level_stride = (level_order.index(lname) + 1) * 10000
+        # Non-overlapping stride of 10,000 per level prevents seed collisions across any L >= 1
+        level_stride = lv_num * 10000
         print(
             f"Generating {args.seeds_per_level} certified instances for {lname} "
-            f"(N={N}, K={K}, P={P:.2f}, R={R:.2f} -> burn={bw}s)..."
+            f"(N={N}, K={K}, P={P:.3f}, R={R:.2f} -> burn={bw}s)..."
         )
         for i in range(args.seeds_per_level):
             seed = args.start_seed + level_stride + i
-            inst, val = generate_level_kitchen(lname, seed)
+            inst, val = generate_level_kitchen(lv_num, seed)
             save_instance(inst_root, inst, val)
             diag = val.get("diagnostics") or {}
             bank_entries.append({
@@ -231,7 +230,7 @@ def cmd_build_bank(args: argparse.Namespace) -> None:
                 "seed": seed,
             })
     out.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(out, json.dumps({"levels": levels, "instances": bank_entries}, indent=2) + "\n")
+    _atomic_write_text(out, json.dumps({"levels": canonical_levels, "instances": bank_entries}, indent=2) + "\n")
     print(f"Saved {len(bank_entries)} certified instances to {out} (store: {inst_root})")
 
 
@@ -383,8 +382,8 @@ def main() -> None:
 
     pb = sub.add_parser("build-bank")
     pb.add_argument("--instances-dir", default=str(ROOT / "runs/v4/instances"))
-    pb.add_argument("--bank", default=str(ROOT / "runs/v4/bank_l1_l6.json"))
-    pb.add_argument("--levels", default="L1,L2,L3,L4,L5,L6")
+    pb.add_argument("--bank", default=str(ROOT / "runs/v4/bank_l1_l5.json"))
+    pb.add_argument("--levels", default="L1,L2,L3,L4,L5", help="Comma-separated levels (any L>=1, e.g. L1,L2,L3,L4,L5 or L10,L20)")
     pb.add_argument("--seeds-per-level", type=int, default=5)
     pb.add_argument("--start-seed", type=int, default=40000)
     pb.add_argument("--force", action="store_true", help="Overwrite existing bank JSON file")
@@ -392,7 +391,7 @@ def main() -> None:
 
     pl = sub.add_parser("run", help="Run a live OpenRouter campaign on a frozen certified bank")
     pl.add_argument("--instances-dir", default=str(ROOT / "runs/v4/instances"))
-    pl.add_argument("--bank", default=str(ROOT / "runs/v4/bank_l1_l6.json"))
+    pl.add_argument("--bank", default=str(ROOT / "runs/v4/bank_l1_l5.json"))
     pl.add_argument("--campaign-dir", required=True)
     pl.add_argument("--campaign-id", required=True)
     pl.add_argument("--models", default="official-15", help="Comma-separated model keys or roster alias (e.g. official-15)")
@@ -407,9 +406,9 @@ def main() -> None:
 
     pr = sub.add_parser("run-baselines")
     pr.add_argument("--instances-dir", default=str(ROOT / "runs/v4/instances"))
-    pr.add_argument("--bank", default=str(ROOT / "runs/v4/bank_l1_l6.json"))
-    pr.add_argument("--campaign-dir", default=str(ROOT / "runs/v4/baselines_l1_l6"))
-    pr.add_argument("--campaign-id", default="baselines_l1_l6")
+    pr.add_argument("--bank", default=str(ROOT / "runs/v4/bank_l1_l5.json"))
+    pr.add_argument("--campaign-dir", default=str(ROOT / "runs/v4/baselines_l1_l5"))
+    pr.add_argument("--campaign-id", default="baselines_l1_l5")
     pr.add_argument("--policies", default="sequential,greedy_overlap,edd,min_slack,smart_online,offline_witness")
     pr.set_defaults(func=cmd_run_baselines)
 

@@ -9,12 +9,22 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .schema import LEVEL_PRESETS, RC_BURNED_IN_TRANSIT
+from .schema import RC_BURNED_IN_TRANSIT, nkpr_for_level
 
-_LEVEL_BY_NKPR: dict[tuple[int, int, float, float], str] = {
-    (int(v["N"]), int(v["K"]), round(float(v["P"]), 2), round(float(v["R"]), 2)): lname
-    for lname, v in LEVEL_PRESETS.items()
-}
+
+def _infer_level_tag(N: int, K: int, P: float, R: float) -> str | None:
+    """Recognize any unbounded level L<k> (k >= 1) whose closed-form nkpr_for_level(k) matches (N, K, P, R)."""
+    if N < 2 or (N % 2) != 0:
+        return None
+    lv = N // 2
+    spec = nkpr_for_level(lv)
+    if (
+        int(spec["K"]) == K
+        and abs(float(spec["P"]) - P) <= 1e-3
+        and abs(float(spec["R"]) - R) <= 1e-2
+    ):
+        return f"L{lv}"
+    return None
 
 
 def wilson_ci95(k: int, n: int, z: float = 1.959963984540054) -> list[float] | None:
@@ -300,8 +310,8 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
     ]
     for cell in summary["cells"]:
         if cell.get("N") is not None:
-            lv_tag = _LEVEL_BY_NKPR.get((int(cell["N"]), int(cell["K"]), round(float(cell["P"]), 2), round(float(cell["R"]), 2)))
-            kpr_core = f"({int(cell['N'])}, {cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})"
+            lv_tag = _infer_level_tag(int(cell["N"]), int(cell["K"]), float(cell["P"]), float(cell["R"]))
+            kpr_core = f"({int(cell['N'])}, {cell['K']}, {cell['P']:.3f}, {cell['R']:.2f})"
         else:
             lv_tag = None
             kpr_core = f"({cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})"
