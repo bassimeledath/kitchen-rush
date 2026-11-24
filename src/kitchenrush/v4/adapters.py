@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 import math
@@ -183,25 +184,43 @@ def _normalize_tool_call(raw_tc: dict[str, Any]) -> tuple[ToolCall, str | None]:
 
 
 def _parse_assistant_message(msg: dict[str, Any]) -> tuple[list[ToolCall], dict[str, Any], list[str]]:
-    """Parse tool calls (truncated to MAX_BATCH_CALLS) and build exact assistant_message_for_history."""
+    """Parse tool calls (truncated to MAX_BATCH_CALLS) and build sanitized assistant_message_for_history (H1 fix)."""
     raw_tcs = msg.get("tool_calls")
     parse_errors: list[str] = []
     calls: list[ToolCall] = []
     kept_raw_tcs: list[dict[str, Any]] = []
 
     if isinstance(raw_tcs, list):
-        for tc in raw_tcs[:MAX_BATCH_CALLS]:
+        for idx, tc in enumerate(raw_tcs[:MAX_BATCH_CALLS]):
             if not isinstance(tc, dict):
                 parse_errors.append("non-dict tool_call entry")
                 continue
-            kept_raw_tcs.append(tc)
             parsed, err = _normalize_tool_call(tc)
             if err:
                 parse_errors.append(err)
+            safe_tc = copy.deepcopy(tc)
+            # H1 fix: guarantee valid string id, type, function.name, and JSON-object arguments in history
+            if not isinstance(safe_tc.get("id"), str) or not safe_tc["id"]:
+                safe_tc["id"] = f"malformed_tc_{idx}"
+                parsed = ToolCall(name=parsed.name, arguments=parsed.arguments, provider_call_id=safe_tc["id"])
+            if not isinstance(safe_tc.get("type"), str) or not safe_tc["type"]:
+                safe_tc["type"] = "function"
+            safe_fn = safe_tc.get("function") if isinstance(safe_tc.get("function"), dict) else {}
+            if not isinstance(safe_fn.get("name"), str) or not safe_fn["name"]:
+                safe_fn["name"] = "__invalid_tool__"
+            if err is not None:
+                safe_fn["arguments"] = canonical_json(parsed.arguments)
+            elif not isinstance(safe_fn.get("arguments"), str):
+                safe_fn["arguments"] = canonical_json(parsed.arguments)
+            safe_tc["function"] = safe_fn
+            kept_raw_tcs.append(safe_tc)
             calls.append(parsed)
 
-    # Preserve content, tool_calls[:8], and provider reasoning payloads (reasoning_details / thinking)
-    asst_msg: dict[str, Any] = {"role": "assistant", "content": msg.get("content")}
+    # Preserve content, sanitized tool_calls[:8], and provider reasoning payloads (reasoning_details / thinking)
+    content = msg.get("content")
+    if not kept_raw_tcs and not (isinstance(content, str) and content.strip()):
+        content = "(no tool calls)"
+    asst_msg: dict[str, Any] = {"role": "assistant", "content": content}
     if kept_raw_tcs:
         asst_msg["tool_calls"] = kept_raw_tcs
     if isinstance(msg.get("reasoning_details"), list) and msg["reasoning_details"]:
@@ -263,6 +282,8 @@ def _classify_error(code: int | None, err_obj: Any) -> tuple[bool, bool]:
         ec = err.get("code")
         if isinstance(ec, int) and not isinstance(ec, bool):
             embedded_code = ec
+        elif isinstance(ec, str) and ec.strip().isdigit():
+            embedded_code = int(ec.strip())
         msg = str(err.get("message", "")).lower()
         if isinstance(err.get("metadata"), dict):
             metadata = err["metadata"]
@@ -398,10 +419,17 @@ class OpenRouterToolAdapter(AgentAdapter):
             raise ValueError(f"Unknown cache_policy {self.cache_policy!r}; valid: {sorted(VALID_CACHE_POLICIES)}")
         if spec.tool_choice is not None:
             self.tool_choice = spec.tool_choice
-        elif spec.model_id.lower().startswith("anthropic/") and spec.reasoning:
-            self.tool_choice = "auto"
         else:
-            self.tool_choice = "required"
+            lower_id = spec.model_id.lower()
+            reasoning_enabled = bool(
+                spec.reasoning
+                and spec.reasoning.get("enabled") is not False
+                and spec.reasoning.get("effort") != "none"
+            )
+            if lower_id.startswith("anthropic/") and (reasoning_enabled or ":thinking" in lower_id):
+                self.tool_choice = "auto"
+            else:
+                self.tool_choice = "required"
 
     def ensure_ready(self) -> None:
         if self._transport is None and not self._api_key:
@@ -597,6 +625,11 @@ class OpenRouterToolAdapter(AgentAdapter):
                 pre_send = isinstance(exc, urllib.error.URLError) and isinstance(
                     exc.reason, (socket.gaierror, ConnectionRefusedError)
                 )
+                error_kind = (
+                    f"URLError:{type(exc.reason).__name__}"
+                    if isinstance(exc, urllib.error.URLError)
+                    else type(exc).__name__
+                )
                 uncertain = not pre_send
                 release_attempt(res_id, uncertain, f"Transport/stream error: {exc}")
                 recorder.write_model_response(
@@ -607,6 +640,7 @@ class OpenRouterToolAdapter(AgentAdapter):
                     batch=[],
                     http_status=None,
                     error=f"Transport/stream error: {exc}",
+                    error_kind=error_kind,
                     finish_reason=None,
                     turn_issue="transport_error",
                     usage=empty_usage,

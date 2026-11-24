@@ -199,6 +199,7 @@ class EpisodeRecorder:
         uncertain_billing: bool = False,
         winning_attempt: bool = True,
         error_body: str | None = None,
+        error_kind: str | None = None,
     ) -> None:
         """MUST be called & fsynced AFTER response and BEFORE executing tools."""
         rec: dict[str, Any] = {
@@ -221,6 +222,8 @@ class EpisodeRecorder:
         }
         if error_body is not None:
             rec["error_body"] = error_body
+        if error_kind is not None:
+            rec["error_kind"] = error_kind
         self._append(rec, do_fsync=True)
 
     def write_policy_decision(

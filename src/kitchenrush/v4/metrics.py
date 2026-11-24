@@ -221,13 +221,13 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         comp_s = f"{100*cell['order_completion']:.1f}%" if cell["order_completion"] is not None else "—"
         is_policy = cell.get("adapter_type") == "policy"
 
-        # M6 fix: distinguish "no clear" vs "missing usage"/"missing cost" vs "n/a (policy)"
-        if cell["clears"] == 0:
-            tok_s = "no clear"
-            usd_s = "no clear"
-        elif is_policy:
+        # M6 & L4 fixes: zero-API policies always show "n/a" (even on 0 clears); LLMs distinguish "no clear" vs "missing cost"
+        if is_policy:
             tok_s = "n/a"
             usd_s = "n/a"
+        elif cell["clears"] == 0:
+            tok_s = "no clear"
+            usd_s = "no clear"
         else:
             tok_star = "*" if cell.get("partial_usage") else ""
             usd_star = "*" if cell.get("partial_cost") else ""

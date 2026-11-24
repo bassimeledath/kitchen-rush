@@ -598,10 +598,18 @@ def _verify_parsed_records(
                 elif ti == "transport_error":
                     if hs is not None:
                         errors.append(f"Non-winning transport_error {req_id} must have http_status=None")
-                    exp_csrc = "uncertain" if rec_unc else "non_billed"
+                    # M1 fix: allow non_billed / retry ONLY on confirmed pre-send DNS or ConnectionRefusedError
+                    pre_send_kinds = {"URLError:gaierror", "URLError:ConnectionRefusedError"}
+                    err_kind = rec.get("error_kind")
+                    is_pre_send = err_kind in pre_send_kinds
+                    if rec_unc != (not is_pre_send):
+                        errors.append(
+                            f"Non-winning transport_error {req_id} uncertain_billing={rec_unc} inconsistent with error_kind={err_kind!r}"
+                        )
+                    exp_csrc = "non_billed" if is_pre_send else "uncertain"
                     if rec_csrc != exp_csrc:
                         errors.append(f"Non-winning transport_error {req_id} cost_source={rec_csrc!r} != {exp_csrc!r}")
-                    turn_retry_allowed[resp_turn] = not rec_unc
+                    turn_retry_allowed[resp_turn] = is_pre_send
                 elif ti == "provider_json_error":
                     raw_r = rec.get("response")
                     raw_cs = raw_r.get("choices") if isinstance(raw_r, dict) else None
@@ -855,7 +863,12 @@ def _verify_parsed_records(
                 ):
                     errors.append("final usage_total mismatch with summed model_response usage")
             else:
-                if ut.get("output_tokens") is not None or ut.get("input_tokens") is not None:
+                if (
+                    ut.get("output_tokens") is not None
+                    or ut.get("input_tokens") is not None
+                    or ut.get("reasoning_tokens") is not None
+                    or ut.get("cache_read_tokens") is not None
+                ):
                     errors.append("final usage_total must be null when usage_complete is False")
 
             ct = final_rec.get("cost_total") or {}

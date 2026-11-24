@@ -40,8 +40,11 @@ class SpendLedger:
     """Thread-safe crash-safe append-only JSONL spend ledger with persistent per-attempt reservations."""
 
     def __init__(self, path: Path, cap_usd: float) -> None:
+        cap = float(cap_usd)
+        if not math.isfinite(cap) or cap < 0.0:
+            raise ValueError(f"Invalid non-finite or negative cap_usd: {cap_usd!r}")
         self.path = path
-        self.cap_usd = float(cap_usd)
+        self.cap_usd = cap
         self._lock = threading.Lock()
         self.settled_usd: float = 0.0
         self.reservations: dict[str, float] = {}

@@ -1465,6 +1465,141 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         chosen = SmartOnlinePolicy().choose(env_l2.static_context(), env_l2.dynamic_state())
         self.assertEqual(chosen[0].name, "discard")
 
+    def test_round5_h1_m1_m2_l1_l2_l3_l4_history_sanitization_transport_physics_and_polish(self) -> None:
+        """Round-5 H1 (malformed/empty history sanitization), M1 (transport error_kind), M2 (physics tamper), L1-L4."""
+        from kitchenrush.v4.adapters import _classify_error, _parse_assistant_message
+
+        # H1 #1: malformed tool_call (missing id, missing name, invalid/non-object JSON args) sanitized in history
+        calls, asst_msg, errs = _parse_assistant_message({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"type": "function", "function": {"name": "collect", "arguments": "{bad_json"}},
+                {"id": "", "function": {"name": "", "arguments": "42"}},
+                {"id": "tc_num", "type": "function", "function": {"name": "wait", "arguments": "42"}},
+            ],
+        })
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(errs)
+        self.assertEqual(asst_msg["tool_calls"][0]["id"], "malformed_tc_0")
+        self.assertEqual(calls[0].provider_call_id, "malformed_tc_0")
+        self.assertEqual(json.loads(asst_msg["tool_calls"][0]["function"]["arguments"]), {"__raw__": "{bad_json"})
+        self.assertEqual(asst_msg["tool_calls"][1]["id"], "malformed_tc_1")
+        self.assertEqual(asst_msg["tool_calls"][1]["function"]["name"], "__invalid_tool__")
+        self.assertEqual(json.loads(asst_msg["tool_calls"][1]["function"]["arguments"]), {})
+        self.assertEqual(json.loads(asst_msg["tool_calls"][2]["function"]["arguments"]), {"__raw__": "42"})
+
+        # H1 #2: empty assistant turn (no tool_calls, content=None) gets non-empty fallback "(no tool calls)"
+        calls_e, asst_e, _ = _parse_assistant_message({"role": "assistant", "content": None})
+        self.assertEqual(calls_e, [])
+        self.assertEqual(asst_e["content"], "(no tool calls)")
+
+        # H1 end-to-end multi-turn recovery (turn 1 malformed JSON + turn 2 empty turn + turn 3 full clear) passes verify_episode!
+        menu = {"R1": Recipe("R1", (RecipeItem("bun", False, None),))}
+        inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 25),), menu=menu)
+        spec = ModelSpec("m:h1", "openai/gpt-test", "small", 1.0, 2.0, cache_policy="none")
+        turn_n = {"n": 0}
+        def _t_h1(payload: dict, _t: int) -> tuple[int, dict]:
+            turn_n["n"] += 1
+            if turn_n["n"] == 1:
+                return 200, {
+                    "model": "openai/gpt-test",
+                    "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": None, "tool_calls": [{"type": "function", "function": {"name": "collect", "arguments": '{"ingredient":'}}]}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 20, "cost": 0.001},
+                }
+            if turn_n["n"] == 2:
+                # Verify turn-1 malformed tool call was sanitized to valid JSON object + tool reply emitted
+                hist = payload["messages"]
+                asst1 = next(m for m in hist if m["role"] == "assistant")
+                self.assertIsInstance(json.loads(asst1["tool_calls"][0]["function"]["arguments"]), dict)
+                self.assertTrue(any(m["role"] == "tool" and m["tool_call_id"] == "malformed_tc_0" for m in hist))
+                return 200, {
+                    "model": "openai/gpt-test",
+                    "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": None}}],
+                    "usage": {"prompt_tokens": 60, "completion_tokens": 20, "cost": 0.001},
+                }
+            # Turn 3: verify turn-2 empty assistant content was sanitized to "(no tool calls)"
+            asst_msgs = [m for m in payload["messages"] if m["role"] == "assistant"]
+            self.assertEqual(asst_msgs[-1]["content"], "(no tool calls)")
+            return 200, {
+                "model": "openai/gpt-test",
+                "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "k1", "type": "function", "function": {"name": "collect", "arguments": '{"ingredient":"bun"}'}},
+                    {"id": "k2", "type": "function", "function": {"name": "plate", "arguments": '{"recipe_id":"R1"}'}},
+                    {"id": "k3", "type": "function", "function": {"name": "serve", "arguments": '{"order_id":"O1"}'}},
+                ]}}],
+                "usage": {"prompt_tokens": 70, "completion_tokens": 30, "cost": 0.001},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ep_h1 = root / "ep_h1.jsonl"
+            res = run_episode(
+                episode_id="ep_h1", campaign_id="c5", instance=inst,
+                adapter=OpenRouterToolAdapter(spec, transport=_t_h1, retry_backoff_s=0.0),
+                episode_path=ep_h1,
+            )
+            self.assertTrue(res["full_clear"])
+            v_h1 = verify_episode(ep_h1)
+            self.assertTrue(v_h1["verified"] and v_h1["scorable"], v_h1["errors"])
+
+            # M1: forging transport_error TimeoutError as uncertain_billing=False, cost_source='non_billed' must fail verify_episode!
+            recs = [json.loads(ln) for ln in ep_h1.read_text(encoding="utf-8").splitlines()]
+            ri_idx = next(i for i, r in enumerate(recs) if r["type"] == "request_intent")
+            ri_fake = json.loads(json.dumps(recs[ri_idx]))
+            ri_fake["request_id"] = "ep_h1:t1:a_to"
+            mr_fake = {
+                "type": "model_response", "turn": 1, "request_id": "ep_h1:t1:a_to",
+                "response": None, "assistant_message_for_history": None, "batch": [],
+                "http_status": None, "error": "Transport/stream error: timed out", "error_kind": "TimeoutError",
+                "finish_reason": None, "turn_issue": "transport_error", "usage": {},
+                "cost": {"reported_usd": 0.0, "cost_source": "non_billed", "list_usd": None},
+                "timing": {}, "served_by": {}, "uncertain_billing": False, "winning_attempt": False,
+            }
+            forged_m1 = root / "forged_m1.jsonl"
+            forged_m1.write_text("\n".join(json.dumps(r) for r in (recs[:ri_idx] + [ri_fake, mr_fake] + recs[ri_idx:])) + "\n", encoding="utf-8")
+            v_m1 = verify_episode(forged_m1)
+            self.assertFalse(v_m1["verified"])
+            self.assertTrue(any("error_kind" in e for e in v_m1["errors"]), v_m1["errors"])
+
+            # M2: deleting or tampering kitchen_ref.kitchen.physics on a speculative episode must NOT be silently healed!
+            spec_inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 20),), menu=menu, allow_spec=True)
+            ep_m2 = root / "ep_m2.jsonl"
+            run_episode(episode_id="ep_m2", campaign_id="c5", instance=spec_inst, adapter=PolicyAdapter(SmartOnlinePolicy()), episode_path=ep_m2)
+            self.assertTrue(verify_episode(ep_m2)["verified"])
+            m2_recs = [json.loads(ln) for ln in ep_m2.read_text(encoding="utf-8").splitlines()]
+            m2_recs[1]["kitchen"]["physics"]["allow_speculative_preparation"] = False
+            p_m2 = root / "tamper_m2.jsonl"
+            p_m2.write_text("\n".join(json.dumps(r) for r in m2_recs) + "\n", encoding="utf-8")
+            self.assertFalse(verify_episode(p_m2)["verified"])
+
+            # L1: SpendLedger rejects NaN and negative cap_usd
+            with self.assertRaises(ValueError):
+                SpendLedger(root / "bad_cap1.jsonl", cap_usd=float("nan"))
+            with self.assertRaises(ValueError):
+                SpendLedger(root / "bad_cap2.jsonl", cap_usd=-5.0)
+
+        # L2: Anthropic :thinking slug auto-downgrades tool_choice to "auto", while disabled reasoning keeps "required"
+        ad_think = OpenRouterToolAdapter(ModelSpec("a:t", "anthropic/claude-3.7-sonnet:thinking", "frontier", 3.0, 15.0))
+        self.assertEqual(ad_think.tool_choice, "auto")
+        ad_off = OpenRouterToolAdapter(ModelSpec("a:o", "anthropic/claude-3.7-sonnet", "frontier", 3.0, 15.0, reasoning={"enabled": False}))
+        self.assertEqual(ad_off.tool_choice, "required")
+
+        # L3: stringified integer error.code "502" is caught as uncertain
+        self.assertEqual(_classify_error(200, json.dumps({"error": {"code": "502", "message": "bad gw"}})), (False, False))
+
+        # L4: zero-API policy with 0 clears prints "n/a" (not "no clear") in Markdown report
+        md = format_markdown_report({
+            "counts": {"planned": 1, "attempted": 1, "complete": 1, "verified": 1, "scorable": 1, "excluded": 0, "missing": 0},
+            "cells": [{
+                "model_setup": "policy:sequential", "adapter_type": "policy", "K": 2, "P": 0.7, "R": 0.5,
+                "scorable": 1, "clears": 0, "clear_rate": 0.0, "clear_rate_ci95": [0.0, 0.79],
+                "order_completion": 0.25, "out_tok_per_cleared_order": None, "usd_per_cleared_order": None,
+                "combined_reliability_per_100": 0.0, "missing_cost_episodes": 1,
+            }],
+        })
+        self.assertIn("| n/a | n/a |", md)
+
 
 if __name__ == "__main__":
     unittest.main()

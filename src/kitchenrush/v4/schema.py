@@ -439,11 +439,16 @@ class KitchenInstance:
     orders: tuple[Order, ...]
     capacities: dict[str, int]
     horizon_tick: int
-    physics: dict[str, Any] = field(default_factory=frozen_physics_dict)
+    physics: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if self.allow_speculative_preparation and self.physics == frozen_physics_dict(allow_speculative_preparation=False):
-            object.__setattr__(self, "physics", frozen_physics_dict(allow_speculative_preparation=True))
+        # M2 fix: only populate default physics when omitted (None); never heal missing/tampered physics from from_dict()
+        if self.physics is None:
+            object.__setattr__(
+                self,
+                "physics",
+                frozen_physics_dict(allow_speculative_preparation=self.allow_speculative_preparation),
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -477,7 +482,7 @@ class KitchenInstance:
             orders=tuple(Order.from_dict(x) for x in d["orders"]),
             capacities={app: int(d["capacities"][app]) for app in APPLIANCES},
             horizon_tick=int(d["horizon_tick"]),
-            physics=dict(d.get("physics") or frozen_physics_dict()),
+            physics=dict(d["physics"]) if isinstance(d.get("physics"), dict) else {},
         )
 
     @property
