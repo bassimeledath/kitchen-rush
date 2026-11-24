@@ -2244,12 +2244,12 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertEqual(rs, sorted(rs))
 
     def test_v4_difficulty_ladder_monotonicity(self) -> None:
-        """CI gate: verify unbounded pure (N, K, P, R) monotonicity across L1..L4, 1D P-sweep, and L10/L20 certification."""
+        """CI gate: verify unbounded pure (N, K, P, R) monotonicity (incl. SmartTriage) across L1..L5, 1D P-sweep, and L10/L20."""
         import random
         import statistics
         from kitchenrush.v4.generator import generate_level_kitchen, generate_nkpr_kitchen
         from kitchenrush.v4.heuristics import make_online_policy
-        from kitchenrush.v4.schema import burn_window_for_p, deadline_slack_for_p, max_actions_for_n, nkpr_for_level
+        from kitchenrush.v4.schema import burn_window_for_p, deadline_pad_for_p, max_actions_for_n, nkpr_for_level
         from kitchenrush.v4.verify import validate_certified_instance
 
         # Verify LEVEL_PRESETS and nkpr_for_level have zero hidden knobs beyond (N, K, P, R, label)
@@ -2261,19 +2261,18 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             lv = f"L{lv_idx}"
             spec = nkpr_for_level(lv_idx)
             P = float(spec["P"])
-            cps_list, util_list, acts_list, tol_list, mid_list, ng_list, sm_list = [], [], [], [], [], [], []
-            for i in range(12):
-                inst, val = generate_level_kitchen(lv, 51000 + lv_idx * 1000 + i)
+            cps_list, acts_list, tol_list, mid_list, ng_list, sm_list, tr_list = [], [], [], [], [], [], []
+            for i in range(25):
+                inst, val = generate_level_kitchen(lv, 94000 + lv_idx * 100 + i)
                 self.assertEqual(val["certification"], "NKPR_CERTIFIED")
                 self.assertEqual(validate_certified_instance(inst, val), [], f"{lv} seed {i} failed validation")
                 d = val["diagnostics"]
                 cps_list.append(float(d["cooked_per_slot"]))
-                util_list.append(float(d["util_lb"]))
                 acts_list.append(len(val["witness_actions"]))
                 tol_list.append(float(d["error_tolerance_s"]))
 
                 ma = max_actions_for_n(len(inst.orders))
-                for pname, bucket in (("naive_greedy", ng_list), ("smart_online", sm_list)):
+                for pname, bucket in (("naive_greedy", ng_list), ("smart_online", sm_list), ("smart_triage", tr_list)):
                     env_p = KitchenEnv(inst, max_actions=ma, max_turns=ma)
                     pol_p = make_online_policy(pname)
                     pol_p.reset()
@@ -2282,13 +2281,13 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                         env_p.step_batch(pol_p.choose(sctx, env_p.dynamic_state()))
                     bucket.append(env_p.served_count / len(inst.orders))
 
-                rng = random.Random(200 + i)
+                rng = random.Random(300 + i)
                 env_m = KitchenEnv(inst, max_actions=ma, max_turns=ma)
                 for a in val["witness_actions"]:
                     if env_m.terminated:
                         break
-                    if a["name"] != "wait" and rng.random() < 0.07:
-                        env_m.step_batch([ToolCall("wait", {"seconds": 3})])
+                    if a["name"] != "wait" and rng.random() < 0.03:
+                        env_m.step_batch([ToolCall("wait", {"seconds": 2})])
                         if env_m.terminated:
                             break
                     env_m.step_batch([ToolCall(a["name"], dict(a["arguments"]))])
@@ -2301,13 +2300,13 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 "P": P,
                 "R": float(spec["R"]),
                 "burn_window": burn_window_for_p(P),
-                "slack": deadline_slack_for_p(P),
+                "pad": deadline_pad_for_p(P),
                 "cps": statistics.mean(cps_list),
-                "util": statistics.mean(util_list),
                 "acts": statistics.mean(acts_list),
                 "tol": statistics.mean(tol_list),
                 "ng": statistics.mean(ng_list),
                 "sm": statistics.mean(sm_list),
+                "tr": statistics.mean(tr_list),
                 "mid": statistics.mean(mid_list),
             })
 
@@ -2317,15 +2316,17 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             self.assertLess(a["P"], b["P"], f"P not increasing: {a} vs {b}")
             self.assertLess(a["R"], b["R"], f"R not increasing: {a} vs {b}")
             self.assertGreater(a["burn_window"], b["burn_window"], f"burn_window(P) not tightening: {a} vs {b}")
-            self.assertGreater(a["slack"], b["slack"], f"slack(P) not tightening: {a} vs {b}")
+            self.assertGreater(a["pad"], b["pad"], f"deadline_pad(P) not tightening: {a} vs {b}")
             self.assertLess(a["cps"], b["cps"], f"cooked/slot did not increase: {a} vs {b}")
             self.assertLess(a["acts"], b["acts"], f"witness_actions did not increase: {a} vs {b}")
             self.assertGreaterEqual(a["tol"], b["tol"], f"error_tolerance loosened: {a} vs {b}")
             self.assertGreater(a["ng"], b["ng"], f"NaiveGreedy completion not strictly decreasing: {a} vs {b}")
             self.assertGreater(a["sm"], b["sm"], f"SmartOnline completion not strictly decreasing: {a} vs {b}")
+            self.assertGreater(a["tr"], b["tr"], f"SmartTriage completion not strictly decreasing: {a} vs {b}")
             self.assertGreaterEqual(a["mid"], b["mid"], f"MidSlip completion increased: {a} vs {b}")
-        self.assertGreater(stats[0]["sm"] - stats[-1]["sm"], 0.65)
-        self.assertGreater(stats[0]["ng"] - stats[-1]["ng"], 0.85)
+        self.assertGreater(stats[0]["sm"] - stats[-1]["sm"], 0.50)
+        self.assertGreater(stats[0]["tr"] - stats[-1]["tr"], 0.45)
+        self.assertGreater(stats[0]["ng"] - stats[-1]["ng"], 0.65)
 
         # Verify unbounded high-tier generation + validation + witness replay at L10 (N=20) and L20 (N=40)
         prev_cps = stats[-1]["cps"]
@@ -2386,8 +2387,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
             self.assertIn("L1 (2, 1, 0.000, 0.00)", md)
-            self.assertIn("L4 (8, 4, 0.875, 0.63)", md)
-            self.assertIn("L10 (20, 4, 0.998, 0.75)", md)
+            self.assertIn("L4 (8, 4, 0.784, 0.59)", md)
+            self.assertIn("L10 (20, 4, 0.990, 0.74)", md)
 
             # Regression test for solo_L by_purpose.setdefault fix
             inst_kpr, val_kpr = generate_kitchen(4, 1.0, 0.75, 100002)

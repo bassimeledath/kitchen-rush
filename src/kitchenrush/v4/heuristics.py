@@ -401,6 +401,61 @@ class SmartOnlinePolicy(_PrioritizedOnlinePolicy):
         super().__init__("policy:smart_online", mode="smart")
 
 
+def _min_order_time_from_obs(rec: list[dict[str, Any]], rules: dict[str, Any]) -> int:
+    """Lower bound on ticks needed to complete an order from scratch with infinite slots."""
+    from .schema import DUR_LONG, DUR_SHORT
+
+    cooked = [it for it in rec if it["cook"] is not None]
+    noncook = [it for it in rec if it["cook"] is None]
+    t_prep = 0
+    max_ready = 0
+    for it in sorted(cooked, key=lambda x: -rules[x["ingredient"]]["cook_time_s"]):
+        r = rules[it["ingredient"]]
+        t_prep += DUR_SHORT + (DUR_LONG if r["cookable_from"] == "CHOPPED" else 0) + DUR_SHORT
+        max_ready = max(max_ready, t_prep + r["cook_time_s"])
+    nc_t = sum(DUR_SHORT + (DUR_LONG if it["chop"] else 0) for it in noncook)
+    return max(max_ready, t_prep + nc_t) + len(cooked) * DUR_SHORT + DUR_LONG + DUR_SHORT
+
+
+class SmartTriagePolicy(_PrioritizedOnlinePolicy):
+    """Cherry-picking online policy: abandons tight/unfeasible orders to maximize served/N on feasible ones."""
+
+    def __init__(self) -> None:
+        super().__init__("policy:smart_triage", mode="smart")
+
+    def choose(self, static_ctx: dict[str, Any], dyn: dict[str, Any]) -> list[ToolCall]:
+        tick = dyn["tick"]
+        menu = static_ctx["menu"]
+        rules = static_ctx["ingredient_rules"]
+        active = [o for o in dyn["orders"] if o["status"] == "ACTIVE"]
+        if len(active) > 1:
+            feasible = []
+            for o in active:
+                rem = o["deadline_tick"] - tick
+                rec_ings = {it["ingredient"] for it in menu[o["recipe_id"]] if it["cook"] is not None}
+                in_flight = any(
+                    sl["status"] != "FREE" and sl.get("ingredient") in rec_ings for sl in dyn["slots"]
+                ) or any(h["kind"] == "dish" and h["recipe_id"] == o["recipe_id"] for h in dyn["hands"])
+                lb = _min_order_time_from_obs(menu[o["recipe_id"]], rules)
+                if in_flight or rem >= lb + 4:
+                    feasible.append(o)
+            if feasible and len(feasible) < len(active):
+                keep_ids = {o["order_id"] for o in feasible}
+                dyn = dict(dyn)
+                dyn["orders"] = [
+                    o if (o["status"] != "ACTIVE" or o["order_id"] in keep_ids) else dict(o, status="SKIPPED")
+                    for o in dyn["orders"]
+                ]
+        return super().choose(static_ctx, dyn)
+
+    def _order_priority(self, static_ctx: dict[str, Any], dyn: dict[str, Any], o: dict[str, Any]) -> tuple[int, int, str]:
+        tick = dyn["tick"]
+        lb = _min_order_time_from_obs(static_ctx["menu"][o["recipe_id"]], static_ctx["ingredient_rules"])
+        slack = (o["deadline_tick"] - tick) - lb
+        tier = 0 if slack >= 8 else (1 if slack >= 2 else 2)
+        return (tier, o["deadline_tick"], o["order_id"])
+
+
 class NaiveGreedyPolicy(ReferencePolicy):
     """v3.2-style naive greedy overlapper without burn-window or hand-collision foresight."""
 
@@ -473,11 +528,15 @@ def run_online_pipelined_witness(
     max_actions: int | None = None,
     clear_pad: int = 5,
     burn_safety: int = 2,
+    max_cohort_wait: int = 12,
 ) -> dict[str, Any]:
-    """Unthrottled v3.2-style full-slot online pipelining witness (non-clairvoyant, 0 invalids, 0 burns).
+    """Unthrottled v3.2-style full-slot online pipelining witness with cohort burst-start
+    and exact first_touch tracking (non-clairvoyant, 0 invalids, 0 burns).
 
     Packs all free appliance slots across active orders in serve-order sequence with precise
-    earliest-launch wakeups so deadlines reflect true parallel throughput for any N >= 2 (L1..L20+).
+    earliest-launch wakeups, while ensuring no order's 1st cooked item starts if another cooked
+    item of the same order must wait > max_cohort_wait seconds for a slot (preventing artificial
+    queue-backlog window inflation).
     """
     from .env import KitchenEnv
     from .schema import DUR_LONG, DUR_SHORT, max_actions_for_n
@@ -492,6 +551,7 @@ def run_online_pipelined_witness(
     hand_owner: str | None = None
     actions: list[ToolCall] = []
     serve_ticks: dict[str, int] = {}
+    first_touch: dict[str, int] = {}
 
     def _fail() -> dict[str, Any]:
         return {
@@ -503,13 +563,17 @@ def run_online_pipelined_witness(
             "burns": env.burn_count,
             "actions": tuple(actions),
             "serve_ticks": serve_ticks,
+            "first_touch": first_touch,
             "final_tick": env.tick,
         }
 
-    def step(call: ToolCall) -> bool:
+    def step(call: ToolCall, oid_hint: str | None = None) -> bool:
         nonlocal hand_owner
         if env.terminated or len(actions) >= act_cap:
             return False
+        t_start = env.tick
+        if oid_hint is not None and oid_hint not in first_touch:
+            first_touch[oid_hint] = t_start
         out = env.step_batch([call])
         if not out.actions:
             return False
@@ -593,6 +657,31 @@ def run_online_pipelined_witness(
         start_clear = max(t_after_prev, t_ready)
         return start_clear + pick_cost + nc_cost + DUR_LONG + DUR_SHORT + clear_pad
 
+    def cohort_ready_for_first_start(dyn: dict[str, Any], cand: dict[str, Any]) -> tuple[bool, int]:
+        tick = dyn["tick"]
+        need = order_cooked_needed(dyn, cand)
+        if len(need) <= 1:
+            return True, tick
+        req_by_app: dict[str, int] = {}
+        for it in need:
+            app = it["cook"]
+            req_by_app[app] = req_by_app.get(app, 0) + 1
+        worst_wait_tick = tick
+        for app, cnt in req_by_app.items():
+            avail = sorted(
+                tick if sl["status"] == "FREE" else max(tick, sl["ready_tick"])
+                for sl in dyn["slots"]
+                if sl["appliance"] == app
+            )
+            if len(avail) < cnt:
+                continue
+            nth_avail = avail[cnt - 1]
+            if nth_avail > tick + max_cohort_wait:
+                worst_wait_tick = max(worst_wait_tick, nth_avail - max_cohort_wait)
+        if worst_wait_tick > tick:
+            return False, worst_wait_tick
+        return True, tick
+
     def can_start_cook(
         dyn: dict[str, Any],
         cand: dict[str, Any],
@@ -610,6 +699,12 @@ def run_online_pipelined_witness(
             if sl["status"] != "FREE" and tick + pc + burn_safety >= sl["burn_tick"]:
                 return False, 10**9
 
+        cand_slots = [sl for sl in dyn["slots"] if sl["status"] != "FREE" and slot_owner.get(sl["slot_id"]) == cand["order_id"]]
+        if not cand_slots and cand["order_id"] != ordered[0]["order_id"]:
+            c_ok, c_t = cohort_ready_for_first_start(dyn, cand)
+            if not c_ok:
+                return False, c_t
+
         t_prev_done = tick
         for o in ordered:
             if o["order_id"] == cand["order_id"]:
@@ -618,7 +713,6 @@ def run_online_pipelined_witness(
                 return False, 10**9
             t_prev_done = estimate_order_finish(dyn, o, t_prev_done)
 
-        cand_slots = [sl for sl in dyn["slots"] if sl["status"] != "FREE" and slot_owner.get(sl["slot_id"]) == cand["order_id"]]
         target_burn_min = 0 if cand["order_id"] == ordered[0]["order_id"] else t_prev_done + burn_safety
         for sl in cand_slots:
             if cand["order_id"] != ordered[0]["order_id"]:
@@ -635,14 +729,15 @@ def run_online_pipelined_witness(
         sid = free_slot_for(dyn, r["appliance"])
         if sid is None:
             return False
-        if not step(ToolCall("collect", {"ingredient": ing})):
+        oid = o["order_id"]
+        if not step(ToolCall("collect", {"ingredient": ing}), oid_hint=oid):
             return False
         if r["cookable_from"] == "CHOPPED":
-            if not step(ToolCall("chop", {"ingredient": ing})):
+            if not step(ToolCall("chop", {"ingredient": ing}), oid_hint=oid):
                 return False
-        if not step(ToolCall("cook", {"ingredient": ing, "slot_id": sid})):
+        if not step(ToolCall("cook", {"ingredient": ing, "slot_id": sid}), oid_hint=oid):
             return False
-        slot_owner[sid] = o["order_id"]
+        slot_owner[sid] = oid
         return True
 
     while not env.terminated and len(actions) < act_cap:
@@ -657,7 +752,7 @@ def run_online_pipelined_witness(
         served_now = False
         for o in active:
             if any(h["kind"] == "dish" and h["recipe_id"] == o["recipe_id"] for h in dyn["hands"]):
-                if not step(ToolCall("serve", {"order_id": o["order_id"]})):
+                if not step(ToolCall("serve", {"order_id": o["order_id"]}), oid_hint=o["order_id"]):
                     return _fail()
                 served_now = True
                 break
@@ -686,7 +781,7 @@ def run_online_pipelined_witness(
         if hand_owner == focus["order_id"] and len(unp) == len(have_set):
             need_set = {(it["ingredient"], _recipe_target_state(it)) for it in menu[focus["recipe_id"]]}
             if have_set == need_set:
-                if not step(ToolCall("plate", {"recipe_id": focus["recipe_id"]})):
+                if not step(ToolCall("plate", {"recipe_id": focus["recipe_id"]}), oid_hint=focus["order_id"]):
                     return _fail()
                 continue
 
@@ -697,7 +792,7 @@ def run_online_pipelined_witness(
         )
         if focus_rdy and dyn["free_hands"] > 0:
             hand_owner = focus["order_id"]
-            if not step(ToolCall("collect_cooked", {"ingredient": focus_rdy[0]["ingredient"], "slot_id": focus_rdy[0]["slot_id"]})):
+            if not step(ToolCall("collect_cooked", {"ingredient": focus_rdy[0]["ingredient"], "slot_id": focus_rdy[0]["slot_id"]}), oid_hint=focus["order_id"]):
                 return _fail()
             continue
 
@@ -730,7 +825,7 @@ def run_online_pipelined_witness(
                     for it in menu[focus["recipe_id"]]
                 ):
                     if tick + DUR_LONG + 1 < min_burn:
-                        if not step(ToolCall("chop", {"ingredient": h["ingredient"]})):
+                        if not step(ToolCall("chop", {"ingredient": h["ingredient"]}), oid_hint=focus["order_id"]):
                             return _fail()
                         chopped_now = True
                         break
@@ -742,7 +837,7 @@ def run_online_pipelined_witness(
                 cost = DUR_SHORT + (DUR_LONG if it["chop"] else 0)
                 if tick + cost + 1 < min_burn:
                     hand_owner = focus["order_id"]
-                    if not step(ToolCall("collect", {"ingredient": it["ingredient"]})):
+                    if not step(ToolCall("collect", {"ingredient": it["ingredient"]}), oid_hint=focus["order_id"]):
                         return _fail()
                     continue
 
@@ -781,6 +876,7 @@ def run_online_pipelined_witness(
         "burns": env.burn_count,
         "actions": tuple(actions),
         "serve_ticks": serve_ticks,
+        "first_touch": first_touch,
         "final_tick": env.tick,
     }
 
@@ -830,6 +926,7 @@ def make_online_policy(name: str) -> ReferencePolicy:
         "edd": EDDPolicy,
         "min_slack": MinSlackPolicy,
         "smart_online": SmartOnlinePolicy,
+        "smart_triage": SmartTriagePolicy,
     }
     key = name.replace("policy:", "")
     if key not in mapping:

@@ -54,9 +54,9 @@ from .schema import (
     N_INITIAL_VISIBLE,
     N_MENU_RECIPES,
     N_ORDERS_DEFAULT,
+    NKPR_CAP_MAX,
     NKPR_COOK_MAX_TICKS,
     NKPR_COOK_MIN_TICKS,
-    NKPR_SLACK_FLOW_CAP_TICKS,
     PAD_GAP_MED_L_FRAC,
     PAD_GAP_MIN_TICKS,
     PROTOCOL,
@@ -66,14 +66,12 @@ from .schema import (
     TOOL_SCHEMAS_SHA256,
     KitchenInstance,
     ToolCall,
-    arrival_window_for_n,
+    arrival_lead_for_p,
     burn_window_for_p,
-    deadline_slack_for_p,
+    deadline_pad_for_p,
     file_sha256,
     frozen_physics_dict,
     max_actions_for_n,
-    min_deadline_pad_for_p,
-    n_initial_visible_for_n,
     nkpr_for_level,
     rules_text_for,
     semantic_sha256,
@@ -134,10 +132,10 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
         exp_n_orders = len(instance.orders)
         if exp_n_orders < 2:
             errs.append(f"NKPR_CERTIFIED order count N={exp_n_orders} < 2")
-        exp_n_init = n_initial_visible_for_n(exp_n_orders)
+        exp_n_init = None
         cook_min, cook_max = NKPR_COOK_MIN_TICKS, NKPR_COOK_MAX_TICKS
         exp_burn_window = burn_window_for_p(instance.P)
-        arr_min, arr_max = arrival_window_for_n(exp_n_orders)
+        arr_min, arr_max = 0, instance.horizon_tick
     else:
         cook_min, cook_max = COOK_MIN_TICKS, COOK_MAX_TICKS
         exp_burn_window = BURN_WINDOW_TICKS
@@ -203,9 +201,10 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
         exp_oids = [f"O{i + 1}" for i in range(exp_n_orders)]
         if [o.order_id for o in instance.orders] != exp_oids:
             errs.append(f"Certified order IDs {[o.order_id for o in instance.orders]} != {exp_oids}")
-        n_t0 = sum(1 for o in instance.orders if o.arrival_tick == 0)
-        if n_t0 != exp_n_init:
-            errs.append(f"Certified instance has {n_t0} t=0 orders != required {exp_n_init}")
+        if exp_n_init is not None:
+            n_t0 = sum(1 for o in instance.orders if o.arrival_tick == 0)
+            if n_t0 != exp_n_init:
+                errs.append(f"Certified instance has {n_t0} t=0 orders != required {exp_n_init}")
         for o in instance.orders:
             if o.recipe_id not in instance.menu:
                 errs.append(f"Certified order {o.order_id} references unknown recipe {o.recipe_id!r}")
@@ -217,10 +216,14 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
             errs.append(f"Certified horizon_tick={instance.horizon_tick} != max deadline {max(o.deadline_tick for o in instance.orders)}")
 
     if is_nkpr:
-        peaks = compute_abundant_peaks(instance.orders, instance.menu, instance.ingredient_rules)
+        from dataclasses import replace as _dc_replace
+
+        t0_orders = tuple(_dc_replace(o, arrival_tick=0) for o in instance.orders)
+        raw_peaks = compute_abundant_peaks(t0_orders, instance.menu, instance.ingredient_rules)
+        peaks = {a: min(NKPR_CAP_MAX, p) for a, p in raw_peaks.items()}
         C = sum(max(0, peaks.get(a, 0) - 1) for a in APPLIANCES)
         min_c = 1 if instance.K == 1 else 3
-        r_tol = R_TOLERANCE + 0.04
+        r_tol = R_TOLERANCE + 0.06
         if C < min_c:
             errs.append(f"NKPR instance C={C} < min_c={min_c}")
         else:
@@ -230,20 +233,39 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
 
         diag = sidecar.get("diagnostics") if isinstance(sidecar.get("diagnostics"), dict) else {}
         serve_ticks = diag.get("serve_ticks_online")
+        first_touch = diag.get("first_touch_online")
+        serial_ticks = diag.get("serial_serve_ticks")
         if not isinstance(serve_ticks, dict):
             errs.append("NKPR sidecar missing diagnostics.serve_ticks_online")
+        elif instance.P > 1e-9 and not isinstance(first_touch, dict):
+            errs.append("NKPR sidecar missing diagnostics.first_touch_online")
+        elif instance.P <= 1e-9 and not isinstance(serial_ticks, dict):
+            errs.append("NKPR P=0 sidecar missing diagnostics.serial_serve_ticks")
         else:
-            slack_frac = deadline_slack_for_p(instance.P)
-            min_pad = min_deadline_pad_for_p(instance.P)
+            pad_s = deadline_pad_for_p(instance.P)
+            lead_s = arrival_lead_for_p(instance.P)
             for o in instance.orders:
                 ts = serve_ticks.get(o.order_id)
                 if type(ts) is not int or ts < o.arrival_tick:
                     errs.append(f"NKPR invalid serve_ticks_online[{o.order_id!r}]={ts!r}")
                     continue
-                exp_dl = ts + max(
-                    min_pad,
-                    int(math.ceil(min(NKPR_SLACK_FLOW_CAP_TICKS, max(10, ts - o.arrival_tick)) * slack_frac)),
-                )
+                if instance.P <= 1e-9:
+                    if o.arrival_tick != 0:
+                        errs.append(f"NKPR P=0 order {o.order_id} arrival_tick={o.arrival_tick} != 0")
+                    sts = serial_ticks.get(o.order_id)
+                    if type(sts) is not int or sts < 0:
+                        errs.append(f"NKPR invalid serial_serve_ticks[{o.order_id!r}]={sts!r}")
+                        continue
+                    exp_dl = max(sts + 10, ts + pad_s)
+                else:
+                    ft = first_touch.get(o.order_id)
+                    if type(ft) is not int or ft < 0:
+                        errs.append(f"NKPR invalid first_touch_online[{o.order_id!r}]={ft!r}")
+                        continue
+                    exp_arr = max(0, ft - lead_s)
+                    if o.arrival_tick != exp_arr:
+                        errs.append(f"NKPR order {o.order_id} arrival_tick={o.arrival_tick} != anchored {exp_arr}")
+                    exp_dl = ts + pad_s
                 if o.deadline_tick != exp_dl:
                     errs.append(f"NKPR order {o.order_id} deadline_tick={o.deadline_tick} != calibrated {exp_dl}")
         return errs

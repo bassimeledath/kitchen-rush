@@ -57,13 +57,18 @@ NKPR_COOK_MAX_TICKS = 60
 NKPR_ARRIVAL_MIN_TICKS = 12
 NKPR_ARRIVAL_MAX_TICKS = 48
 NKPR_SLACK_FLOW_CAP_TICKS = 60
+NKPR_CAP_MAX = 3
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 6
+NKPR_PAD_MAX_TICKS = 28
+NKPR_PAD_MIN_TICKS = 1
+NKPR_LEAD_MAX_TICKS = 8
 NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
 NKPR_R_ASYMPTOTE = 0.75
+NKPR_LEVEL_DECAY = 0.60
 
 _NAMED_LEVEL_LABELS: dict[int, str] = {
     1: "Serial Warmup",
@@ -124,6 +129,18 @@ def burn_window_for_p(P: float) -> int:
     return max(NKPR_BURN_MIN_TICKS, int(round(NKPR_BURN_MAX_TICKS - (NKPR_BURN_MAX_TICKS - NKPR_BURN_MIN_TICKS) * p)))
 
 
+def deadline_pad_for_p(P: float) -> int:
+    """Per-order deadline pad (seconds above witness serve_tick) as a pure exponential decay of P in [0, 1] (28s -> 1s)."""
+    p = float(P)
+    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * (0.025 ** p))))
+
+
+def arrival_lead_for_p(P: float) -> int:
+    """Lead time (seconds before witness first_touch) for anchored hidden-order arrivals (8s -> 0s)."""
+    p = float(P)
+    return max(0, int(round(NKPR_LEAD_MAX_TICKS * (1.0 - p))))
+
+
 def deadline_slack_for_p(P: float) -> float:
     """Per-order fractional deadline slack sigma(P) as a pure exponential decay of P in [0, 1] (55% -> 1.0%)."""
     p = float(P)
@@ -141,15 +158,15 @@ def nkpr_for_level(level: str | int) -> dict[str, Any]:
 
     - N(L) = 2 * L  (unbounded workload: L1=2, L2=4, L3=6, L4=8, L5=10, L10=20, L20=40, ...)
     - K(L) = min(4, L)  (recipe complexity: 1->2->3->4, saturating at physical 4-hand cap)
-    - P(L) = 1 - 0.50^(L-1)  (asymptotic time pressure driving burn_window & per-order slack)
-    - R(L) = 0.75 * (1 - 0.55^(L-1))  (asymptotic appliance scarcity preserving multi-slot parallelism)
+    - P(L) = 1 - 0.60^(L-1)  (asymptotic time pressure driving burn_window, deadline_pad, and arrival_lead)
+    - R(L) = 0.75 * (1 - 0.60^(L-1))  (asymptotic appliance scarcity preserving multi-slot parallelism)
     """
     lv = parse_level_number(level)
     return {
         "N": 2 * lv,
         "K": min(4, lv),
-        "P": round(1.0 - (0.50 ** (lv - 1)), 6),
-        "R": round(NKPR_R_ASYMPTOTE * (1.0 - (0.55 ** (lv - 1))), 6),
+        "P": round(1.0 - (NKPR_LEVEL_DECAY ** (lv - 1)), 6),
+        "R": round(NKPR_R_ASYMPTOTE * (1.0 - (NKPR_LEVEL_DECAY ** (lv - 1))), 6),
         "label": _NAMED_LEVEL_LABELS.get(lv, f"Unbounded Tier {lv}"),
     }
 
