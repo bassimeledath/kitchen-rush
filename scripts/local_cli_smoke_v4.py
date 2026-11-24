@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from kitchenrush.v4.adapters import ModelSpec, OpenRouterToolAdapter, PolicyAdapter  # noqa: E402
-from kitchenrush.v4.generator import generate_kitchen, load_instance, save_instance  # noqa: E402
+from kitchenrush.v4.generator import generate_kitchen, generate_level_kitchen, load_instance, save_instance  # noqa: E402
 from kitchenrush.v4.heuristics import make_online_policy  # noqa: E402
 from kitchenrush.v4.index import build_index  # noqa: E402
 from kitchenrush.v4.metrics import format_markdown_report, summarize_from_db  # noqa: E402
@@ -594,9 +594,15 @@ def main() -> None:
     parser.add_argument("--levels", default="L1", help="Comma-separated presets (e.g. L1 or L1,L2)")
     parser.add_argument("--seeds-per-level", type=int, default=1)
     parser.add_argument("--start-seed", type=int, default=40000)
+    parser.add_argument(
+        "--bank",
+        default=None,
+        help="Optional path to a frozen bank.json created by run_v4.py build-bank (skips generation and reuses exact instances)",
+    )
     parser.add_argument("--instances-dir", default=str(ROOT / "runs/v4_local_cli_smoke/instances"))
     parser.add_argument("--campaign-dir", default=str(ROOT / "runs/v4_local_cli_smoke/campaign"))
     parser.add_argument("--campaign-id", default="v4_local_cli_smoke")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel episode workers (default: 1)")
     parser.add_argument("--timeout", type=int, default=180, help="Per-turn CLI subprocess timeout in seconds")
     parser.add_argument("--claude-bin", default=None, help="Optional override path for claude binary")
     parser.add_argument("--codex-bin", default=None, help="Optional override path for codex binary")
@@ -644,21 +650,46 @@ def main() -> None:
         raise SystemExit("No adapters selected to run.")
 
     inst_root = Path(args.instances_dir)
-    level_order = list(LEVEL_PRESETS.keys())
-    levels = [x.strip() for x in args.levels.split(",") if x.strip()]
     instances = []
-    for lname in levels:
-        if lname not in LEVEL_PRESETS:
-            raise SystemExit(f"Unknown level {lname!r}; available: {sorted(LEVEL_PRESETS)}")
-        spec = LEVEL_PRESETS[lname]
-        K, P, R = int(spec["K"]), float(spec["P"]), float(spec["R"])
-        level_stride = (level_order.index(lname) + 1) * 10000
-        for i in range(args.seeds_per_level):
-            seed = args.start_seed + level_stride + i
-            inst, val = generate_kitchen(K, P, R, seed)
-            save_instance(inst_root, inst, val)
-            loaded_inst, _ = load_instance(inst_root / inst.instance_id)
+    if args.bank:
+        bank = json.loads(Path(args.bank).read_text(encoding="utf-8"))
+        raw_entries = list(bank["instances"])
+        # Interleave by seed index across levels so partial/interrupted runs have balanced level coverage
+        by_level: dict[str, list[dict[str, Any]]] = {}
+        lv_order: list[str] = []
+        for e in raw_entries:
+            lv = str(e.get("level") or "")
+            if lv not in by_level:
+                by_level[lv] = []
+                lv_order.append(lv)
+            by_level[lv].append(e)
+        ordered_entries: list[dict[str, Any]] = []
+        max_len = max((len(v) for v in by_level.values()), default=0)
+        for idx in range(max_len):
+            for lv in lv_order:
+                if idx < len(by_level[lv]):
+                    ordered_entries.append(by_level[lv][idx])
+        for e in ordered_entries:
+            loaded_inst, _ = load_instance(inst_root / e["instance_id"])
+            if e.get("instance_full_sha256") and loaded_inst.full_sha256 != e["instance_full_sha256"]:
+                raise SystemExit(
+                    f"Bank hash mismatch for {e['instance_id']}: expected {e['instance_full_sha256']}, got {loaded_inst.full_sha256}"
+                )
             instances.append(loaded_inst)
+        print(f"[bank] Loaded {len(instances)} frozen certified instance(s) from {args.bank}")
+    else:
+        level_order = list(LEVEL_PRESETS.keys())
+        levels = [x.strip() for x in args.levels.split(",") if x.strip()]
+        for lname in levels:
+            if lname not in LEVEL_PRESETS:
+                raise SystemExit(f"Unknown level {lname!r}; available: {sorted(LEVEL_PRESETS)}")
+            level_stride = (level_order.index(lname) + 1) * 10000
+            for i in range(args.seeds_per_level):
+                seed = args.start_seed + level_stride + i
+                inst, val = generate_level_kitchen(lname, seed)
+                save_instance(inst_root, inst, val)
+                loaded_inst, _ = load_instance(inst_root / inst.instance_id)
+                instances.append(loaded_inst)
 
     cdir = Path(args.campaign_dir)
     manifest_path = cdir / "manifest.json"
@@ -674,8 +705,11 @@ def main() -> None:
     else:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    print(f"\nRunning {len(manifest['planned_episodes'])} episode(s) in {cdir} (dry_run={args.dry_run})...")
-    resume_campaign(cdir, instances_root=inst_root, adapters=adapters, verbose=True)
+    print(
+        f"\nRunning {len(manifest['planned_episodes'])} episode(s) in {cdir} "
+        f"(dry_run={args.dry_run}, workers={args.workers})..."
+    )
+    resume_campaign(cdir, instances_root=inst_root, adapters=adapters, verbose=True, workers=max(1, args.workers))
 
     ver = verify_campaign(cdir, instances_root=inst_root)
     print("\nVerification counts:", json.dumps(ver["counts"]))

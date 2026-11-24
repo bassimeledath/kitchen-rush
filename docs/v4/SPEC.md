@@ -194,20 +194,27 @@ Install `ortools>=9.10` (`[project.optional-dependencies] v4 = ["ortools>=9.10"]
    $$h(P) = \left\lceil (1 - P)\cdot h_{\text{serial}} + P\cdot (h_{\text{parallel}} + \delta_{\text{online}}) \right\rceil, \qquad d_i(P) = a_i + L_i + h(P)$$
 4. **Witness reuse & replay verification:** Translate the optimal `h_parallel` schedule directly into native tool batches and replay through `env.py`, requiring `full_clear`, `invalids == 0`, `burns == 0`, `chef_busy_share <= 0.40`, and `actions <= 160`.
 
-### 4.3 Canonical 6-Level `(K, P, R)` Difficulty Staircase (`L1–L6`)
+### 4.3 Canonical 6-Level Strictly Monotonic Difficulty Staircase (`L1–L6`, `v4.3`)
 
-While `(K, P, R)` remains the underlying 3-factor experimental system for orthogonal ablations, the following 6 named `(K, P, R)` presets provide a v3-style monotonic difficulty ladder for standard leaderboards (Phase-0 verified across **30 certified seeds per level = 180 kitchens**, `0.0%` CP-SAT timeouts, `100.0%` lossless witness replays):
+While exact 4-order `(K, P, R)` CP-SAT certification (`generate_kitchen`) remains available for controlled matched-`P` and matched-`R` orthogonal ablations, the canonical leaderboard ladder (`generate_level_kitchen` / `LEVEL_PRESETS`, `certification = "LEVEL_LADDER_CERTIFIED"`) incorporates the core lessons from `v3.2` (`PR #4`) so that **every structural bottleneck and Order Completion curve moves strictly monotonically from `L1` to `L6`**:
 
-| Level | `(K, P, R)` | Role (v3 `D` Analogy) | Cert Yield | Med Acts | `A` Med | Chef Busy | CP-SAT Med | `Sequential` Clears | `Greedy` Clears | `SmartOnline` Clears (Ord %) |
-| :-: | :-: | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| **L1** | `(1, 0.00, 0.00)` | **Serial Warmup** (`D=1`): 2-op recipes, abundant slots, serial deadlines | `30/35` | `42` | `0.59` | `22.5%` | `0.027 s` | `100.0%` | `93.3%` | `90.0%` (`91.7%`) |
-| **L2** | `(2, 0.35, 0.00)` | **Basic Overlap** (`D=2`): 3-op recipes (2 cooks), abundant slots, serial infeasible | `30/38` | `50` | `0.59` | `26.2%` | `0.034 s` | `0.0%` | `70.0%` | `86.7%` (`90.8%`) |
-| **L3** | `(2, 0.70, 0.50)` | **Scarce Overlap** (`D=3`): same 3-op recipes, half spare slots removed + tighter `P` | `30/30` | `51` | `0.52` | `22.8%` | `0.051 s` | `0.0%` | `46.7%` | `56.7%` (`76.7%`) |
-| **L4** | `(3, 0.80, 0.50)` | **Multi-Chop Pipeline** (`D=4`): 4-op recipes (`2 chops + 2 cooks`), tighter `P` | `30/30` | `56` | `0.52` | `24.8%` | `0.071 s` | `0.0%` | `46.7%` | `46.7%` (`65.0%`) |
-| **L5** | `(4, 0.90, 0.50)` | **4-Ingredient Rush** (`D=5`): 5-op recipes (4 ing hitting 4-hand cap) + tight `P` | `30/31` | `66` | `0.51` | `28.0%` | `0.106 s` | `0.0%` | `10.0%` | `23.3%` (`54.2%`) |
-| **L6** | `(4, 1.00, 0.75)` | **Frontier Stress** (`D=6`): max complexity + tightest parallel margin + severe scarcity | `30/32` | `66` | `0.38` | `23.6%` | `0.137 s` | `0.0%` | `3.3%` | `6.7%` (`48.3%`) |
+1. **Per-order deadlines anchored to a non-clairvoyant, burn-safe online witness (`run_online_pipelined_witness`):**
+   - Eliminates both the uniform-minimax free-padding distortion (which previously gave non-bottleneck orders `+100 s` of spare time) and clairvoyant arrival-peeking traps.
+   - Every order $O_i$ receives tight, calibrated per-order slack:
+     $$d_i = t_i^* + \max\Bigl(p_{\min}(L),\; \bigl\lceil \max(10,\; t_i^* - a_i) \cdot \sigma(L) \bigr\rceil\Bigr)$$
+   - Every accepted kitchen is **100% online-solvable** (`0` invalids, `0` burns, `<= 160` actions) with its exact witness replay verified in `validation.json`.
+2. **Simultaneous monotonic scaling across all physical dials (capped at `R <= 0.75` so parallelism never collapses into 1-slot serial queuing):**
 
-*(All 6 levels clear `100.0%` under `OfflineWitness` and keep median episode length at `42–66` actions.)*
+| Level | `(K, P, R)` | Orders (`Init+Hid`) | Burn Win | Cook Time | Slack `σ / p_min` | Mean `c/slot` | Witness Acts | Error Tol | Role |
+| :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--- |
+| **L1** | `(1, 0.00, 0.00)` | `2` (`2+0`) | `18 s` | `14–22 s` | `65% / 16 s` | `0.40` | `~18` | `~17 s` | **Serial Warmup**: floor check, abundant slots |
+| **L2** | `(2, 0.35, 0.25)` | `3` (`2+1`) | `14 s` | `22–34 s` | `24% / 9 s` | `1.03` | `~36` | `~10 s` | **Basic Overlap**: first hidden order & tighter burn window |
+| **L3** | `(2, 0.60, 0.40)` | `4` (`2+2`) | `11 s` | `28–44 s` | `12% / 5 s` | `1.21` | `~47` | `~6 s` | **Multi-Wave Overlap**: scarce slots + 2 hidden arrivals |
+| **L4** | `(3, 0.80, 0.50)` | `5` (`3+2`) | `9 s` | `34–54 s` | `5.5% / 3 s` | `1.41` | `~65` | `~4 s` | **Tight Pipeline**: multi-chop recipes + sharp timing pressure |
+| **L5** | `(3, 0.92, 0.65)` | `6` (`4+2`) | `7 s` | `40–64 s` | `2.5% / 2 s` | `1.77` | `~80` | `~2 s` | **High-Pressure Rush**: heavy appliance queuing + 7 s burn window |
+| **L6** | `(4, 1.00, 0.75)` | `7` (`4+3`) | `6 s` | `46–74 s` | `0.8% / 1 s` | `2.58` | `~110` | `~1 s` | **Frontier Stress**: 4-ingredient recipes, 6 s burn window, razor margins |
+
+*(Monotonicity across `n_orders`, `burn_window`, `deadline_slack`, `cooked_per_slot`, `witness_actions`, `error_tolerance_s`, and noisy/naive online completion is enforced in CI by `test_v4_difficulty_ladder_monotonicity`.)*
 
 ---
 

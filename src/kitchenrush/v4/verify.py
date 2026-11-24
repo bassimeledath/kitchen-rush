@@ -46,6 +46,7 @@ from .schema import (
     COOK_MIN_TICKS,
     COOKABLE_APPLIANCE,
     DELTA_ONLINE_TICKS,
+    LEVEL_PRESETS,
     LOG_SCHEMA,
     MAX_ACTIONS,
     MAX_BATCH_CALLS,
@@ -93,12 +94,38 @@ def _float_close(a: float | None, b: float | None, tol: float = 1e-6) -> bool:
 
 
 def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, Any]) -> list[str]:
-    """Validate full KPR_CERTIFIED instance contract, rules, solver objectives, and gates (H1, Codex C2 & Opus L4 fixes)."""
+    """Validate KPR_CERTIFIED (exact 4-order CP-SAT) or LEVEL_LADDER_CERTIFIED (monotonic L1..L6) instances."""
     errs: list[str] = []
-    if sidecar.get("certification") != "KPR_CERTIFIED":
-        errs.append(f"Instance certification is {sidecar.get('certification')!r}, not KPR_CERTIFIED")
+    cert = sidecar.get("certification")
+    if cert not in ("KPR_CERTIFIED", "LEVEL_LADDER_CERTIFIED"):
+        errs.append(f"Instance certification is {cert!r}, expected 'KPR_CERTIFIED' or 'LEVEL_LADDER_CERTIFIED'")
     if sidecar.get("instance_full_sha256") != instance.full_sha256 or sidecar.get("instance_id") != instance.instance_id:
         errs.append("Validation sidecar instance identity mismatch")
+
+    is_ladder = cert == "LEVEL_LADDER_CERTIFIED"
+    level_spec: dict[str, Any] | None = None
+    if is_ladder:
+        lvl = sidecar.get("level")
+        if not isinstance(lvl, str) or lvl not in LEVEL_PRESETS:
+            errs.append(f"LEVEL_LADDER_CERTIFIED sidecar has unknown level={lvl!r}")
+            return errs
+        level_spec = LEVEL_PRESETS[lvl]
+        if instance.K != int(level_spec["K"]) or abs(instance.P - float(level_spec["P"])) > 1e-6 or abs(instance.R - float(level_spec["R"])) > 1e-6:
+            errs.append(
+                f"Instance (K={instance.K}, P={instance.P}, R={instance.R}) does not match {lvl} preset "
+                f"({level_spec['K']}, {level_spec['P']}, {level_spec['R']})"
+            )
+        cook_min, cook_max = int(level_spec["cook_time_range"][0]), int(level_spec["cook_time_range"][1])
+        exp_burn_window = int(level_spec["burn_window"])
+        exp_n_orders = int(level_spec["n_orders"])
+        exp_n_init = int(level_spec["n_initial_visible"])
+        arr_min, arr_max = int(level_spec["arrival_range"][0]), int(level_spec["arrival_range"][1])
+    else:
+        cook_min, cook_max = COOK_MIN_TICKS, COOK_MAX_TICKS
+        exp_burn_window = BURN_WINDOW_TICKS
+        exp_n_orders = N_ORDERS_DEFAULT
+        exp_n_init = N_INITIAL_VISIBLE
+        arr_min, arr_max = ARRIVAL_MIN_TICKS, ARRIVAL_MAX_TICKS
 
     # 1. Ingredient rules & appliance capacities
     if set(instance.ingredient_rules.keys()) != set(ALL_INGREDIENTS):
@@ -111,10 +138,10 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
             if exp_app is not None:
                 if rule.cookable_from not in ("RAW", "CHOPPED"):
                     errs.append(f"Certified cookable {ing!r} has invalid cookable_from={rule.cookable_from!r}")
-                if not (COOK_MIN_TICKS <= rule.cook_time <= COOK_MAX_TICKS):
-                    errs.append(f"Certified cookable {ing!r} cook_time={rule.cook_time} outside [{COOK_MIN_TICKS}, {COOK_MAX_TICKS}]")
-                if rule.burn_window != BURN_WINDOW_TICKS:
-                    errs.append(f"Certified cookable {ing!r} burn_window={rule.burn_window} != {BURN_WINDOW_TICKS}")
+                if not (cook_min <= rule.cook_time <= cook_max):
+                    errs.append(f"Certified cookable {ing!r} cook_time={rule.cook_time} outside [{cook_min}, {cook_max}]")
+                if rule.burn_window != exp_burn_window:
+                    errs.append(f"Certified cookable {ing!r} burn_window={rule.burn_window} != {exp_burn_window}")
             else:
                 if rule.cook_time != 0 or rule.burn_window != 0 or rule.cookable_from is not None:
                     errs.append(f"Certified non-cookable {ing!r} has non-zero cook/burn fields")
@@ -152,35 +179,65 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
                 errs.append(f"Certified K=1 recipe {rid} must have n_cook=1, got {d['n_cook']}")
 
     # 3. Orders & horizon
-    if len(instance.orders) != N_ORDERS_DEFAULT:
-        errs.append(f"Certified instance has {len(instance.orders)} orders != required {N_ORDERS_DEFAULT}")
+    if len(instance.orders) != exp_n_orders:
+        errs.append(f"Certified instance has {len(instance.orders)} orders != required {exp_n_orders}")
     else:
-        exp_oids = [f"O{i + 1}" for i in range(N_ORDERS_DEFAULT)]
+        exp_oids = [f"O{i + 1}" for i in range(exp_n_orders)]
         if [o.order_id for o in instance.orders] != exp_oids:
             errs.append(f"Certified order IDs {[o.order_id for o in instance.orders]} != {exp_oids}")
         n_t0 = sum(1 for o in instance.orders if o.arrival_tick == 0)
-        if n_t0 != N_INITIAL_VISIBLE:
-            errs.append(f"Certified instance has {n_t0} t=0 orders != required {N_INITIAL_VISIBLE}")
+        if n_t0 != exp_n_init:
+            errs.append(f"Certified instance has {n_t0} t=0 orders != required {exp_n_init}")
         for o in instance.orders:
             if o.recipe_id not in instance.menu:
                 errs.append(f"Certified order {o.order_id} references unknown recipe {o.recipe_id!r}")
-            if o.arrival_tick != 0 and not (ARRIVAL_MIN_TICKS <= o.arrival_tick <= ARRIVAL_MAX_TICKS):
-                errs.append(f"Certified order {o.order_id} arrival_tick={o.arrival_tick} outside [{ARRIVAL_MIN_TICKS}, {ARRIVAL_MAX_TICKS}]")
+            if o.arrival_tick != 0 and not (arr_min <= o.arrival_tick <= arr_max):
+                errs.append(f"Certified order {o.order_id} arrival_tick={o.arrival_tick} outside [{arr_min}, {arr_max}]")
             if o.deadline_tick < o.arrival_tick:
                 errs.append(f"Certified order {o.order_id} deadline_tick < arrival_tick")
         if instance.horizon_tick != max(o.deadline_tick for o in instance.orders):
             errs.append(f"Certified horizon_tick={instance.horizon_tick} != max deadline {max(o.deadline_tick for o in instance.orders)}")
 
-    # 4. Solver runs & calibration math re-check (Codex C2 & Opus L4)
+    if is_ladder:
+        assert level_spec is not None
+        peaks = compute_abundant_peaks(instance.orders, instance.menu, instance.ingredient_rules)
+        C = sum(max(0, peaks.get(a, 0) - 1) for a in APPLIANCES)
+        min_c = 1 if instance.K == 1 else 3
+        r_tol = R_TOLERANCE + 0.02
+        if C < min_c:
+            errs.append(f"Level ladder instance C={C} < min_c={min_c}")
+        else:
+            r_actual = 1.0 - sum(max(0, instance.capacities[a] - 1) for a in APPLIANCES if peaks.get(a, 0) > 0) / C
+            if abs(r_actual - instance.R) > r_tol + 1e-6:
+                errs.append(f"Level ladder R_actual={r_actual:.4f} violates R={instance.R} tolerance {r_tol:.2f}")
+
+        diag = sidecar.get("diagnostics") if isinstance(sidecar.get("diagnostics"), dict) else {}
+        serve_ticks = diag.get("serve_ticks_online")
+        if not isinstance(serve_ticks, dict):
+            errs.append("Level ladder sidecar missing diagnostics.serve_ticks_online")
+        else:
+            slack_frac = float(level_spec["deadline_slack"])
+            min_pad = int(level_spec["min_deadline_pad"])
+            for o in instance.orders:
+                ts = serve_ticks.get(o.order_id)
+                if type(ts) is not int or ts < o.arrival_tick:
+                    errs.append(f"Level ladder invalid serve_ticks_online[{o.order_id!r}]={ts!r}")
+                    continue
+                exp_dl = ts + max(min_pad, int(math.ceil(max(10, ts - o.arrival_tick) * slack_frac)))
+                if o.deadline_tick != exp_dl:
+                    errs.append(f"Level ladder order {o.order_id} deadline_tick={o.deadline_tick} != calibrated {exp_dl}")
+        return errs
+
+    # 4. Solver runs & calibration math re-check (Codex C2 & Opus L4) for KPR_CERTIFIED
     solver_runs = sidecar.get("solver_runs")
     if not isinstance(solver_runs, list) or not solver_runs:
         errs.append("Validation sidecar missing required OPTIMAL solver_runs records")
     else:
-        by_purpose = {
-            r.get("purpose"): r
-            for r in solver_runs
-            if isinstance(r, dict) and isinstance(r.get("purpose"), str)
-        }
+        # Preserve the FIRST occurrence of each purpose (actual capacities solo_L runs precede R=0 binding solo_L runs)
+        by_purpose: dict[str, dict[str, Any]] = {}
+        for r in solver_runs:
+            if isinstance(r, dict) and isinstance(r.get("purpose"), str):
+                by_purpose.setdefault(r["purpose"], r)
         req_purposes = {"T_parallel", "h_parallel"} | {f"solo_L:{o.order_id}" for o in instance.orders}
         if instance.R > 0.0:
             req_purposes |= {"T_parallel_R0_binding", "h_parallel_R0_binding"}

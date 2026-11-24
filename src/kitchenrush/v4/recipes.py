@@ -35,7 +35,13 @@ def recipe_targets(K: int) -> tuple[int, int]:
     return n_prep, q_types
 
 
-def generate_ingredient_rules(rng: random.Random) -> dict[str, IngredientRule]:
+def generate_ingredient_rules(
+    rng: random.Random,
+    *,
+    cook_min: int = COOK_MIN_TICKS,
+    cook_max: int = COOK_MAX_TICKS,
+    burn_window: int = BURN_WINDOW_TICKS,
+) -> dict[str, IngredientRule]:
     """Generate per-kitchen rules for all 12 catalog ingredients.
 
     Enforces >= 2 RAW and >= 2 CHOPPED cookable ingredients so all K in {1..4}
@@ -52,13 +58,13 @@ def generate_ingredient_rules(rng: random.Random) -> dict[str, IngredientRule]:
     rules: dict[str, IngredientRule] = {}
     for ing in cookables:
         cf = cfs[ing]
-        ct = rng.randint(COOK_MIN_TICKS, COOK_MAX_TICKS)
+        ct = rng.randint(cook_min, cook_max)
         rules[ing] = IngredientRule(
             ingredient=ing,
             appliance=COOKABLE_APPLIANCE[ing],
             cookable_from=cf,
             cook_time=ct,
-            burn_window=BURN_WINDOW_TICKS,
+            burn_window=burn_window,
             choppable=(cf == "CHOPPED"),
         )
     for ing in CHOPPABLE_ONLY:

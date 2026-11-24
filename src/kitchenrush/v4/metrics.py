@@ -9,7 +9,12 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .schema import RC_BURNED_IN_TRANSIT
+from .schema import LEVEL_PRESETS, RC_BURNED_IN_TRANSIT
+
+_LEVEL_BY_KPR: dict[tuple[int, float, float], str] = {
+    (int(v["K"]), round(float(v["P"]), 2), round(float(v["R"]), 2)): lname
+    for lname, v in LEVEL_PRESETS.items()
+}
 
 
 def wilson_ci95(k: int, n: int, z: float = 1.959963984540054) -> list[float] | None:
@@ -293,7 +298,9 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         "| :---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :-: |",
     ]
     for cell in summary["cells"]:
-        kpr = f"({cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})" + (" [spec]" if cell.get("allow_speculative_preparation") else "")
+        lv_tag = _LEVEL_BY_KPR.get((int(cell["K"]), round(float(cell["P"]), 2), round(float(cell["R"]), 2)))
+        kpr_core = f"({cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})"
+        kpr = (f"{lv_tag} {kpr_core}" if lv_tag else kpr_core) + (" [spec]" if cell.get("allow_speculative_preparation") else "")
         n = cell["scorable"]
         if n == 0:
             lines.append(f"| {kpr} | `{cell['model_setup']}` | 0/0 | — | — | — | — | — | — | — | — | — | — |")

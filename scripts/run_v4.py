@@ -23,6 +23,7 @@ from kitchenrush.v4.env import KitchenEnv  # noqa: E402
 from kitchenrush.v4.generator import (  # noqa: E402
     _atomic_write_text,
     generate_kitchen,
+    generate_level_kitchen,
     load_instance,
     save_instance,
 )
@@ -203,13 +204,17 @@ def cmd_build_bank(args: argparse.Namespace) -> None:
             raise SystemExit(f"Unknown level {lname!r}; available: {sorted(LEVEL_PRESETS)}")
         spec = LEVEL_PRESETS[lname]
         K, P, R = int(spec["K"]), float(spec["P"]), float(spec["R"])
-        # Non-overlapping stride of 10,000 per level prevents L5/L6 seed collisions (M9 fix)
+        # Non-overlapping stride of 10,000 per level prevents seed collisions across levels
         level_stride = (level_order.index(lname) + 1) * 10000
-        print(f"Generating {args.seeds_per_level} certified instances for {lname} (K={K}, P={P}, R={R})...")
+        print(
+            f"Generating {args.seeds_per_level} certified instances for {lname} "
+            f"(N={spec['n_orders']}, K={K}, P={P:.2f}, R={R:.2f}, burn={spec['burn_window']}s)..."
+        )
         for i in range(args.seeds_per_level):
             seed = args.start_seed + level_stride + i
-            inst, val = generate_kitchen(K, P, R, seed)
+            inst, val = generate_level_kitchen(lname, seed)
             save_instance(inst_root, inst, val)
+            diag = val.get("diagnostics") or {}
             bank_entries.append({
                 "level": lname,
                 "instance_id": inst.instance_id,
@@ -217,6 +222,10 @@ def cmd_build_bank(args: argparse.Namespace) -> None:
                 "K": K,
                 "P": P,
                 "R": R,
+                "n_orders": len(inst.orders),
+                "burn_window": int(spec["burn_window"]),
+                "cooked_per_slot": diag.get("cooked_per_slot"),
+                "error_tolerance_s": diag.get("error_tolerance_s"),
                 "seed": seed,
             })
     out.parent.mkdir(parents=True, exist_ok=True)

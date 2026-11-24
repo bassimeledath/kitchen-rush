@@ -12,17 +12,21 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .calibrate import CalibrationResult, calibrate_candidate
+from .calibrate import CalibrationResult, allocate_capacities, calibrate_candidate, compute_abundant_peaks
 from .exact_solver import ORTOOLS_VERSION, chunk_witness_batches, replay_verify_witness
+from .heuristics import run_online_pipelined_witness
 from .recipes import UnsupportedK, generate_ingredient_rules, generate_recipe_menu, recipe_diagnostics, recipe_targets
 from .schema import (
     ARRIVAL_MAX_TICKS,
     ARRIVAL_MIN_TICKS,
     CONFIG_VERSION,
+    LEVEL_PRESETS,
     LOG_SCHEMA,
+    MAX_ACTIONS,
     N_INITIAL_VISIBLE,
     N_ORDERS_DEFAULT,
     PROTOCOL,
+    R_TOLERANCE,
     KitchenInstance,
     Order,
     ToolCall,
@@ -290,6 +294,207 @@ def generate_matched_r_family(
 
     raise UnsupportedConfiguration(
         f"Failed to certify matched-R family (K={K}, P={P}, R={R_values}, seed={seed}) after {max_candidates} candidates",
+        rejections,
+    )
+
+
+def generate_level_kitchen(
+    level: str,
+    seed: int,
+    *,
+    config_version: str = CONFIG_VERSION,
+    max_candidates: int = 120,
+    allow_speculative_preparation: bool = False,
+) -> tuple[KitchenInstance, dict[str, Any]]:
+    """Generate one certified kitchen from the strictly monotonic v4.3 LEVEL_PRESETS ladder (L1..L6).
+
+    Anchors per-order deadlines to a non-clairvoyant, burn-safe online pipelining witness
+    (0 future-order peeking, 0 invalids, 0 burns) so every level is provably online-solvable
+    while scaling order count, recipe complexity K, appliance scarcity R, burn window, and
+    per-order deadline slack monotonically from L1 to L6.
+    """
+    if config_version != CONFIG_VERSION:
+        raise ValueError(f"Unsupported config_version {config_version!r}; expected {CONFIG_VERSION!r}")
+    if level not in LEVEL_PRESETS:
+        raise ValueError(f"Unknown level {level!r}; available: {sorted(LEVEL_PRESETS)}")
+
+    spec = LEVEL_PRESETS[level]
+    K = int(spec["K"])
+    P = float(spec["P"])
+    R = float(spec["R"])
+    n_orders = int(spec["n_orders"])
+    n_init = int(spec["n_initial_visible"])
+    burn_window = int(spec["burn_window"])
+    cook_min, cook_max = int(spec["cook_time_range"][0]), int(spec["cook_time_range"][1])
+    arr_min, arr_max = int(spec["arrival_range"][0]), int(spec["arrival_range"][1])
+    slack_frac = float(spec["deadline_slack"])
+    min_pad = int(spec["min_deadline_pad"])
+
+    rejections: list[dict[str, Any]] = []
+    min_c = 1 if K == 1 else 3
+    r_tol = R_TOLERANCE + 0.02  # 0.12 tolerance for smooth intermediate R values (0.25, 0.40, 0.65)
+
+    for cand_id in range(max_candidates):
+        rng = _deterministic_rng(seed, cand_id, config_version, salt=f"level:{level}")
+        rules = generate_ingredient_rules(
+            rng,
+            cook_min=cook_min,
+            cook_max=cook_max,
+            burn_window=burn_window,
+        )
+        try:
+            menu = generate_recipe_menu(K, rules, rng)
+        except (ValueError, UnsupportedK) as exc:
+            rejections.append({"candidate_id": cand_id, "stage": "MENU_GEN", "reason": str(exc)})
+            continue
+
+        mids = sorted(menu.keys())
+        n_hidden = max(0, n_orders - n_init)
+        hidden_arrs = sorted(rng.randint(arr_min, arr_max) for _ in range(n_hidden)) if n_hidden > 0 else []
+        arrivals = [0] * n_init + hidden_arrs
+        draft_orders = tuple(
+            Order(order_id=f"O{i + 1}", recipe_id=rng.choice(mids), arrival_tick=arrivals[i], deadline_tick=100_000)
+            for i in range(n_orders)
+        )
+
+        peaks = compute_abundant_peaks(draft_orders, menu, rules)
+        rng_alloc = _deterministic_rng(seed, cand_id, config_version, salt=f"level:{level}:alloc:{R:.4f}")
+        caps, C, r_actual = allocate_capacities(peaks, R, rng_alloc)
+        if C < min_c:
+            rejections.append({"candidate_id": cand_id, "stage": "R_GATE", "reason": f"C={C} < min_c={min_c}"})
+            continue
+        if abs(r_actual - R) > r_tol + 1e-9:
+            rejections.append({
+                "candidate_id": cand_id,
+                "stage": "R_GATE",
+                "reason": f"|R_actual({r_actual:.3f}) - R({R:.3f})| > {r_tol:.2f}",
+            })
+            continue
+
+        draft_inst = KitchenInstance(
+            protocol=PROTOCOL,
+            config_version=config_version,
+            seed=seed,
+            K=K,
+            P=P,
+            R=R,
+            allow_speculative_preparation=allow_speculative_preparation,
+            ingredient_rules=rules,
+            menu=menu,
+            orders=draft_orders,
+            capacities=caps,
+            horizon_tick=100_000,
+        )
+        w = run_online_pipelined_witness(draft_inst, max_actions=MAX_ACTIONS)
+        if not w["ok"]:
+            rejections.append({
+                "candidate_id": cand_id,
+                "stage": "ONLINE_WITNESS",
+                "reason": f"served={w['served']}/{n_orders} inv={w['invalids']} burn={w['burns']}",
+            })
+            continue
+
+        serve_ticks: dict[str, int] = dict(w["serve_ticks"])
+        final_orders = tuple(
+            Order(
+                order_id=o.order_id,
+                recipe_id=o.recipe_id,
+                arrival_tick=o.arrival_tick,
+                deadline_tick=serve_ticks[o.order_id]
+                + max(min_pad, int(math.ceil(max(10, serve_ticks[o.order_id] - o.arrival_tick) * slack_frac))),
+            )
+            for o in draft_orders
+        )
+        horizon_tick = max(o.deadline_tick for o in final_orders)
+        inst = replace(draft_inst, orders=final_orders, horizon_tick=horizon_tick)
+
+        # Re-verify non-clairvoyant online witness on finalized deadlines AND via replay_verify_witness
+        w2 = run_online_pipelined_witness(inst, max_actions=MAX_ACTIONS)
+        if not w2["ok"]:
+            rejections.append({"candidate_id": cand_id, "stage": "WITNESS_RECHECK", "reason": "online witness failed on final deadlines"})
+            continue
+        witness_actions = tuple(w2["actions"])
+        rep = replay_verify_witness(inst, witness_actions)
+        if not rep["ok"]:
+            rejections.append({"candidate_id": cand_id, "stage": "WITNESS_REPLAY", "reason": str(rep.get("reason"))})
+            continue
+
+        cooked_cnt = sum(sum(1 for it in menu[o.recipe_id].ingredients if it.cook is not None) for o in final_orders)
+        total_slots = sum(caps.values())
+        total_cook_time = sum(
+            rules[it.ingredient].cook_time for o in final_orders for it in menu[o.recipe_id].ingredients if it.cook is not None
+        )
+        min_margin = min(o.deadline_tick - int(w2["serve_ticks"][o.order_id]) for o in final_orders)
+        batches = chunk_witness_batches(witness_actions)
+
+        rejection_counts: dict[str, int] = {}
+        for rej in rejections:
+            rejection_counts[rej["stage"]] = rejection_counts.get(rej["stage"], 0) + 1
+
+        validation: dict[str, Any] = {
+            "log_version": LOG_SCHEMA,
+            "protocol": PROTOCOL,
+            "config_version": CONFIG_VERSION,
+            "instance_id": inst.instance_id,
+            "instance_full_sha256": inst.full_sha256,
+            "certification": "LEVEL_LADDER_CERTIFIED",
+            "level": level,
+            "requested": {
+                "level": level,
+                "K": K,
+                "P": P,
+                "R": R,
+                "seed": seed,
+                "n_orders": n_orders,
+                "n_initial_visible": n_init,
+                "burn_window": burn_window,
+                "cook_time_range": [cook_min, cook_max],
+                "arrival_range": [arr_min, arr_max],
+                "deadline_slack": slack_frac,
+                "min_deadline_pad": min_pad,
+                "arrival_profile": "v4_level_ladder",
+                "allow_speculative_preparation": allow_speculative_preparation,
+            },
+            "accepted_candidate_id": cand_id,
+            "total_candidates_attempted": len(rejections) + 1,
+            "rejection_counts": rejection_counts,
+            "rejections_sample": rejections[:25],
+            "solver_environment": {"witness": "online_pipelined_witness", "ortools_version": ORTOOLS_VERSION},
+            "recipe_diagnostics": {rid: recipe_diagnostics(rec) for rid, rec in sorted(menu.items())},
+            "arrival_ticks": [o.arrival_tick for o in final_orders],
+            "diagnostics": {
+                "level": level,
+                "peaks_M_k": dict(peaks),
+                "capacities_m_k": dict(caps),
+                "C": C,
+                "R_requested": R,
+                "R_actual": round(r_actual, 6),
+                "cooked_items": cooked_cnt,
+                "total_slots": total_slots,
+                "cooked_per_slot": round(cooked_cnt / total_slots, 4) if total_slots else 0.0,
+                "util_lb": round(total_cook_time / (total_slots * horizon_tick), 4) if (total_slots and horizon_tick) else 0.0,
+                "burn_window": burn_window,
+                "cook_time_range": [cook_min, cook_max],
+                "deadline_slack": slack_frac,
+                "min_deadline_pad": min_pad,
+                "serve_ticks_online": {oid: int(t) for oid, t in sorted(serve_ticks.items())},
+                "deadlines": {o.order_id: o.deadline_tick for o in final_orders},
+                "error_tolerance_s": int(min_margin),
+                "horizon_tick": horizon_tick,
+                "witness_replay": rep,
+            },
+            "solver_runs": [],
+            "witness_batches": [[{"name": c.name, "arguments": dict(c.arguments)} for c in b] for b in batches],
+            "witness_actions": [{"name": c.name, "arguments": dict(c.arguments)} for c in witness_actions],
+            "witness_replay": rep,
+        }
+        return inst, validation
+
+    counts: dict[str, int] = {}
+    for r in rejections:
+        counts[r["stage"]] = counts.get(r["stage"], 0) + 1
+    raise UnsupportedConfiguration(
+        f"Failed to certify level {level} (seed={seed}) after {max_candidates} candidates: {counts}",
         rejections,
     )
 
