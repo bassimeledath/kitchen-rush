@@ -81,13 +81,33 @@ class TestV4LocalCLISmoke(unittest.TestCase):
             self.assertEqual(tcs[0]["function"]["name"], "wait")
             self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"seconds": 5})
             self.assertEqual((raw["usage"]["prompt_tokens"], raw["usage"]["completion_tokens"]), expected_tokens)
-            self.assertEqual(raw["usage"]["cost"], 0.0)
+            # Codex M3 / Opus M2: never fabricate provider cost=0.0
+            self.assertNotIn("cost", raw["usage"])
 
         self.assertIn("--tools", seen_cmds["claude"])
         self.assertIn("--json-schema", seen_cmds["claude"])
         self.assertIn("--output-schema", seen_cmds["codex"])
         self.assertIn("read-only", seen_cmds["codex"])
         self.assertIn("-o", seen_cmds["gemini"])
+        self.assertIn("--admin-policy", seen_cmds["gemini"])
+
+        # Opus M1 + M2: timeout/error translates to TimeoutError/OSError; missing usage stays None
+        def _empty_usage_runner(cmd: list[str], stdin_text: str, timeout: int, cwd: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"response": "{\\"tool_calls\\":[]}"}', stderr="")
+        cs_g = cli_smoke.parse_cli_model_spec("gemini:gemini-2.5-pro", bin_overrides={"gemini": "/fake/gemini"})
+        _, raw_none = cli_smoke.LocalCLITransport(cs_g, dry_run=False, runner_fn=_empty_usage_runner)(http_body, 30)
+        self.assertIsNone(raw_none["usage"]["prompt_tokens"])
+        self.assertIsNone(raw_none["usage"]["completion_tokens"])
+
+        def _timeout_runner(cmd: list[str], stdin_text: str, timeout: int, cwd: Path) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        with self.assertRaises(TimeoutError):
+            cli_smoke.LocalCLITransport(cs_g, dry_run=False, runner_fn=_timeout_runner)(http_body, 10)
+
+        def _nonzero_runner(cmd: list[str], stdin_text: str, timeout: int, cwd: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="cli boom")
+        with self.assertRaises(OSError):
+            cli_smoke.LocalCLITransport(cs_g, dry_run=False, runner_fn=_nonzero_runner)(http_body, 10)
 
     def test_end_to_end_dry_run_campaign_verifies_and_reports(self) -> None:
         inst, val = generate_kitchen(2, 0.4, 0.5, seed=41000, max_candidates=40, time_limit_s=5.0)
@@ -101,7 +121,15 @@ class TestV4LocalCLISmoke(unittest.TestCase):
                 cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("codex:gpt-6.2-sol:medium"), dry_run=True),
                 cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("gemini:gemini-2.5-pro"), dry_run=True),
             ]
-            manifest = create_campaign(cdir, campaign_id="smoke_cli", instances=[inst], adapters=adapters, campaign_cap_usd=0.0)
+            # Codex C4: dry-run adapters have distinct setup_key + execution_mode and cannot resume as live adapters
+            live_adapters = [
+                cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("claude:sonnet:medium"), dry_run=False),
+                cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("codex:gpt-6.2-sol:medium"), dry_run=False),
+                cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("gemini:gemini-2.5-pro"), dry_run=False),
+            ]
+            manifest = create_campaign(cdir, campaign_id="smoke_cli", instances=[inst], adapters=adapters, campaign_cap_usd=0.0, instances_root=inst_root)
+            with self.assertRaises(ValueError):
+                resume_campaign(cdir, instances_root=inst_root, adapters=live_adapters, verbose=False)
             resume_campaign(cdir, instances_root=inst_root, adapters=adapters, verbose=False)
             ver = verify_campaign(cdir, instances_root=inst_root)
             self.assertEqual(ver["counts"]["planned"], 3)
@@ -112,9 +140,9 @@ class TestV4LocalCLISmoke(unittest.TestCase):
             db = cdir / "index.sqlite"
             build_index([cdir], inst_root, db)
             md = format_markdown_report(summarize_from_db(db, planned_total=len(manifest["planned_episodes"])))
-            self.assertIn("cli:claude:sonnet:medium", md)
-            self.assertIn("cli:codex:gpt-6.2-sol:medium", md)
-            self.assertIn("cli:gemini:gemini-2.5-pro", md)
+            self.assertIn("cli-mock:claude:sonnet:medium", md)
+            self.assertIn("cli-mock:codex:gpt-6.2-sol:medium", md)
+            self.assertIn("cli-mock:gemini:gemini-2.5-pro", md)
 
 
 if __name__ == "__main__":

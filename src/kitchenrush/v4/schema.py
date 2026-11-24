@@ -442,6 +442,9 @@ class KitchenInstance:
     physics: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        # Codex C3 fix: normalize P and R to float before hashing so int 0/1 round-trips identically
+        object.__setattr__(self, "P", float(self.P))
+        object.__setattr__(self, "R", float(self.R))
         # M2 fix: only populate default physics when omitted (None); never heal missing/tampered physics from from_dict()
         if self.physics is None:
             object.__setattr__(

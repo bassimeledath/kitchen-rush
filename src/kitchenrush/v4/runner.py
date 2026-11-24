@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -23,6 +24,7 @@ from .adapters import (
     _reject_nan_constant,
 )
 from .env import KitchenEnv
+from .exact_solver import replay_verify_witness
 from .generator import load_instance
 from .record import EpisodeRecorder, compute_episode_file_sha256
 from .schema import (
@@ -33,10 +35,11 @@ from .schema import (
     PROTOCOL,
     STALL_TURNS,
     KitchenInstance,
+    ToolCall,
     canonical_json,
     semantic_sha256,
 )
-from .verify import verify_episode
+from .verify import validate_certified_instance, verify_episode
 
 
 class SpendLedger:
@@ -51,6 +54,7 @@ class SpendLedger:
         self._lock = threading.Lock()
         self.settled_usd: float = 0.0
         self.reservations: dict[str, float] = {}
+        self.reservation_req_ids: dict[str, str] = {}
         self.uncertain_usd: float = 0.0
         self._load()
 
@@ -91,9 +95,14 @@ class SpendLedger:
             last_valid_offset = offset
             ev = row.get("event")
             if ev == "reserve":
-                self.reservations[row["reservation_id"]] = float(row["amount_usd"])
+                rid = row["reservation_id"]
+                self.reservations[rid] = float(row["amount_usd"])
+                if isinstance(row.get("request_id"), str):
+                    self.reservation_req_ids[rid] = row["request_id"]
             elif ev == "settle":
-                amt = self.reservations.pop(row.get("reservation_id"), 0.0)
+                rid = row.get("reservation_id")
+                amt = self.reservations.pop(rid, 0.0)
+                self.reservation_req_ids.pop(rid, None)
                 if row.get("actual_usd") is not None:
                     self.settled_usd += float(row["actual_usd"])
                 else:
@@ -101,7 +110,9 @@ class SpendLedger:
                     retained = row.get("retained_uncertain_usd")
                     self.uncertain_usd += float(retained) if retained is not None else amt
             elif ev == "release":
-                amt = self.reservations.pop(row.get("reservation_id"), 0.0)
+                rid = row.get("reservation_id")
+                amt = self.reservations.pop(rid, 0.0)
+                self.reservation_req_ids.pop(rid, None)
                 if row.get("uncertain_billing"):
                     retained = row.get("retained_usd")
                     self.uncertain_usd += float(retained) if retained is not None else amt
@@ -127,6 +138,77 @@ class SpendLedger:
         with self._lock:
             return self._committed_usd_unlocked()
 
+    def can_spend(self, min_reserve_usd: float) -> bool:
+        """Return True iff the remaining campaign budget can fund at least min_reserve_usd (PR #4 H3)."""
+        with self._lock:
+            amt = max(0.0, float(min_reserve_usd))
+            return self._committed_usd_unlocked() + amt <= self.cap_usd + 1e-9
+
+    def reconcile_from_episodes(self, episodes_dir: Path) -> int:
+        """Reconcile any stranded reservations against durable episode JSONL records (Codex H1 fix)."""
+        with self._lock:
+            open_items = [(rid, self.reservation_req_ids.get(rid)) for rid in list(self.reservations.keys())]
+        if not open_items:
+            return 0
+        # Index durable intents & responses for episodes referenced by open reservations
+        intents: set[str] = set()
+        responses: dict[str, dict[str, Any]] = {}
+        readable_eps: set[str] = set()
+        if episodes_dir.exists():
+            needed_eps = {req_id.split(":t", 1)[0] for _, req_id in open_items if isinstance(req_id, str) and ":t" in req_id}
+            for ep_id in needed_eps:
+                ep_path = episodes_dir / f"{ep_id}.jsonl"
+                if not ep_path.exists():
+                    continue
+                try:
+                    raw = ep_path.read_text(encoding="utf-8", errors="strict")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                readable_eps.add(ep_id)
+                for line in raw.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    rt = rec.get("type")
+                    rq = rec.get("request_id")
+                    if rt == "request_intent" and isinstance(rq, str):
+                        intents.add(rq)
+                    elif rt == "model_response" and isinstance(rq, str):
+                        responses[rq] = rec
+
+        reconciled = 0
+        for res_id, req_id in open_items:
+            if not isinstance(req_id, str):
+                self.release(res_id, True, "reconciled reservation without request_id")
+                reconciled += 1
+                continue
+            ep_id = req_id.split(":t", 1)[0] if ":t" in req_id else ""
+            if req_id in responses:
+                mr = responses[req_id]
+                cost = mr.get("cost") if isinstance(mr.get("cost"), dict) else {}
+                csrc = cost.get("cost_source")
+                rep_usd = cost.get("reported_usd")
+                if csrc == "provider" and rep_usd is not None:
+                    self.settle(res_id, float(rep_usd), req_id)
+                elif csrc == "non_billed":
+                    self.release(res_id, False, f"reconciled non_billed {req_id}")
+                else:
+                    self.release(res_id, True, f"reconciled uncertain/missing {req_id}")
+                reconciled += 1
+            elif req_id in intents:
+                self.release(res_id, True, f"reconciled unresolved intent {req_id}")
+                reconciled += 1
+            elif ep_id in readable_eps or (episodes_dir.exists() and not (episodes_dir / f"{ep_id}.jsonl").exists()):
+                # Crash happened after reserve() but before request_intent was written -> never sent!
+                self.release(res_id, False, f"reconciled pre-intent orphan {req_id}")
+                reconciled += 1
+        return reconciled
+
     def reserve(self, amount_usd: float, request_id: str) -> tuple[bool, str | None, str]:
         with self._lock:
             raw_amt = float(amount_usd)
@@ -150,6 +232,7 @@ class SpendLedger:
                 "wall": round(time.time(), 6),
             })
             self.reservations[rid] = amt
+            self.reservation_req_ids[rid] = request_id
             return True, rid, "ok"
 
     def settle(self, reservation_id: str | None, actual_usd: float | None, request_id: str) -> None:
@@ -170,6 +253,7 @@ class SpendLedger:
             })
             if reservation_id:
                 self.reservations.pop(reservation_id, None)
+                self.reservation_req_ids.pop(reservation_id, None)
             if actual_val is not None:
                 self.settled_usd += actual_val
             else:
@@ -189,6 +273,7 @@ class SpendLedger:
             })
             if reservation_id:
                 self.reservations.pop(reservation_id, None)
+                self.reservation_req_ids.pop(reservation_id, None)
             if uncertain_billing:
                 self.uncertain_usd += amt
 
@@ -321,7 +406,7 @@ def create_campaign(
         },
     }
     pricing_path = campaign_dir / "pricing.json"
-    pricing_path.write_text(json.dumps(pricing, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _atomic_write_json(pricing_path, pricing)
 
     manifest = {
         "campaign_id": campaign_id,
@@ -394,6 +479,7 @@ def run_episode(
     empty_turns = 0
     truncated_turns = 0
     runner_error: str | None = None
+    context_overflow = False
 
     # M3 fix: validate API key availability before creating episode JSONL file
     if isinstance(adapter, OpenRouterToolAdapter):
@@ -481,7 +567,10 @@ def run_episode(
                     runner_error = f"cap_exceeded: {exc}"
                     break
                 except ProviderError as exc:
-                    runner_error = f"provider_error: {exc}"
+                    if exc.context_overflow:
+                        context_overflow = True
+                    else:
+                        runner_error = f"provider_error: {exc}"
                     if exc.uncertain_billing:
                         cost_complete = False
                         usage_complete = False
@@ -548,7 +637,11 @@ def run_episode(
         else:
             raise TypeError(f"Unsupported adapter class {type(adapter)}")
 
-        terminal = "runner_error" if runner_error is not None else (env.terminal_reason or "partial")
+        terminal = (
+            "context_overflow"
+            if context_overflow
+            else ("runner_error" if runner_error is not None else (env.terminal_reason or "partial"))
+        )
         usage_total = {
             "input_tokens": total_in if usage_complete else None,
             "output_tokens": total_out if usage_complete else None,
@@ -590,6 +683,10 @@ def run_episode(
         "burns": env.burn_count,
         "turns": env.turn_count,
         "actions": env.action_count,
+        "empty_turns": empty_turns,
+        "truncated_turns": truncated_turns,
+        "output_tokens": total_out if usage_complete else None,
+        "reported_usd": round(total_reported_usd, 6) if (adapter.adapter_type == "llm" and cost_complete) else None,
         "runner_error": runner_error,
         "file_sha256": compute_episode_file_sha256(episode_path),
     }
@@ -628,12 +725,22 @@ def resume_campaign(
     instances_root: Path,
     adapters: list[AgentAdapter],
     verbose: bool = True,
+    workers: int = 1,
 ) -> dict[str, Any]:
-    """Resume safely pending work declared in immutable manifest.json without overwriting existing files (H2 & H4 fixes)."""
+    """Resume safely pending work declared in immutable manifest.json without overwriting existing files."""
     manifest_path = campaign_dir / "manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"Campaign manifest not found: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    # Codex H3 fix: validate pricing.json matches manifest.pricing_sha256 before spending
+    expected_pricing_sha = manifest.get("pricing_sha256")
+    if expected_pricing_sha is not None:
+        pricing_path = campaign_dir / "pricing.json"
+        if not pricing_path.exists():
+            raise FileNotFoundError(f"Campaign pricing.json missing (expected digest {expected_pricing_sha})")
+        if semantic_sha256(json.loads(pricing_path.read_text(encoding="utf-8"))) != expected_pricing_sha:
+            raise ValueError("Campaign pricing.json digest mismatch with manifest pricing_sha256")
+
     by_name = {a.name: a for a in adapters}
     for m_name, m_meta in manifest.get("model_setups", {}).items():
         if m_name not in by_name:
@@ -641,24 +748,28 @@ def resume_campaign(
         if dict(by_name[m_name].metadata) != m_meta:
             raise ValueError(f"Adapter metadata mismatch for manifest model_setup {m_name!r}")
 
+    eff_workers = max(1, int(workers))
     with _campaign_lock(campaign_dir):
-        ledger = SpendLedger(campaign_dir / "spend.jsonl", float(manifest.get("campaign_cap_usd", 12.0)))
-        runs_jsonl = campaign_dir / "runs.jsonl"
         ep_dir = campaign_dir / "episodes"
         ver_dir = campaign_dir / "verification"
         ver_dir.mkdir(parents=True, exist_ok=True)
+        runs_jsonl = campaign_dir / "runs.jsonl"
+
+        ledger = SpendLedger(campaign_dir / "spend.jsonl", float(manifest.get("campaign_cap_usd", 12.0)))
+        # Codex H1 fix: reconcile any stranded reservations from prior crashes before admitting new work
+        reservations_reconciled = ledger.reconcile_from_episodes(ep_dir)
+
         witness_cache: dict[tuple[str, str], tuple[bool, str | None]] = {}
         done_events, verified_events = _load_existing_run_events(runs_jsonl)
+        io_lock = threading.Lock()
+        counts = {"executed": 0, "skipped": 0, "incomplete": 0, "reconciled": 0, "skipped_cap": 0, "input_errors": 0}
+        pending_entries: list[dict[str, Any]] = []
 
-        executed = 0
-        skipped = 0
-        incomplete = 0
-        reconciled = 0
+        # Phase 1: Reconcile existing episode files locally (zero API calls, H4 fix)
         for entry in manifest["planned_episodes"]:
             ep_id = entry["episode_id"]
             ep_path = ep_dir / f"{ep_id}.jsonl"
             if ep_path.exists():
-                # Never overwrite existing episode files; reconcile verification & runs.jsonl locally (H4 fix)
                 ver = verify_episode(
                     ep_path,
                     instances_root=instances_root,
@@ -678,7 +789,7 @@ def resume_campaign(
                         need_ver_write = True
                 if need_ver_write:
                     _atomic_write_json(ver_path, ver)
-                    reconciled += 1
+                    counts["reconciled"] += 1
                 if ver.get("complete"):
                     if (ep_id, ep_sha) not in done_events:
                         _append_run_ledger(
@@ -705,17 +816,67 @@ def resume_campaign(
                             },
                         )
                         verified_events.add((ep_id, ep_sha))
-                    skipped += 1
+                    counts["skipped"] += 1
                 else:
-                    incomplete += 1
-                continue
+                    counts["incomplete"] += 1
+            else:
+                pending_entries.append(entry)
 
-            inst, _ = load_instance(instances_root / entry["instance_id"])
-            if inst.full_sha256 != entry["instance_full_sha256"]:
-                raise ValueError(f"Instance hash mismatch for {entry['instance_id']} vs manifest")
-
+        # Phase 2: Execute pending episodes (with Codex H2 pre-validation, PR#4 H3 cap pre-check, PR#4 H2 workers)
+        def _run_one(entry: dict[str, Any]) -> None:
+            ep_id = entry["episode_id"]
+            ep_path = ep_dir / f"{ep_id}.jsonl"
             adapter = by_name[entry["model_setup_id"]]
-            _append_run_ledger(runs_jsonl, {"event": "started", "episode_id": ep_id, "attempt": entry["attempt"]})
+
+            # Codex H2 fix: load & validate kitchen + sidecar + cached witness BEFORE spending!
+            try:
+                inst, sidecar = load_instance(instances_root / entry["instance_id"])
+                if inst.full_sha256 != entry["instance_full_sha256"]:
+                    raise ValueError(f"Instance hash mismatch for {entry['instance_id']} vs manifest")
+                if entry.get("primary") is True:
+                    if sidecar is None:
+                        raise ValueError(f"Missing validation.json sidecar for primary instance {entry['instance_id']}")
+                    if entry.get("validation_sha256") is not None and semantic_sha256(sidecar) != entry["validation_sha256"]:
+                        raise ValueError(f"Validation sidecar digest mismatch for {entry['instance_id']}")
+                    c_errs = validate_certified_instance(inst, sidecar)
+                    if c_errs:
+                        raise ValueError(f"Certified instance validation failed: {c_errs[0]}")
+                    w_key = (inst.full_sha256, str(instances_root))
+                    with io_lock:
+                        cached_w = witness_cache.get(w_key)
+                    if cached_w is None:
+                        w_acts = [ToolCall(a["name"], dict(a["arguments"])) for a in sidecar.get("witness_actions", [])]
+                        w_rep = replay_verify_witness(inst, w_acts)
+                        cached_w = (bool(w_rep["ok"]), w_rep.get("reason"))
+                        with io_lock:
+                            witness_cache[w_key] = cached_w
+                    if not cached_w[0]:
+                        raise ValueError(f"Archived witness failed replay: {cached_w[1]}")
+            except Exception as exc:
+                with io_lock:
+                    _append_run_ledger(
+                        runs_jsonl,
+                        {"event": "input_error", "episode_id": ep_id, "error": f"{type(exc).__name__}: {exc}"},
+                    )
+                    counts["input_errors"] += 1
+                    if verbose:
+                        print(f"  {ep_id}: INPUT_ERROR ({type(exc).__name__}: {exc})", flush=True)
+                return
+
+            # PR #4 H3 fix: check campaign budget BEFORE creating episode file so cap hit never wedges r0!
+            if isinstance(adapter, OpenRouterToolAdapter) and ledger.cap_usd > 0.0:
+                if not ledger.can_spend(adapter.min_turn_reserve_usd()):
+                    with io_lock:
+                        counts["skipped_cap"] += 1
+                        if verbose:
+                            print(
+                                f"  [CAP_HIT SKIP] {ep_id}: committed=${ledger.committed_usd:.4f} / cap=${ledger.cap_usd:.4f}",
+                                flush=True,
+                            )
+                    return
+
+            with io_lock:
+                _append_run_ledger(runs_jsonl, {"event": "started", "episode_id": ep_id, "attempt": entry["attempt"]})
             limits = manifest.get("harness_limits") or {}
             try:
                 res = run_episode(
@@ -734,60 +895,81 @@ def resume_campaign(
                     pricing_ref=manifest.get("pricing_sha256"),
                 )
             except Exception as exc:
-                _append_run_ledger(
-                    runs_jsonl,
-                    {
-                        "event": "crashed",
-                        "episode_id": ep_id,
-                        "terminal": "runner_error",
-                        "file_sha256": compute_episode_file_sha256(ep_path) if ep_path.exists() else None,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    },
-                )
-                executed += 1
-                if verbose:
-                    print(f"  {ep_id}: CRASHED ({type(exc).__name__}: {exc})", flush=True)
-                continue
-            _append_run_ledger(
-                runs_jsonl,
-                {
-                    "event": "finished" if res["runner_error"] is None else "crashed",
-                    "episode_id": ep_id,
-                    "terminal": res["terminal"],
-                    "file_sha256": res["file_sha256"],
-                    "error": res["runner_error"],
-                },
-            )
+                with io_lock:
+                    _append_run_ledger(
+                        runs_jsonl,
+                        {
+                            "event": "crashed",
+                            "episode_id": ep_id,
+                            "terminal": "runner_error",
+                            "file_sha256": compute_episode_file_sha256(ep_path) if ep_path.exists() else None,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
+                    )
+                    counts["executed"] += 1
+                    if verbose:
+                        print(f"  {ep_id}: CRASHED ({type(exc).__name__}: {exc})", flush=True)
+                return
+
+            with io_lock:
+                w_snap = dict(witness_cache)
             ver = verify_episode(
                 ep_path,
                 instances_root=instances_root,
                 manifest=manifest,
-                witness_cache=witness_cache,
+                witness_cache=w_snap,
                 expected_episode_id=ep_id,
             )
             _atomic_write_json(ver_dir / f"{ep_id}.json", ver)
-            _append_run_ledger(
-                runs_jsonl,
-                {
-                    "event": "verified" if ver["verified"] else "verification_failed",
-                    "episode_id": ep_id,
-                    "file_sha256": res["file_sha256"],
-                    "scorable": ver["scorable"],
-                    "errors": ver["errors"][:5],
-                },
-            )
-            executed += 1
-            if verbose:
-                print(
-                    f"  {ep_id}: term={res['terminal']:14s} served={res['served']}/{res['requested']} "
-                    f"inv={res['invalids']} burn={res['burns']} acts={res['actions']:2d} verified={ver['verified']}",
-                    flush=True,
+            with io_lock:
+                witness_cache.update(w_snap)
+                _append_run_ledger(
+                    runs_jsonl,
+                    {
+                        "event": "finished" if res["runner_error"] is None else "crashed",
+                        "episode_id": ep_id,
+                        "terminal": res["terminal"],
+                        "file_sha256": res["file_sha256"],
+                        "error": res["runner_error"],
+                    },
                 )
+                _append_run_ledger(
+                    runs_jsonl,
+                    {
+                        "event": "verified" if ver["verified"] else "verification_failed",
+                        "episode_id": ep_id,
+                        "file_sha256": res["file_sha256"],
+                        "scorable": ver["scorable"],
+                        "errors": ver["errors"][:5],
+                    },
+                )
+                counts["executed"] += 1
+                if verbose:
+                    usd_s = f" usd=${res['reported_usd']:.4f}" if res.get("reported_usd") is not None else ""
+                    out_s = f" out={res['output_tokens']}" if res.get("output_tokens") is not None else ""
+                    print(
+                        f"  {ep_id}: term={res['terminal']:14s} served={res['served']}/{res['requested']} "
+                        f"inv={res['invalids']} burn={res['burns']} acts={res['actions']:2d} "
+                        f"emp={res.get('empty_turns', 0)} trn={res.get('truncated_turns', 0)}{out_s}{usd_s} verified={ver['verified']}",
+                        flush=True,
+                    )
+
+        # Policy adapters carry mutable state per episode; keep parallel workers for stateless LLM adapters only
+        has_policy_pending = any(isinstance(by_name[e["model_setup_id"]], PolicyAdapter) for e in pending_entries)
+        if eff_workers > 1 and not has_policy_pending and len(pending_entries) > 1:
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                list(pool.map(_run_one, pending_entries))
+        else:
+            for entry in pending_entries:
+                _run_one(entry)
 
     return {
         "campaign_id": manifest["campaign_id"],
-        "executed": executed,
-        "already_present": skipped,
-        "incomplete": incomplete,
-        "reconciled": reconciled,
+        "executed": counts["executed"],
+        "already_present": counts["skipped"],
+        "incomplete": counts["incomplete"],
+        "reconciled": counts["reconciled"],
+        "skipped_cap": counts["skipped_cap"],
+        "input_errors": counts["input_errors"],
+        "reservations_reconciled": reservations_reconciled,
     }

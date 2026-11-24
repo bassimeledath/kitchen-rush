@@ -176,9 +176,26 @@ def solve_parallel_cpsat(
                 for a, (_, node_idx) in enumerate(occs):
                     for b in range(k):
                         model.Add(start[node_idx] >= arrs[b]).OnlyEnforceIf(z[a][b])
+        # Codex C1 fix: group plate nodes by recipe_id and apply arrival-time bijection in fungible mode
+        by_plate_rid: dict[str, list[tuple[int, int]]] = {}
         for oi, o in enumerate(orders):
-            model.Add(start[ord_n[oi]["plate"]] >= o.arrival_tick)
+            by_plate_rid.setdefault(o.recipe_id, []).append((oi, ord_n[oi]["plate"]))
             model.Add(start[ord_n[oi]["serve"]] >= o.arrival_tick)
+        for rid_name, occs in by_plate_rid.items():
+            arrs = sorted(orders[oi].arrival_tick for oi, _ in occs)
+            if len(occs) == 1 or len(set(arrs)) == 1:
+                for (_, node_idx), av in zip(occs, arrs):
+                    model.Add(start[node_idx] >= av)
+            else:
+                k = len(occs)
+                zp = [[model.NewBoolVar(f"fp_{rid_name}_{a}_{b}") for b in range(k)] for a in range(k)]
+                for a in range(k):
+                    model.AddExactlyOne(zp[a])
+                for b in range(k):
+                    model.AddExactlyOne(zp[a][b] for a in range(k))
+                for a, (_, node_idx) in enumerate(occs):
+                    for b in range(k):
+                        model.Add(start[node_idx] >= arrs[b]).OnlyEnforceIf(zp[a][b])
 
     cook_ivs: dict[str, list[Any]] = {app: [] for app in APPLIANCES}
     hand_ivs: list[tuple[int, Any, bool]] = []
@@ -265,8 +282,9 @@ def solve_parallel_cpsat(
 
     eff_workers = 1 if len(orders) == 1 else max(1, int(num_workers))
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = time_limit_s
+    # Opus L7 fix: keep deterministic time budget primary and generous wall-clock safety cap for slower CPUs
     solver.parameters.max_deterministic_time = time_limit_s
+    solver.parameters.max_time_in_seconds = max(60.0, 5.0 * time_limit_s)
     solver.parameters.num_search_workers = eff_workers
     if eff_workers > 1:
         solver.parameters.interleave_search = True
@@ -383,20 +401,8 @@ def solve_strict_serial(
 
 
 def chunk_witness_batches(actions: tuple[ToolCall, ...] | list[ToolCall]) -> list[list[ToolCall]]:
-    """Group witness actions into legal batches of <= MAX_BATCH_CALLS, breaking before waits for clean interrupts."""
-    batches: list[list[ToolCall]] = []
-    cur: list[ToolCall] = []
-    for call in actions:
-        if len(cur) >= MAX_BATCH_CALLS:
-            batches.append(cur)
-            cur = []
-        cur.append(call)
-        if call.name == "wait":
-            batches.append(cur)
-            cur = []
-    if cur:
-        batches.append(cur)
-    return batches
+    """Return singleton witness batches matching exact certification replay (Codex M1 fix: zero mid-batch arrival drops)."""
+    return [[call] for call in actions]
 
 
 def replay_verify_witness(

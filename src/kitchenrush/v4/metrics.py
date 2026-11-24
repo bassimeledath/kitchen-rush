@@ -61,7 +61,12 @@ def compute_cell_metrics(episodes: list[dict[str, Any]]) -> dict[str, Any]:
     missing_usage = n - len(usage_ok)
     usage_cleared_orders = sum(int(e["n_orders"]) for e in usage_ok if e.get("terminal") == "full_clear")
     out_tok_sum = sum(int(e["output_tokens"]) for e in usage_ok)
+    in_tok_sum = sum(int(e.get("input_tokens") or 0) for e in usage_ok)
+    cache_read_sum = sum(int(e.get("cache_read_tokens") or 0) for e in usage_ok)
+    cache_hit_rate = (cache_read_sum / in_tok_sum) if in_tok_sum > 0 else None
     out_tok_per_cleared = (out_tok_sum / usage_cleared_orders) if usage_cleared_orders > 0 else None
+    total_turns = sum(int(e.get("turns") or 0) for e in scorable)
+    avg_batch_size = (total_actions / total_turns) if total_turns > 0 else None
 
     # Cost efficiency (aligned with index.py: require cost_complete AND non-null reported_usd)
     cost_ok = [e for e in scorable if e.get("cost_complete") and e.get("reported_usd") is not None]
@@ -82,6 +87,12 @@ def compute_cell_metrics(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         "requested": requested,
         "order_completion": served / requested if requested else None,
         "out_tok_per_cleared_order": out_tok_per_cleared,
+        "cache_hit_rate": cache_hit_rate,
+        "avg_batch_size": avg_batch_size,
+        "total_turns": total_turns,
+        "total_actions": total_actions,
+        "total_invalids": total_invalids,
+        "total_burns": total_burns,
         "usage_complete_episodes": len(usage_ok),
         "missing_usage_episodes": missing_usage,
         "partial_usage": bool(missing_usage > 0 and usage_ok),
@@ -132,29 +143,56 @@ def paired_bootstrap_delta(
 
     ma = compute_cell_metrics([p[0] for p in pairs])
     mb = compute_cell_metrics([p[1] for p in pairs])
-    point_clear = (ma["clear_rate"] - mb["clear_rate"]) if (ma["clear_rate"] is not None and mb["clear_rate"] is not None) else None
-    point_comp = (ma["order_completion"] - mb["order_completion"]) if (ma["order_completion"] is not None and mb["order_completion"] is not None) else None
+    def _diff(ka: Any, kb: Any) -> float | None:
+        return (ka - kb) if (ka is not None and kb is not None) else None
+
+    point_clear = _diff(ma["clear_rate"], mb["clear_rate"])
+    point_comp = _diff(ma["order_completion"], mb["order_completion"])
+    point_usd_clr = _diff(ma["usd_per_cleared_order"], mb["usd_per_cleared_order"])
+    point_tok_clr = _diff(ma["out_tok_per_cleared_order"], mb["out_tok_per_cleared_order"])
+    point_usd_srv = _diff(ma["usd_per_served_order"], mb["usd_per_served_order"])
 
     rng = random.Random(seed)
     clear_deltas: list[float] = []
     comp_deltas: list[float] = []
+    usd_clr_deltas: list[float] = []
+    tok_clr_deltas: list[float] = []
+    usd_srv_deltas: list[float] = []
     for _ in range(reps):
         sample = rng.choices(pairs, k=len(pairs))
         sa = compute_cell_metrics([p[0] for p in sample])
         sb = compute_cell_metrics([p[1] for p in sample])
-        if sa["clear_rate"] is not None and sb["clear_rate"] is not None:
-            clear_deltas.append(sa["clear_rate"] - sb["clear_rate"])
-        if sa["order_completion"] is not None and sb["order_completion"] is not None:
-            comp_deltas.append(sa["order_completion"] - sb["order_completion"])
+        if (d := _diff(sa["clear_rate"], sb["clear_rate"])) is not None:
+            clear_deltas.append(d)
+        if (d := _diff(sa["order_completion"], sb["order_completion"])) is not None:
+            comp_deltas.append(d)
+        if (d := _diff(sa["usd_per_cleared_order"], sb["usd_per_cleared_order"])) is not None:
+            usd_clr_deltas.append(d)
+        if (d := _diff(sa["out_tok_per_cleared_order"], sb["out_tok_per_cleared_order"])) is not None:
+            tok_clr_deltas.append(d)
+        if (d := _diff(sa["usd_per_served_order"], sb["usd_per_served_order"])) is not None:
+            usd_srv_deltas.append(d)
 
     return {
         "paired_instances": len(pairs),
         "a_cleared_more": sum(1 for a, b in pairs if (a["terminal"] == "full_clear") and (b["terminal"] != "full_clear")),
         "b_cleared_more": sum(1 for a, b in pairs if (b["terminal"] == "full_clear") and (a["terminal"] != "full_clear")),
-        "point_delta": {"clear_rate": point_clear, "order_completion": point_comp},
+        "a_served_more": sum(1 for a, b in pairs if int(a["served_orders"]) > int(b["served_orders"])),
+        "b_served_more": sum(1 for a, b in pairs if int(b["served_orders"]) > int(a["served_orders"])),
+        "ties": sum(1 for a, b in pairs if int(a["served_orders"]) == int(b["served_orders"])),
+        "point_delta": {
+            "clear_rate": point_clear,
+            "order_completion": point_comp,
+            "usd_per_cleared_order": point_usd_clr,
+            "out_tok_per_cleared_order": point_tok_clr,
+            "usd_per_served_order": point_usd_srv,
+        },
         "ci95": {
             "clear_rate": [_percentile(clear_deltas, 0.025), _percentile(clear_deltas, 0.975)] if clear_deltas else None,
             "order_completion": [_percentile(comp_deltas, 0.025), _percentile(comp_deltas, 0.975)] if comp_deltas else None,
+            "usd_per_cleared_order": [_percentile(usd_clr_deltas, 0.025), _percentile(usd_clr_deltas, 0.975)] if usd_clr_deltas else None,
+            "out_tok_per_cleared_order": [_percentile(tok_clr_deltas, 0.025), _percentile(tok_clr_deltas, 0.975)] if tok_clr_deltas else None,
+            "usd_per_served_order": [_percentile(usd_srv_deltas, 0.025), _percentile(usd_srv_deltas, 0.975)] if usd_srv_deltas else None,
         },
     }
 
@@ -167,6 +205,14 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
         rc_rows = conn.execute(
             "SELECT episode_id, reason_code, COUNT(*) AS cnt FROM actions WHERE reason_code IS NOT NULL GROUP BY episode_id, reason_code"
         ).fetchall()
+        has_planned_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='planned_episodes'"
+        ).fetchone() is not None
+        planned_primary_ids: set[str] | None = None
+        if has_planned_tbl:
+            p_rows = conn.execute("SELECT episode_id FROM planned_episodes WHERE primary_flag = 1").fetchall()
+            if p_rows:
+                planned_primary_ids = {str(r["episode_id"]) for r in p_rows}
     finally:
         conn.close()
 
@@ -185,12 +231,13 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
         by_cell[(e["model_setup"], digest, int(e["K"]), float(e["P"]), float(e["R"]), spec_flag)].append(e)
 
     cells = []
+    cap_alerts: list[str] = []
     for (model, digest, K, P, R, spec_flag), eps in sorted(
         by_cell.items(), key=lambda kv: (kv[0][5], kv[0][2], kv[0][3], kv[0][4], kv[0][0], kv[0][1])
     ):
         m = compute_cell_metrics(eps)
         label = f"{model} [{digest[:8]}]" if (len(digests_by_setup[model]) > 1 and digest) else model
-        cells.append({
+        cell_obj = {
             "model_setup": label,
             "model_setup_raw": model,
             "model_meta_sha256": digest,
@@ -199,10 +246,31 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
             "R": R,
             "allow_speculative_preparation": bool(spec_flag),
             **m,
-        })
+        }
+        cells.append(cell_obj)
+        if m.get("scorable", 0) > 0:
+            if m.get("empty_turns", 0) > 0 or m.get("truncated_turns", 0) > 0:
+                cap_alerts.append(
+                    f"{label} ({K},{P:.2f},{R:.2f}): empty_turns={m['empty_turns']}, truncated_turns={m['truncated_turns']}"
+                )
+            if m.get("adapter_type") == "llm" and m.get("missing_cost_episodes", 0) > 0:
+                cap_alerts.append(
+                    f"{label} ({K},{P:.2f},{R:.2f}): missing_cost_episodes={m['missing_cost_episodes']}"
+                )
 
-    primary_attempted = sum(1 for e in ep_rows if e.get("precommitted_primary", 1))
-    eff_planned = planned_total if planned_total is not None else primary_attempted
+    ep_ids = {str(e["episode_id"]) for e in ep_rows}
+    if planned_total is not None:
+        eff_planned = planned_total
+        primary_attempted = sum(1 for e in ep_rows if e.get("precommitted_primary", 0))
+        missing = max(0, eff_planned - primary_attempted)
+    elif planned_primary_ids is not None:
+        eff_planned = len(planned_primary_ids)
+        missing = len(planned_primary_ids - ep_ids)
+    else:
+        primary_attempted = sum(1 for e in ep_rows if e.get("precommitted_primary", 0))
+        eff_planned = primary_attempted
+        missing = 0
+
     counts = {
         "planned": eff_planned,
         "attempted": len(ep_rows),
@@ -210,9 +278,9 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
         "verified": sum(1 for e in ep_rows if e["verified"]),
         "scorable": sum(1 for e in ep_rows if e["scorable"]),
         "excluded": sum(1 for e in ep_rows if not e["scorable"]),
-        "missing": max(0, eff_planned - primary_attempted),
+        "missing": missing,
     }
-    return {"counts": counts, "cells": cells}
+    return {"counts": counts, "cells": cells, "cap_alerts": cap_alerts}
 
 
 def format_markdown_report(summary: dict[str, Any]) -> str:
@@ -221,14 +289,14 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         f"**Coverage:** planned={c['planned']} | attempted={c['attempted']} | complete={c['complete']} | "
         f"verified={c['verified']} | scorable={c['scorable']} | excluded={c['excluded']} | missing={c['missing']}",
         "",
-        "| (K, P, R) | Model / Policy | Clears (95% Wilson) | Ord Comp | Out Tok / Clr | USD / Clr | Rel / 100 | Miss Cost |",
-        "| :---: | :--- | :---: | ---: | ---: | ---: | ---: | :-: |",
+        "| (K, P, R) | Model / Policy | Clears (95% Wilson) | Ord Comp | Out Tok / Clr | USD / Clr | USD / Srv | Spend | Cache % | Avg Batch | Rel / 100 | Emp/Trn | Miss Cost |",
+        "| :---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :-: |",
     ]
     for cell in summary["cells"]:
         kpr = f"({cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})" + (" [spec]" if cell.get("allow_speculative_preparation") else "")
         n = cell["scorable"]
         if n == 0:
-            lines.append(f"| {kpr} | `{cell['model_setup']}` | 0/0 | — | — | — | — | — |")
+            lines.append(f"| {kpr} | `{cell['model_setup']}` | 0/0 | — | — | — | — | — | — | — | — | — | — |")
             continue
         ci = cell.get("clear_rate_ci95")
         ci_s = f"[{100*ci[0]:.0f}%, {100*ci[1]:.0f}%]" if ci else "—"
@@ -240,17 +308,32 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         if is_policy:
             tok_s = "n/a"
             usd_s = "n/a"
-        elif cell["clears"] == 0:
-            tok_s = "no clear"
-            usd_s = "no clear"
+            srv_s = "n/a"
+            spend_s = "n/a"
+            cache_s = "n/a"
         else:
             tok_star = "*" if cell.get("partial_usage") else ""
             usd_star = "*" if cell.get("partial_cost") else ""
-            tok_s = f"{cell['out_tok_per_cleared_order']:,.0f}{tok_star}" if cell["out_tok_per_cleared_order"] is not None else "missing usage"
-            usd_s = f"${cell['usd_per_cleared_order']:.4f}{usd_star}" if cell["usd_per_cleared_order"] is not None else "missing cost"
+            if cell["clears"] == 0:
+                tok_s = "no clear"
+                usd_s = "no clear"
+            else:
+                tok_s = f"{cell['out_tok_per_cleared_order']:,.0f}{tok_star}" if cell["out_tok_per_cleared_order"] is not None else "missing usage"
+                usd_s = f"${cell['usd_per_cleared_order']:.4f}{usd_star}" if cell["usd_per_cleared_order"] is not None else "missing cost"
+            srv_s = f"${cell['usd_per_served_order']:.4f}{usd_star}" if cell.get("usd_per_served_order") is not None else "—"
+            spend_s = f"${cell['total_reported_usd']:.4f}{usd_star}" if cell.get("total_reported_usd") is not None else "—"
+            cache_s = f"{100 * cell['cache_hit_rate']:.0f}%" if cell.get("cache_hit_rate") is not None else "—"
 
+        batch_s = f"{cell['avg_batch_size']:.2f}" if cell.get("avg_batch_size") is not None else "—"
         rel_val = cell.get("combined_reliability_per_100")
         rel_s = f"{rel_val:.1f}" if rel_val is not None else "—"
+        emp_trn_s = f"{int(cell.get('empty_turns') or 0)}/{int(cell.get('truncated_turns') or 0)}"
         miss_s = "—" if is_policy else str(cell["missing_cost_episodes"])
-        lines.append(f"| {kpr} | `{cell['model_setup']}` | {clr_s} | {comp_s} | {tok_s} | {usd_s} | {rel_s} | {miss_s} |")
+        lines.append(
+            f"| {kpr} | `{cell['model_setup']}` | {clr_s} | {comp_s} | {tok_s} | {usd_s} | {srv_s} | {spend_s} | {cache_s} | {batch_s} | {rel_s} | {emp_trn_s} | {miss_s} |"
+        )
+    alerts = summary.get("cap_alerts") or []
+    if alerts:
+        lines.append("")
+        lines.append("**Cap & Reliability Alerts:** " + "; ".join(alerts))
     return "\n".join(lines)

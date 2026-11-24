@@ -113,15 +113,20 @@ def build_v4_replay_from_jsonl(episode_jsonl_path: Path) -> dict[str, Any]:
     if final is not None:
         if (
             final.get("tick") != env.tick
+            or final.get("state_at_tick_sha256") != env.state_hash()
             or final.get("served") != env.served_count
+            or final.get("requested") != len(instance.orders)
             or final.get("turns") != env.turn_count
             or final.get("tool_calls") != env.action_count
+            or final.get("invalids") != env.invalid_count
+            or final.get("burns") != env.burn_count
+            or (final.get("reason_counts") or {}) != env.reason_counts
             or final.get("full_clear") != env.full_clear
         ):
-            raise ValueError("Replay final record counters contradict replayed engine state")
+            raise ValueError("Replay final record counters/hash contradict replayed engine state")
         if env.terminated and final.get("terminal") != env.terminal_reason:
             raise ValueError(f"Replay final terminal={final.get('terminal')!r} != replayed {env.terminal_reason!r}")
-        if not env.terminated and final.get("terminal") != "runner_error":
+        if not env.terminated and final.get("terminal") not in ("runner_error", "context_overflow"):
             raise ValueError(f"Replay final terminal={final.get('terminal')!r} invalid for non-terminated episode")
 
     return {

@@ -16,7 +16,17 @@ DROP TABLE IF EXISTS actions;
 DROP TABLE IF EXISTS calls;
 DROP TABLE IF EXISTS orders;
 DROP TABLE IF EXISTS episodes;
+DROP TABLE IF EXISTS planned_episodes;
 DROP TABLE IF EXISTS instance_features;
+
+CREATE TABLE planned_episodes (
+    campaign_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    model_setup TEXT NOT NULL,
+    primary_flag INTEGER NOT NULL,
+    PRIMARY KEY (campaign_id, episode_id)
+);
 
 CREATE TABLE instance_features (
     instance_id TEXT PRIMARY KEY,
@@ -78,7 +88,9 @@ CREATE TABLE episodes (
     path TEXT NOT NULL,
     source_hash TEXT,
     horizon_tick INTEGER NOT NULL,
-    game_time_ticks INTEGER NOT NULL
+    game_time_ticks INTEGER NOT NULL,
+    wall_s REAL,
+    unresolved_reservations_usd REAL
 );
 
 CREATE TABLE orders (
@@ -231,6 +243,20 @@ def build_index(
             seen_cdirs.add(resolved_cdir)
             manifest_path = cdir / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
+            if isinstance(manifest, dict):
+                cid = str(manifest.get("campaign_id") or cdir.name)
+                for pe in manifest.get("planned_episodes", []):
+                    if isinstance(pe, dict) and isinstance(pe.get("episode_id"), str):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO planned_episodes VALUES (?,?,?,?,?)",
+                            (
+                                cid,
+                                pe["episode_id"],
+                                str(pe.get("instance_id") or ""),
+                                str(pe.get("model_setup_id") or ""),
+                                1 if pe.get("primary") is True else 0,
+                            ),
+                        )
             ep_dir = cdir / "episodes"
             if not ep_dir.exists():
                 continue
@@ -361,10 +387,18 @@ def build_index(
                     cost_tot = (final or {}).get("cost_total") or {}
 
                     model_meta_sha = semantic_sha256(meta.get("model_meta") if isinstance(meta.get("model_meta"), dict) else {})
+                    st_wall = meta.get("started_wall")
+                    fn_wall = final.get("finished_wall") if final is not None else None
+                    wall_s = (
+                        round(float(fn_wall) - float(st_wall), 4)
+                        if (isinstance(st_wall, (int, float)) and isinstance(fn_wall, (int, float)))
+                        else None
+                    )
+                    unres_usd = final.get("unresolved_reservations_usd") if final is not None else None
                     conn.execute(
                         """
                         INSERT INTO episodes VALUES (
-                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                         )
                         """,
                         (
@@ -408,6 +442,8 @@ def build_index(
                             meta.get("source_hash"),
                             int(kitchen["horizon_tick"]),
                             int(final["tick"]) if final is not None else obs_last_tick,
+                            wall_s,
+                            float(unres_usd) if isinstance(unres_usd, (int, float)) else None,
                         ),
                     )
 

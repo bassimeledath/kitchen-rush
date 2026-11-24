@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
+import os
+import statistics
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from .adapters import (
     MAX_PRE_SEND_RETRIES,
     _classify_error,
+    _is_context_overflow_error,
     _parse_assistant_message,
     _reject_nan_constant,
     _reject_nonfinite_float,
@@ -17,6 +23,7 @@ from .adapters import (
     build_followup_delta,
     build_initial_delta,
 )
+from .calibrate import compute_abundant_peaks
 from .env import KitchenEnv, apply_changes_to_flat_state
 from .exact_solver import replay_verify_witness
 from .generator import load_instance
@@ -24,11 +31,21 @@ from .heuristics import OfflineWitnessPolicy, ReferencePolicy, make_online_polic
 from .recipes import UnsupportedK, recipe_diagnostics, recipe_targets
 from .record import build_logical_request_payload, build_wire_http_body
 from .schema import (
+    A_MAX,
+    A_MIN,
     ALL_INGREDIENTS,
     APPLIANCES,
     ARRIVAL_MAX_TICKS,
     ARRIVAL_MIN_TICKS,
+    BINDING_MIN_TICKS,
+    BURN_WINDOW_TICKS,
+    CHEF_BUSY_MAX,
+    CHOPPABLE_ONLY,
     CONFIG_VERSION,
+    COOK_MAX_TICKS,
+    COOK_MIN_TICKS,
+    COOKABLE_APPLIANCE,
+    DELTA_ONLINE_TICKS,
     LOG_SCHEMA,
     MAX_ACTIONS,
     MAX_BATCH_CALLS,
@@ -36,7 +53,10 @@ from .schema import (
     N_INITIAL_VISIBLE,
     N_MENU_RECIPES,
     N_ORDERS_DEFAULT,
+    PAD_GAP_MED_L_FRAC,
+    PAD_GAP_MIN_TICKS,
     PROTOCOL,
+    R_TOLERANCE,
     REASON_CODE_VERSION,
     STALL_TURNS,
     TOOL_SCHEMAS_SHA256,
@@ -49,7 +69,15 @@ from .schema import (
     state_at_tick_sha256,
 )
 
-EVALUABLE_TERMINALS = frozenset({"full_clear", "partial", "timeout", "early_stop_impossible", "harness_limit", "stalled"})
+EVALUABLE_TERMINALS = frozenset({
+    "full_clear",
+    "partial",
+    "timeout",
+    "early_stop_impossible",
+    "harness_limit",
+    "stalled",
+    "context_overflow",
+})
 
 
 def _check_no_pending_leak(obs: dict[str, Any], pending_order_ids: set[str]) -> list[str]:
@@ -65,25 +93,42 @@ def _float_close(a: float | None, b: float | None, tol: float = 1e-6) -> bool:
 
 
 def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, Any]) -> list[str]:
-    """Validate full KPR_CERTIFIED instance contract against frozen v4 rules (H1 fix)."""
+    """Validate full KPR_CERTIFIED instance contract, rules, solver objectives, and gates (H1, Codex C2 & Opus L4 fixes)."""
     errs: list[str] = []
     if sidecar.get("certification") != "KPR_CERTIFIED":
         errs.append(f"Instance certification is {sidecar.get('certification')!r}, not KPR_CERTIFIED")
     if sidecar.get("instance_full_sha256") != instance.full_sha256 or sidecar.get("instance_id") != instance.instance_id:
         errs.append("Validation sidecar instance identity mismatch")
-    if len(instance.orders) != N_ORDERS_DEFAULT:
-        errs.append(f"Certified instance has {len(instance.orders)} orders != required {N_ORDERS_DEFAULT}")
-    else:
-        n_t0 = sum(1 for o in instance.orders if o.arrival_tick == 0)
-        if n_t0 != N_INITIAL_VISIBLE:
-            errs.append(f"Certified instance has {n_t0} t=0 orders != required {N_INITIAL_VISIBLE}")
-        for o in instance.orders:
-            if o.arrival_tick != 0 and not (ARRIVAL_MIN_TICKS <= o.arrival_tick <= ARRIVAL_MAX_TICKS):
-                errs.append(f"Certified order {o.order_id} arrival_tick={o.arrival_tick} outside [{ARRIVAL_MIN_TICKS}, {ARRIVAL_MAX_TICKS}]")
+
+    # 1. Ingredient rules & appliance capacities
     if set(instance.ingredient_rules.keys()) != set(ALL_INGREDIENTS):
         errs.append("Certified instance ingredient_rules catalog mismatch")
+    else:
+        for ing, rule in instance.ingredient_rules.items():
+            exp_app = COOKABLE_APPLIANCE.get(ing)
+            if rule.appliance != exp_app:
+                errs.append(f"Certified rule for {ing!r} has appliance={rule.appliance!r} != {exp_app!r}")
+            if exp_app is not None:
+                if rule.cookable_from not in ("RAW", "CHOPPED"):
+                    errs.append(f"Certified cookable {ing!r} has invalid cookable_from={rule.cookable_from!r}")
+                if not (COOK_MIN_TICKS <= rule.cook_time <= COOK_MAX_TICKS):
+                    errs.append(f"Certified cookable {ing!r} cook_time={rule.cook_time} outside [{COOK_MIN_TICKS}, {COOK_MAX_TICKS}]")
+                if rule.burn_window != BURN_WINDOW_TICKS:
+                    errs.append(f"Certified cookable {ing!r} burn_window={rule.burn_window} != {BURN_WINDOW_TICKS}")
+            else:
+                if rule.cook_time != 0 or rule.burn_window != 0 or rule.cookable_from is not None:
+                    errs.append(f"Certified non-cookable {ing!r} has non-zero cook/burn fields")
+                if rule.choppable != (ing in CHOPPABLE_ONLY):
+                    errs.append(f"Certified non-cookable {ing!r} choppable mismatch")
+
     if set(instance.capacities.keys()) != set(APPLIANCES):
         errs.append("Certified instance appliance capacities mismatch")
+    else:
+        for app, cap in instance.capacities.items():
+            if type(cap) is not int or cap < 1:
+                errs.append(f"Certified appliance {app!r} capacity={cap!r} must be >= 1")
+
+    # 2. Menu recipes shape & uniqueness
     try:
         n_prep_t, q_types_t = recipe_targets(instance.K)
     except UnsupportedK as exc:
@@ -91,12 +136,42 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
     else:
         if len(instance.menu) != N_MENU_RECIPES:
             errs.append(f"Certified instance has {len(instance.menu)} menu recipes != expected {N_MENU_RECIPES}")
+        seen_sigs: set[tuple[tuple[str, bool, str | None], ...]] = set()
         for rid, rec in instance.menu.items():
+            ings = [it.ingredient for it in rec.ingredients]
+            if len(ings) != len(set(ings)):
+                errs.append(f"Certified recipe {rid} contains duplicate ingredients")
+            sig = tuple(sorted((it.ingredient, it.chop, it.cook) for it in rec.ingredients))
+            if sig in seen_sigs:
+                errs.append(f"Certified menu contains duplicate recipe signature at {rid}")
+            seen_sigs.add(sig)
             d = recipe_diagnostics(rec)
             if d["n_prep"] != n_prep_t or d["q_types"] != q_types_t or d["n_cook"] < 1:
                 errs.append(f"Certified recipe {rid} violates K={instance.K} shape: {d}")
             if instance.K == 1 and d["n_cook"] != 1:
                 errs.append(f"Certified K=1 recipe {rid} must have n_cook=1, got {d['n_cook']}")
+
+    # 3. Orders & horizon
+    if len(instance.orders) != N_ORDERS_DEFAULT:
+        errs.append(f"Certified instance has {len(instance.orders)} orders != required {N_ORDERS_DEFAULT}")
+    else:
+        exp_oids = [f"O{i + 1}" for i in range(N_ORDERS_DEFAULT)]
+        if [o.order_id for o in instance.orders] != exp_oids:
+            errs.append(f"Certified order IDs {[o.order_id for o in instance.orders]} != {exp_oids}")
+        n_t0 = sum(1 for o in instance.orders if o.arrival_tick == 0)
+        if n_t0 != N_INITIAL_VISIBLE:
+            errs.append(f"Certified instance has {n_t0} t=0 orders != required {N_INITIAL_VISIBLE}")
+        for o in instance.orders:
+            if o.recipe_id not in instance.menu:
+                errs.append(f"Certified order {o.order_id} references unknown recipe {o.recipe_id!r}")
+            if o.arrival_tick != 0 and not (ARRIVAL_MIN_TICKS <= o.arrival_tick <= ARRIVAL_MAX_TICKS):
+                errs.append(f"Certified order {o.order_id} arrival_tick={o.arrival_tick} outside [{ARRIVAL_MIN_TICKS}, {ARRIVAL_MAX_TICKS}]")
+            if o.deadline_tick < o.arrival_tick:
+                errs.append(f"Certified order {o.order_id} deadline_tick < arrival_tick")
+        if instance.horizon_tick != max(o.deadline_tick for o in instance.orders):
+            errs.append(f"Certified horizon_tick={instance.horizon_tick} != max deadline {max(o.deadline_tick for o in instance.orders)}")
+
+    # 4. Solver runs & calibration math re-check (Codex C2 & Opus L4)
     solver_runs = sidecar.get("solver_runs")
     if not isinstance(solver_runs, list) or not solver_runs:
         errs.append("Validation sidecar missing required OPTIMAL solver_runs records")
@@ -107,19 +182,110 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
             if isinstance(r, dict) and isinstance(r.get("purpose"), str)
         }
         req_purposes = {"T_parallel", "h_parallel"} | {f"solo_L:{o.order_id}" for o in instance.orders}
+        if instance.R > 0.0:
+            req_purposes |= {"T_parallel_R0_binding", "h_parallel_R0_binding"}
+        missing_opt = False
         for purp in sorted(req_purposes):
             sr = by_purpose.get(purp)
-            if sr is None or sr.get("status") != "OPTIMAL":
-                errs.append(f"Validation sidecar missing OPTIMAL solver_run for {purp!r}")
+            obj_val = sr.get("objective") if isinstance(sr, dict) else None
+            if sr is None or sr.get("status") != "OPTIMAL" or type(obj_val) is not int or obj_val < 0:
+                errs.append(f"Validation sidecar missing valid OPTIMAL solver_run with integer objective for {purp!r}")
+                missing_opt = True
+
+        if not missing_opt and not errs:
+            L_map = {o.order_id: int(by_purpose[f"solo_L:{o.order_id}"]["objective"]) for o in instance.orders}
+            b_ticks = {o.order_id: o.arrival_tick + L_map[o.order_id] for o in instance.orders}
+            T_parallel = int(by_purpose["T_parallel"]["objective"])
+            h_parallel = int(by_purpose["h_parallel"]["objective"])
+
+            # Recompute exact strict-serial T_serial and h_serial over 4! permutations
+            T_serial = 10**9
+            h_serial = 10**9
+            for perm in itertools.permutations(instance.orders):
+                t = 0
+                max_pad = 0
+                for o in perm:
+                    st = max(t, o.arrival_tick)
+                    fin = st + L_map[o.order_id]
+                    max_pad = max(max_pad, fin - b_ticks[o.order_id])
+                    t = fin
+                if t < T_serial:
+                    T_serial = t
+                if max_pad < h_serial:
+                    h_serial = max_pad
+
+            # Recompute R_actual & C
+            peaks = compute_abundant_peaks(instance.orders, instance.menu, instance.ingredient_rules)
+            C = sum(max(0, peaks.get(a, 0) - 1) for a in APPLIANCES)
+            min_c = 1 if instance.K == 1 else 4
+            if C < min_c:
+                errs.append(f"Certified instance C={C} < min_c={min_c}")
+            else:
+                r_actual = 1.0 - sum(max(0, instance.capacities[a] - 1) for a in APPLIANCES if peaks.get(a, 0) > 0) / C
+                if abs(r_actual - instance.R) > R_TOLERANCE + 1e-6:
+                    errs.append(f"Certified R_actual={r_actual:.4f} violates R={instance.R} tolerance {R_TOLERANCE}")
+
+            A = (T_serial - T_parallel) / T_serial if T_serial > 0 else 0.0
+            if not (A_MIN - 1e-6 <= A <= A_MAX + 1e-6):
+                errs.append(f"Certified overlap advantage A={A:.4f} outside [{A_MIN}, {A_MAX}]")
+
+            h_floor = h_parallel + DELTA_ONLINE_TICKS
+            pad_gap = h_serial - h_floor
+            med_L = statistics.median(L_map.values())
+            if pad_gap < max(PAD_GAP_MIN_TICKS, PAD_GAP_MED_L_FRAC * med_L) - 1e-6:
+                errs.append(f"Certified pad_gap={pad_gap} below minimum threshold")
+
+            h_P = int(math.ceil(round((1.0 - instance.P) * h_serial + instance.P * h_floor, 9)))
+            if instance.P > 0.0 and h_P >= h_serial:
+                errs.append(f"Certified h_P={h_P} >= h_serial={h_serial} for P={instance.P}")
+            for o in instance.orders:
+                exp_dl = b_ticks[o.order_id] + h_P
+                if o.deadline_tick != exp_dl:
+                    errs.append(f"Certified order {o.order_id} deadline_tick={o.deadline_tick} != b_i+h_P={exp_dl}")
+
+            sr_h = by_purpose["h_parallel"]
+            if sr_h.get("makespan") and sr_h.get("busy_ticks") is not None:
+                busy_share = float(sr_h["busy_ticks"]) / float(sr_h["makespan"])
+                if busy_share > CHEF_BUSY_MAX + 1e-6:
+                    errs.append(f"Certified chef_busy_share={busy_share:.4f} > {CHEF_BUSY_MAX}")
+
+            if instance.R > 0.0:
+                T_r0 = int(by_purpose["T_parallel_R0_binding"]["objective"])
+                h_r0 = int(by_purpose["h_parallel_R0_binding"]["objective"])
+                if max(T_parallel - T_r0, h_parallel - h_r0) < BINDING_MIN_TICKS:
+                    errs.append(f"Certified R={instance.R} fails binding scarcity gate ({BINDING_MIN_TICKS} ticks)")
     return errs
 
 
 def _is_planned_primary(episode_path: Path, manifest: dict[str, Any] | None, episode_id: str | None = None) -> bool:
     if manifest is None:
-        return True
-    planned = {e.get("episode_id") for e in manifest.get("planned_episodes", []) if isinstance(e, dict)}
+        return False
     cand_id = episode_id or episode_path.stem
-    return cand_id in planned
+    for e in manifest.get("planned_episodes", []):
+        if isinstance(e, dict) and e.get("episode_id") == cand_id:
+            return e.get("primary") is True
+    return False
+
+
+def _atomic_write_json_report(path: Path, obj: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(obj, indent=2, sort_keys=True) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def verify_episode(
@@ -410,6 +576,7 @@ def _verify_parsed_records(
     any_estimated_cost = False
     any_uncertain_billing = False
     any_failed_response = False
+    any_context_overflow = False
     total_input_tok = 0
     total_output_tok = 0
     total_reasoning_tok = 0
@@ -515,7 +682,11 @@ def _verify_parsed_records(
                 if model_meta.get("reasoning") is not None:
                     expected_params["reasoning"] = dict(model_meta["reasoning"])
                 if model_meta.get("route_order"):
-                    expected_params["provider"] = {"order": list(model_meta["route_order"])}
+                    expected_params["provider"] = {
+                        "order": list(model_meta["route_order"]),
+                        "allow_fallbacks": False,
+                        "require_parameters": True,
+                    }
                 if params != expected_params:
                     errors.append(f"request_intent {req_id} params mismatch with meta.model_meta")
 
@@ -554,8 +725,8 @@ def _verify_parsed_records(
             if resp_turn in turn_won:
                 errors.append(f"model_response {req_id} arrived on turn {resp_turn} after a winning attempt already succeeded")
             turn_attempts[resp_turn] = turn_attempts.get(resp_turn, 0) + 1
-            if turn_attempts[resp_turn] > 3:
-                errors.append(f"model_response {req_id} exceeds max 3 attempts on turn {resp_turn}")
+            if turn_attempts[resp_turn] > MAX_PRE_SEND_RETRIES + 1:
+                errors.append(f"model_response {req_id} exceeds max {MAX_PRE_SEND_RETRIES + 1} attempts on turn {resp_turn}")
             intent = intents_by_id.get(req_id)
             if intent is None:
                 errors.append(f"model_response {req_id} has no prior request_intent")
@@ -600,7 +771,7 @@ def _verify_parsed_records(
                 else:
                     choice0 = raw_choices[0]
                     raw_msg0 = choice0["message"]
-                    exp_calls, exp_asst_msg, _ = _parse_assistant_message(raw_msg0)
+                    exp_calls, exp_asst_msg, _ = _parse_assistant_message(raw_msg0, finish_reason=choice0.get("finish_reason"))
                     exp_batch = [
                         {
                             "name": c.name,
@@ -745,14 +916,22 @@ def _verify_parsed_records(
                     if not isinstance(raw_r, dict) or (not raw_r.get("error") and not choice0_err):
                         errors.append(f"Non-winning provider_json_error {req_id} missing raw error response")
                     if choice0_err:
-                        known_nb = False
+                        safe_r, known_nb = False, False
                     else:
-                        _, known_nb = _classify_error(hs if isinstance(hs, int) else None, raw_r)
+                        safe_r, known_nb = _classify_error(hs if isinstance(hs, int) else None, raw_r)
                     if rec_unc != (not known_nb):
                         errors.append(f"Non-winning provider_json_error {req_id} uncertain_billing inconsistent with error payload")
                     exp_csrc = "non_billed" if known_nb else "uncertain"
                     if rec_csrc != exp_csrc:
                         errors.append(f"Non-winning provider_json_error {req_id} cost_source={rec_csrc!r} != {exp_csrc!r}")
+                    turn_retry_allowed[resp_turn] = safe_r
+                elif ti == "context_overflow":
+                    err_payload = rec.get("error_body") if isinstance(rec.get("error_body"), str) else (rec.get("response") or rec.get("error"))
+                    if not _is_context_overflow_error(hs if isinstance(hs, int) else None, err_payload):
+                        errors.append(f"Non-winning context_overflow {req_id} payload does not match context overflow")
+                    if rec_unc or rec_csrc != "non_billed":
+                        errors.append(f"Non-winning context_overflow {req_id} must be uncertain_billing=False, cost_source='non_billed'")
+                    any_context_overflow = True
                     turn_retry_allowed[resp_turn] = False
                 elif ti in ("empty_choices", "malformed_message"):
                     if not rec_unc or rec_csrc != "uncertain":
@@ -974,10 +1153,12 @@ def _verify_parsed_records(
             if rec_term != env.terminal_reason:
                 errors.append(f"final terminal={rec_term!r} != replayed env.terminal_reason={env.terminal_reason!r}")
         else:
-            # Non-terminated engine may ONLY end with terminal="runner_error" on an LLM run (e.g. cap or provider error)
-            if rec_term != "runner_error" or adapter_type != "llm":
+            # Non-terminated engine may ONLY end with terminal="runner_error" or "context_overflow" on an LLM run
+            if adapter_type != "llm" or rec_term not in ("runner_error", "context_overflow"):
                 errors.append(f"Episode ended before engine termination with invalid terminal={rec_term!r}")
-            elif not any_failed_response and not any_uncertain_billing and len(unresolved_intents) == 0:
+            elif rec_term == "context_overflow" and not any_context_overflow:
+                errors.append("Episode ended with terminal='context_overflow' without a verified context_overflow response")
+            elif rec_term == "runner_error" and not any_failed_response and not any_uncertain_billing and len(unresolved_intents) == 0:
                 # Could be a clean pre-send CapExceededError before writing request_intent; allow runner_error only
                 pass
 
@@ -1090,6 +1271,11 @@ def _verify_parsed_records(
                     errors.append(f"meta.model_meta mismatch with manifest.model_setups[{ep_setup!r}]")
                 if meta.get("adapter_type") != exp_meta.get("adapter_type"):
                     errors.append(f"meta.adapter_type={meta.get('adapter_type')!r} != manifest {exp_meta.get('adapter_type')!r}")
+            # Codex H3 fix: check source_hash and pricing_ref provenance against manifest
+            if manifest.get("source_hash") is not None and meta.get("source_hash") != manifest.get("source_hash"):
+                errors.append(f"meta.source_hash={meta.get('source_hash')!r} != manifest {manifest.get('source_hash')!r}")
+            if manifest.get("pricing_sha256") is not None and meta.get("pricing_ref") != manifest.get("pricing_sha256"):
+                errors.append(f"meta.pricing_ref={meta.get('pricing_ref')!r} != manifest {manifest.get('pricing_sha256')!r}")
 
     checks["instance_certified"] = bool(
         instances_root is not None
@@ -1136,6 +1322,20 @@ def verify_campaign(
     """Read-only verification of all episodes declared in a campaign's immutable manifest.json."""
     manifest_path = campaign_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    # Codex H3 fix: verify pricing.json against manifest.pricing_sha256
+    pricing_error: str | None = None
+    expected_pricing_sha = manifest.get("pricing_sha256")
+    if expected_pricing_sha is not None:
+        pricing_path = campaign_dir / "pricing.json"
+        if not pricing_path.exists():
+            pricing_error = f"Missing pricing.json expected by manifest pricing_sha256={expected_pricing_sha!r}"
+        else:
+            try:
+                p_obj = json.loads(pricing_path.read_text(encoding="utf-8"))
+                if semantic_sha256(p_obj) != expected_pricing_sha:
+                    pricing_error = "pricing.json digest mismatch with manifest pricing_sha256"
+            except (OSError, json.JSONDecodeError) as exc:
+                pricing_error = f"Unreadable pricing.json: {exc}"
     ep_dir = campaign_dir / "episodes"
     ver_dir = campaign_dir / "verification"
     if write_reports:
@@ -1167,6 +1367,10 @@ def verify_campaign(
             witness_cache=witness_cache,
             expected_episode_id=ep_id,
         )
+        if pricing_error is not None:
+            rep["errors"].append(pricing_error)
+            rep["verified"] = False
+            rep["scorable"] = False
         reports.append(rep)
         if rep["complete"]:
             counts["complete"] += 1
@@ -1177,10 +1381,12 @@ def verify_campaign(
         else:
             counts["excluded"] += 1
         if write_reports:
-            (ver_dir / f"{ep_id}.json").write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            _atomic_write_json_report(ver_dir / f"{ep_id}.json", rep)
 
     return {
         "campaign_id": manifest.get("campaign_id"),
+        "pricing_verified": pricing_error is None,
+        "pricing_error": pricing_error,
         "counts": counts,
         "reports": reports,
     }

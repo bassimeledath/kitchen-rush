@@ -12,9 +12,16 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from kitchenrush.v4.adapters import PolicyAdapter  # noqa: E402
+from kitchenrush.v4.adapters import (  # noqa: E402
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_REQUEST_TIMEOUT_S,
+    ModelSpec,
+    OpenRouterToolAdapter,
+    PolicyAdapter,
+)
 from kitchenrush.v4.env import KitchenEnv  # noqa: E402
 from kitchenrush.v4.generator import (  # noqa: E402
+    _atomic_write_text,
     generate_kitchen,
     load_instance,
     save_instance,
@@ -26,6 +33,115 @@ from kitchenrush.v4.replay import export_v4_replay  # noqa: E402
 from kitchenrush.v4.runner import create_campaign, resume_campaign  # noqa: E402
 from kitchenrush.v4.schema import LEVEL_PRESETS, ToolCall  # noqa: E402
 from kitchenrush.v4.verify import verify_campaign  # noqa: E402
+
+
+def _spec(key: str, model_id: str, tier: str, inp: float, out: float, effort: str) -> ModelSpec:
+    return ModelSpec(
+        key=key,
+        model_id=model_id,
+        tier=tier,
+        input_price_per_m=inp,
+        output_price_per_m=out,
+        max_tokens=DEFAULT_MAX_TOKENS,
+        reasoning={"effort": effort},
+        temperature=None,
+    )
+
+
+# Verified OpenRouter model roster & list pricing from PR #4 (v3.2 Phase 1 Pilot)
+MODELS: dict[str, ModelSpec] = {
+    # --- Budget / Small ---
+    "gpt-6-luna-low": _spec("gpt-6-luna-low", "openai/gpt-6-luna", "small", 0.10, 0.50, "low"),
+    "claude-haiku-5.5-low": _spec("claude-haiku-5.5-low", "anthropic/claude-haiku-5.5", "small", 0.10, 0.50, "low"),
+    "gemini-3.5-flash-lite-low": _spec("gemini-3.5-flash-lite-low", "google/gemini-3.5-flash-lite", "small", 0.30, 2.50, "low"),
+    "gemini-3.8-flash-low": _spec("gemini-3.8-flash-low", "google/gemini-3.8-flash", "small", 0.825, 4.125, "low"),
+    "gemini-3.8-flash-medium": _spec("gemini-3.8-flash-medium", "google/gemini-3.8-flash", "medium", 0.825, 4.125, "medium"),
+    "deepseek-v4.1-flash-low": _spec("deepseek-v4.1-flash-low", "deepseek/deepseek-v4.1-flash", "small", 0.05, 0.20, "low"),
+    "nemotron-3.5-super-vl-low": _spec("nemotron-3.5-super-vl-low", "nvidia/nemotron-3.5-super-vl", "small", 0.15, 0.47, "low"),
+    # --- Mid / Workhorse ---
+    "gpt-6.1-terra-low": _spec("gpt-6.1-terra-low", "openai/gpt-6.1-terra", "medium", 1.00, 5.00, "low"),
+    "gpt-6.1-terra-medium": _spec("gpt-6.1-terra-medium", "openai/gpt-6.1-terra", "medium", 1.00, 5.00, "medium"),
+    "claude-sonnet-5.5-low": _spec("claude-sonnet-5.5-low", "anthropic/claude-sonnet-5.5", "medium", 2.00, 10.00, "low"),
+    "claude-sonnet-5.5-medium": _spec("claude-sonnet-5.5-medium", "anthropic/claude-sonnet-5.5", "medium", 2.00, 10.00, "medium"),
+    "claude-sonnet-5.5-high": _spec("claude-sonnet-5.5-high", "anthropic/claude-sonnet-5.5", "medium", 2.00, 10.00, "high"),
+    "gemini-4-hydrogen-low": _spec("gemini-4-hydrogen-low", "google/gemini-4-hydrogen", "medium", 1.50, 7.50, "low"),
+    "gemini-4-hydrogen-medium": _spec("gemini-4-hydrogen-medium", "google/gemini-4-hydrogen", "medium", 1.50, 7.50, "medium"),
+    "deepseek-v4-pro-medium": _spec("deepseek-v4-pro-medium", "deepseek/deepseek-v4-pro-0813", "medium", 1.32, 3.96, "medium"),
+    "qwen4-max-medium": _spec("qwen4-max-medium", "qwen/qwen4-max", "medium", 1.425, 4.275, "medium"),
+    # --- Frontier ---
+    "gpt-6.1-sol-low": _spec("gpt-6.1-sol-low", "openai/gpt-6.1-sol", "frontier", 2.00, 10.00, "low"),
+    "gpt-6.1-sol-medium": _spec("gpt-6.1-sol-medium", "openai/gpt-6.1-sol", "frontier", 2.00, 10.00, "medium"),
+    "gpt-6.1-sol-high": _spec("gpt-6.1-sol-high", "openai/gpt-6.1-sol", "frontier", 2.00, 10.00, "high"),
+    "gpt-6.2-sol-low": _spec("gpt-6.2-sol-low", "openai/gpt-6.2-sol", "frontier", 2.00, 10.00, "low"),
+    "gpt-6.2-sol-medium": _spec("gpt-6.2-sol-medium", "openai/gpt-6.2-sol", "frontier", 2.00, 10.00, "medium"),
+    "gpt-6.2-sol-high": _spec("gpt-6.2-sol-high", "openai/gpt-6.2-sol", "frontier", 2.00, 10.00, "high"),
+    "claude-opus-5.5-low": _spec("claude-opus-5.5-low", "anthropic/claude-opus-5.5", "frontier", 4.00, 20.00, "low"),
+    "claude-opus-5.5-medium": _spec("claude-opus-5.5-medium", "anthropic/claude-opus-5.5", "frontier", 4.00, 20.00, "medium"),
+    "claude-opus-5.5-high": _spec("claude-opus-5.5-high", "anthropic/claude-opus-5.5", "frontier", 4.00, 20.00, "high"),
+    "gemini-4-carbon-low": _spec("gemini-4-carbon-low", "google/gemini-4-carbon", "frontier", 2.00, 10.00, "low"),
+    "gemini-4-carbon-medium": _spec("gemini-4-carbon-medium", "google/gemini-4-carbon", "frontier", 2.00, 10.00, "medium"),
+    "gemini-4-neon-low": _spec("gemini-4-neon-low", "google/gemini-4-neon", "frontier", 3.00, 15.00, "low"),
+    "gemini-4-neon-medium": _spec("gemini-4-neon-medium", "google/gemini-4-neon", "frontier", 3.00, 15.00, "medium"),
+    "gemini-4-neon-high": _spec("gemini-4-neon-high", "google/gemini-4-neon", "frontier", 3.00, 15.00, "high"),
+    "grok-4.7-low": _spec("grok-4.7-low", "x-ai/grok-4.7", "frontier", 2.00, 6.00, "low"),
+    "grok-4.7-medium": _spec("grok-4.7-medium", "x-ai/grok-4.7", "frontier", 2.00, 6.00, "medium"),
+}
+
+ROSTER_OFFICIAL_15: tuple[str, ...] = (
+    "gpt-6-luna-low",
+    "claude-haiku-5.5-low",
+    "gemini-3.8-flash-low",
+    "deepseek-v4.1-flash-low",
+    "nemotron-3.5-super-vl-low",
+    "gpt-6.1-terra-medium",
+    "claude-sonnet-5.5-medium",
+    "gemini-4-hydrogen-medium",
+    "deepseek-v4-pro-medium",
+    "qwen4-max-medium",
+    "gpt-6.2-sol-medium",
+    "claude-opus-5.5-medium",
+    "gemini-4-carbon-medium",
+    "gemini-4-neon-medium",
+    "grok-4.7-medium",
+)
+
+ROSTER_ALIASES: dict[str, tuple[str, ...]] = {
+    "official-15": ROSTER_OFFICIAL_15,
+}
+
+
+def resolve_model_keys(raw: str) -> list[str]:
+    out: list[str] = []
+    for tok in [x.strip() for x in raw.split(",") if x.strip()]:
+        if tok in ROSTER_ALIASES:
+            for k in ROSTER_ALIASES[tok]:
+                if k not in out:
+                    out.append(k)
+        elif tok in MODELS:
+            if tok not in out:
+                out.append(tok)
+        else:
+            raise SystemExit(f"Unknown model or roster {tok!r}; available rosters: {sorted(ROSTER_ALIASES)}, models: {sorted(MODELS)}")
+    return out
+
+
+def _interleave_by_seed(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order bank entries seed-interleaved (seed_idx -> level) so cap hits leave balanced level coverage (PR #4 H2)."""
+    by_level: dict[str, list[dict[str, Any]]] = {}
+    level_order: list[str] = []
+    for e in entries:
+        lv = str(e.get("level") or "")
+        if lv not in by_level:
+            by_level[lv] = []
+            level_order.append(lv)
+        by_level[lv].append(e)
+    out: list[dict[str, Any]] = []
+    max_len = max((len(v) for v in by_level.values()), default=0)
+    for idx in range(max_len):
+        for lv in level_order:
+            if idx < len(by_level[lv]):
+                out.append(by_level[lv][idx])
+    return out
 
 
 def _witness_router_key(
@@ -73,6 +189,9 @@ class _InstanceWitnessRouter(ReferencePolicy):
 
 
 def cmd_build_bank(args: argparse.Namespace) -> None:
+    out = Path(args.bank)
+    if out.exists() and not getattr(args, "force", False):
+        raise SystemExit(f"Refusing to overwrite existing bank {out}; pass --force or specify a new --bank path.")
     inst_root = Path(args.instances_dir)
     levels = [x.strip() for x in args.levels.split(",") if x.strip()]
     if len(levels) != len(set(levels)):
@@ -100,10 +219,64 @@ def cmd_build_bank(args: argparse.Namespace) -> None:
                 "R": R,
                 "seed": seed,
             })
-    out = Path(args.bank)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"levels": levels, "instances": bank_entries}, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(out, json.dumps({"levels": levels, "instances": bank_entries}, indent=2) + "\n")
     print(f"Saved {len(bank_entries)} certified instances to {out} (store: {inst_root})")
+
+
+def cmd_run_live(args: argparse.Namespace) -> None:
+    """Run a live OpenRouter campaign from a frozen certified bank (seed-interleaved, parallel workers, strict cap)."""
+    from dataclasses import replace
+
+    bank = json.loads(Path(args.bank).read_text(encoding="utf-8"))
+    inst_root = Path(args.instances_dir)
+    cdir = Path(args.campaign_dir)
+
+    raw_entries = list(bank["instances"])
+    if args.levels:
+        want_levels = {x.strip() for x in args.levels.split(",") if x.strip()}
+        raw_entries = [e for e in raw_entries if e.get("level") in want_levels]
+    if args.seeds_per_level is not None:
+        by_lv: dict[str, int] = {}
+        trimmed = []
+        for e in raw_entries:
+            lv = str(e.get("level") or "")
+            by_lv[lv] = by_lv.get(lv, 0) + 1
+            if by_lv[lv] <= args.seeds_per_level:
+                trimmed.append(e)
+        raw_entries = trimmed
+    ordered_entries = _interleave_by_seed(raw_entries)
+    instances = [load_instance(inst_root / e["instance_id"])[0] for e in ordered_entries]
+
+    model_keys = resolve_model_keys(args.models)
+    adapters: list[OpenRouterToolAdapter] = []
+    for key in model_keys:
+        base_spec = MODELS[key]
+        eff_spec = replace(base_spec, max_tokens=args.max_tokens) if args.max_tokens != base_spec.max_tokens else base_spec
+        adapters.append(OpenRouterToolAdapter(eff_spec, timeout=args.timeout))
+
+    manifest_path = cdir / "manifest.json"
+    if not manifest_path.exists():
+        manifest = create_campaign(
+            cdir,
+            campaign_id=args.campaign_id,
+            instances=instances,
+            adapters=adapters,
+            campaign_cap_usd=float(args.campaign_cap),
+            split=args.split,
+            instances_root=inst_root,
+        )
+    else:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    res = resume_campaign(cdir, instances_root=inst_root, adapters=adapters, verbose=True, workers=args.workers)
+    print("\nResume summary:", json.dumps(res))
+    db_path = cdir / "index.sqlite"
+    build_index([cdir], inst_root, db_path)
+    summary = summarize_from_db(db_path, planned_total=len(manifest.get("planned_episodes", [])))
+    md = format_markdown_report(summary)
+    _atomic_write_text(cdir / "REPORT.md", md + "\n")
+    print("\n" + md)
 
 
 def cmd_run_baselines(args: argparse.Namespace) -> None:
@@ -154,7 +327,7 @@ def cmd_run_baselines(args: argparse.Namespace) -> None:
     build_index([cdir], inst_root, db_path)
     summary = summarize_from_db(db_path, planned_total=len(manifest.get("planned_episodes", [])))
     md = format_markdown_report(summary)
-    (cdir / "REPORT.md").write_text(md + "\n", encoding="utf-8")
+    _atomic_write_text(cdir / "REPORT.md", md + "\n")
     print("\n" + md)
 
 
@@ -164,8 +337,10 @@ def cmd_verify(args: argparse.Namespace) -> None:
     failed = [r for r in res["reports"] if not r["verified"]]
     if failed:
         for r in failed:
-            print(f"FAILED {r['episode_id']}: {r['errors']}")
-    if failed or res["counts"]["missing"] > 0:
+            # Codex M5 fix: truncated/malformed JSONL reports omit episode_id
+            label = r.get("episode_id") or r.get("episode_path") or "<unknown>"
+            print(f"FAILED {label}: {r['errors']}")
+    if failed or res["counts"]["missing"] > 0 or not res.get("pricing_verified", True):
         raise SystemExit(1)
 
 
@@ -201,7 +376,23 @@ def main() -> None:
     pb.add_argument("--levels", default="L1,L2,L3,L4,L5,L6")
     pb.add_argument("--seeds-per-level", type=int, default=5)
     pb.add_argument("--start-seed", type=int, default=40000)
+    pb.add_argument("--force", action="store_true", help="Overwrite existing bank JSON file")
     pb.set_defaults(func=cmd_build_bank)
+
+    pl = sub.add_parser("run", help="Run a live OpenRouter campaign on a frozen certified bank")
+    pl.add_argument("--instances-dir", default=str(ROOT / "runs/v4/instances"))
+    pl.add_argument("--bank", default=str(ROOT / "runs/v4/bank_l1_l6.json"))
+    pl.add_argument("--campaign-dir", required=True)
+    pl.add_argument("--campaign-id", required=True)
+    pl.add_argument("--models", default="official-15", help="Comma-separated model keys or roster alias (e.g. official-15)")
+    pl.add_argument("--levels", default=None, help="Optional subset of levels (e.g. L1,L2,L3)")
+    pl.add_argument("--seeds-per-level", type=int, default=None, help="Optional max seeds per level")
+    pl.add_argument("--campaign-cap", type=float, default=12.0, help="Hard campaign USD spend cap")
+    pl.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    pl.add_argument("--timeout", type=int, default=DEFAULT_REQUEST_TIMEOUT_S)
+    pl.add_argument("--workers", type=int, default=1, help="Concurrent episode workers (ThreadPoolExecutor)")
+    pl.add_argument("--split", default="dev")
+    pl.set_defaults(func=cmd_run_live)
 
     pr = sub.add_parser("run-baselines")
     pr.add_argument("--instances-dir", default=str(ROOT / "runs/v4/instances"))

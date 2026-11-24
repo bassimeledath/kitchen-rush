@@ -131,7 +131,7 @@ def render_http_body_to_cli_prompt(http_body: dict[str, Any]) -> tuple[str, str]
 
     system_parts: list[str] = []
     transcript_lines: list[str] = [
-        "You are playing Kitchen Rush v4. Choose the next batch of 1 to 4 tool calls.",
+        f"You are playing Kitchen Rush v4. Choose the next batch of 1 to {MAX_BATCH_CALLS} tool calls.",
         "Available tool schemas (JSON):",
         json.dumps(tools, separators=(",", ":"), ensure_ascii=False),
         "",
@@ -320,13 +320,20 @@ class LocalCLITransport:
             parsed = _extract_json_object(str(envelope.get("result") or proc.stdout))
 
         usage_raw = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-        in_tok = int(usage_raw.get("input_tokens") or 0) + int(usage_raw.get("cache_creation_input_tokens") or 0) + int(usage_raw.get("cache_read_input_tokens") or 0)
-        out_tok = int(usage_raw.get("output_tokens") or 0)
-        usage = {
+        has_in = any(usage_raw.get(k) is not None for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        in_tok = (
+            int(usage_raw.get("input_tokens") or 0)
+            + int(usage_raw.get("cache_creation_input_tokens") or 0)
+            + int(usage_raw.get("cache_read_input_tokens") or 0)
+            if has_in
+            else None
+        )
+        out_tok = int(usage_raw["output_tokens"]) if usage_raw.get("output_tokens") is not None else None
+        cache_tok = int(usage_raw["cache_read_input_tokens"]) if usage_raw.get("cache_read_input_tokens") is not None else None
+        usage: dict[str, Any] = {
             "prompt_tokens": in_tok,
             "completion_tokens": out_tok,
-            "prompt_tokens_details": {"cached_tokens": int(usage_raw.get("cache_read_input_tokens") or 0)},
-            "cost": 0.0,
+            "prompt_tokens_details": {"cached_tokens": cache_tok},
         }
         return parsed, usage, proc.stdout[:1000]
 
@@ -365,10 +372,10 @@ class LocalCLITransport:
         raw_last = out_path.read_text(encoding="utf-8") if out_path.exists() else proc.stdout
         parsed = _extract_json_object(raw_last)
 
-        # Extract token usage from Codex --json JSONL events if present
-        in_tok = 0
-        out_tok = 0
-        cached_tok = 0
+        # Extract token usage from Codex --json JSONL events if present (never fabricate zeros when absent)
+        in_tok: int | None = None
+        out_tok: int | None = None
+        cached_tok: int | None = None
         for line in proc.stdout.splitlines():
             try:
                 ev = json.loads(line)
@@ -376,24 +383,34 @@ class LocalCLITransport:
                 continue
             if isinstance(ev, dict) and isinstance(ev.get("usage"), dict):
                 u = ev["usage"]
-                in_tok = int(u.get("input_tokens") or in_tok)
-                out_tok = int(u.get("output_tokens") or out_tok)
-                cached_tok = int(u.get("cached_input_tokens") or cached_tok)
+                if u.get("input_tokens") is not None:
+                    in_tok = int(u["input_tokens"])
+                if u.get("output_tokens") is not None:
+                    out_tok = int(u["output_tokens"])
+                if u.get("cached_input_tokens") is not None:
+                    cached_tok = int(u["cached_input_tokens"])
 
-        usage = {
+        usage: dict[str, Any] = {
             "prompt_tokens": in_tok,
             "completion_tokens": out_tok,
             "prompt_tokens_details": {"cached_tokens": cached_tok},
-            "cost": 0.0,
         }
         return parsed, usage, raw_last[:1000]
 
     def _invoke_gemini(self, system_prompt: str, user_prompt: str, timeout: int, tmp_dir: Path) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
         binary = self.resolve_binary()
+        # Codex H4 / Opus L3 fix: deny all host tools via temporary Gemini CLI --admin-policy
+        policy_path = tmp_dir / "deny_all_tools.toml"
+        policy_path.write_text(
+            '[[rule]]\ntoolName = "*"\ndecision = "deny"\npriority = 999\n',
+            encoding="utf-8",
+        )
         cmd = [
             binary,
             "-m",
             self.cli_spec.model,
+            "--admin-policy",
+            str(policy_path),
             "-o",
             "json",
             "-p",
@@ -412,24 +429,29 @@ class LocalCLITransport:
         else:
             parsed = _extract_json_object(proc.stdout)
 
-        # Parse Gemini CLI stats.models usage if present
-        in_tok = 0
-        out_tok = 0
-        cached_tok = 0
+        # Parse Gemini CLI stats.models usage if present (never fabricate zeros when absent)
+        in_tok: int | None = None
+        out_tok: int | None = None
+        cached_tok: int | None = None
         stats = envelope.get("stats") if isinstance(envelope, dict) else None
         if isinstance(stats, dict) and isinstance(stats.get("models"), dict):
             for mstat in stats["models"].values():
                 if isinstance(mstat, dict) and isinstance(mstat.get("tokens"), dict):
                     t = mstat["tokens"]
-                    in_tok += int(t.get("prompt") or t.get("input") or 0)
-                    out_tok += int(t.get("candidates") or t.get("output") or 0)
-                    cached_tok += int(t.get("cached") or 0)
+                    p_val = t.get("prompt") if t.get("prompt") is not None else t.get("input")
+                    c_val = t.get("candidates") if t.get("candidates") is not None else t.get("output")
+                    k_val = t.get("cached")
+                    if p_val is not None:
+                        in_tok = (in_tok or 0) + int(p_val)
+                    if c_val is not None:
+                        out_tok = (out_tok or 0) + int(c_val)
+                    if k_val is not None:
+                        cached_tok = (cached_tok or 0) + int(k_val)
 
-        usage = {
+        usage: dict[str, Any] = {
             "prompt_tokens": in_tok,
             "completion_tokens": out_tok,
             "prompt_tokens_details": {"cached_tokens": cached_tok},
-            "cost": 0.0,
         }
         return parsed, usage, proc.stdout[:1000]
 
@@ -475,7 +497,6 @@ class LocalCLITransport:
             "prompt_tokens": max(1, len(json.dumps(messages)) // 4),
             "completion_tokens": max(1, len(json.dumps(payload)) // 4),
             "prompt_tokens_details": {"cached_tokens": 0},
-            "cost": 0.0,
         }
         return payload, usage, json.dumps(payload)
 
@@ -486,16 +507,22 @@ class LocalCLITransport:
         if self.dry_run:
             parsed, usage, raw_preview = self._dry_run_response(http_body)
         else:
-            with tempfile.TemporaryDirectory(prefix=f"kr_v4_{self.cli_spec.backend}_") as td:
-                tmp_dir = Path(td)
-                if self.cli_spec.backend == "claude":
-                    parsed, usage, raw_preview = self._invoke_claude(system_prompt, user_prompt, timeout, tmp_dir)
-                elif self.cli_spec.backend == "codex":
-                    parsed, usage, raw_preview = self._invoke_codex(system_prompt, user_prompt, timeout, tmp_dir)
-                elif self.cli_spec.backend == "gemini":
-                    parsed, usage, raw_preview = self._invoke_gemini(system_prompt, user_prompt, timeout, tmp_dir)
-                else:
-                    raise ValueError(f"Unsupported backend {self.cli_spec.backend!r}")
+            # Opus M1 fix: translate subprocess timeout/CLI exit errors to TimeoutError/OSError so adapter logs & verifies cleanly
+            try:
+                with tempfile.TemporaryDirectory(prefix=f"kr_v4_{self.cli_spec.backend}_") as td:
+                    tmp_dir = Path(td)
+                    if self.cli_spec.backend == "claude":
+                        parsed, usage, raw_preview = self._invoke_claude(system_prompt, user_prompt, timeout, tmp_dir)
+                    elif self.cli_spec.backend == "codex":
+                        parsed, usage, raw_preview = self._invoke_codex(system_prompt, user_prompt, timeout, tmp_dir)
+                    elif self.cli_spec.backend == "gemini":
+                        parsed, usage, raw_preview = self._invoke_gemini(system_prompt, user_prompt, timeout, tmp_dir)
+                    else:
+                        raise ValueError(f"Unsupported backend {self.cli_spec.backend!r}")
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError(f"{self.cli_spec.backend} CLI timed out after {timeout}s") from exc
+            except RuntimeError as exc:
+                raise OSError(str(exc)) from exc
 
         tool_calls = _normalize_cli_tool_calls(parsed, self._turn_seq)
         msg: dict[str, Any] = {
@@ -505,9 +532,10 @@ class LocalCLITransport:
         if tool_calls:
             msg["tool_calls"] = tool_calls
 
+        provider_prefix = "local-cli-mock" if self.dry_run else "local-cli"
         return 200, {
-            "model": self.cli_spec.model_id,
-            "provider": f"local-cli:{self.cli_spec.backend}",
+            "model": f"{provider_prefix}/{self.cli_spec.backend}/{self.cli_spec.model}",
+            "provider": f"{provider_prefix}:{self.cli_spec.backend}",
             "choices": [
                 {
                     "finish_reason": "tool_calls" if tool_calls else "stop",
@@ -525,11 +553,14 @@ def make_cli_adapter(
     timeout: int = 180,
     runner_fn: Callable[[list[str], str, int, Path], subprocess.CompletedProcess[str]] | None = None,
 ) -> OpenRouterToolAdapter:
-    """Wrap a LocalCLITransport in OpenRouterToolAdapter so the full v4 harness & verifier run unchanged."""
+    """Wrap a LocalCLITransport in OpenRouterToolAdapter with distinct mock vs live identity (Codex C4 fix)."""
+    mode = "dry_run" if dry_run else "live_cli"
+    setup_key = cli_spec.setup_key.replace("cli:", "cli-mock:", 1) if dry_run else cli_spec.setup_key
+    model_id = cli_spec.model_id.replace("local-cli/", "local-cli-mock/", 1) if dry_run else cli_spec.model_id
     spec = ModelSpec(
-        key=cli_spec.setup_key,
-        model_id=cli_spec.model_id,
-        tier="local-cli",
+        key=setup_key,
+        model_id=model_id,
+        tier="local-cli-mock" if dry_run else "local-cli",
         input_price_per_m=0.0,
         output_price_per_m=0.0,
         cache_policy="none",
@@ -542,6 +573,7 @@ def make_cli_adapter(
         transport=transport,
         retry_backoff_s=0.0,
         max_pre_send_retries=0,
+        extra_metadata={"execution_mode": mode},
     )
 
 

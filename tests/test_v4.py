@@ -647,21 +647,21 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_u1','c','i1','test_m','sha_a','llm',0,1,0.0,0.0,0,2,2,'p','l','c','full_clear',1,1,1,1,1,1,100,200,0,0,0.01,0.01,0,0,0,0,5,10,'h','p','s',100,50
+                    'ep_u1','c','i1','test_m','sha_a','llm',0,1,0.0,0.0,0,2,2,'p','l','c','full_clear',1,1,1,1,1,1,100,200,0,0,0.01,0.01,0,0,0,0,5,10,'h','p','s',100,50,1.0,0.0
                 )
                 """
             )
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_u2','c','i2','test_m','sha_a','llm',0,1,0.0,0.0,0,6,0,'p','l','c','partial',1,1,1,1,1,1,300,400,0,0,0.03,0.03,0,0,0,0,5,10,'h','p','s',100,50
+                    'ep_u2','c','i2','test_m','sha_a','llm',0,1,0.0,0.0,0,6,0,'p','l','c','partial',1,1,1,1,1,1,300,400,0,0,0.03,0.03,0,0,0,0,5,10,'h','p','s',100,50,1.0,0.0
                 )
                 """
             )
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_mc','c','i1','missing_cost_m','sha_b','llm',0,1,0.0,0.0,0,4,4,'p','l','c','full_clear',1,1,1,1,1,0,100,200,0,0,NULL,0.01,0,0,0,0,5,10,'h','p','s',100,50
+                    'ep_mc','c','i1','missing_cost_m','sha_b','llm',0,1,0.0,0.0,0,4,4,'p','l','c','full_clear',1,1,1,1,1,0,100,200,0,0,NULL,0.01,0,0,0,0,5,10,'h','p','s',100,50,1.0,0.0
                 )
                 """
             )
@@ -1386,7 +1386,10 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             ep_b_id = man["planned_episodes"][1]["episode_id"]
             ep_a_path = cdir / "episodes" / f"{ep_a_id}.jsonl"
             ep_b_path = cdir / "episodes" / f"{ep_b_id}.jsonl"
-            run_episode(episode_id=ep_a_id, campaign_id="camp_h3", instance=inst_a, adapter=ad, episode_path=ep_a_path)
+            run_episode(
+                episode_id=ep_a_id, campaign_id="camp_h3", instance=inst_a, adapter=ad,
+                episode_path=ep_a_path, pricing_ref=man["pricing_sha256"],
+            )
             ep_b_path.write_bytes(ep_a_path.read_bytes())  # verbatim substitution!
             vc = verify_campaign(cdir, instances_root=inst_root, write_reports=False)
             self.assertEqual(vc["counts"]["verified"], 1)
@@ -1848,10 +1851,10 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertEqual(obs_l2["chef"]["cell"], list(env_l2.chef_cell))
         self.assertEqual(obs_l2["chef"]["station"], env_l2.chef_station)
 
-        # M6: OpenRouterToolAdapter rejects max_pre_send_retries > 2 or non-int
+        # M6: OpenRouterToolAdapter rejects max_pre_send_retries > MAX_PRE_SEND_RETRIES or < 0
         spec = ModelSpec("m-r7", "openai/m-r7", "small", 1.0, 2.0)
         with self.assertRaises(ValueError):
-            OpenRouterToolAdapter(spec, max_pre_send_retries=3)
+            OpenRouterToolAdapter(spec, max_pre_send_retries=5)
         with self.assertRaises(ValueError):
             OpenRouterToolAdapter(spec, max_pre_send_retries=-1)
 
@@ -1868,7 +1871,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             "counts": {"planned": 1, "attempted": 1, "complete": 1, "verified": 1, "scorable": 1, "excluded": 0, "missing": 0},
             "cells": [{"model_setup": "m-zero", "K": 1, "P": 0.0, "R": 0.0, "allow_speculative_preparation": False, **m_zero}],
         })
-        self.assertIn("| — | 0 |", md_zero)
+        self.assertIn("| — | 12/0 | 0 |", md_zero)
 
         # Generate one real certified K=1 instance for C2, C3, H1-H5, M1, M2, L3 checks
         cert_inst, cert_val = generate_kitchen(1, 0.0, 0.0, seed=42001, max_candidates=30, time_limit_s=5.0)
@@ -2037,6 +2040,204 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(r_miss.returncode, 0)
+
+    def test_round8_opus_codex_pr4_v32_fixes(self) -> None:
+        """Round-8 regressions: Codex C1-C3/H1-H3/M1-M6/L2, Opus M4/L4/L6, PR #4 v3.2 H1-H4/M1-M4."""
+        import subprocess
+        import sys
+        from kitchenrush.v4.adapters import _parse_assistant_message
+        from kitchenrush.v4.generator import load_instance
+        from kitchenrush.v4.heuristics import EDDPolicy
+        from kitchenrush.v4.verify import validate_certified_instance
+
+        # Codex C3: integer P=0, R=0 normalizes to float and round-trips through save_instance/load_instance
+        inst_int, val_int = generate_kitchen(1, 0, 0, seed=43001, max_candidates=30, time_limit_s=5.0)
+        self.assertIsInstance(inst_int.P, float)
+        self.assertIsInstance(inst_int.R, float)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inst_root = root / "instances"
+            save_instance(inst_root, inst_int, val_int)
+            reloaded, _ = load_instance(inst_root / inst_int.instance_id)
+            self.assertEqual(reloaded.full_sha256, inst_int.full_sha256)
+
+            # Codex M1: stored witness_batches are singleton batches and clear cleanly via direct step_batch
+            env_w = KitchenEnv(inst_int, early_stop=False)
+            for b in val_int["witness_batches"]:
+                self.assertEqual(len(b), 1)
+                if env_w.terminated:
+                    break
+                out_w = env_w.step_batch([ToolCall(c["name"], dict(c["arguments"])) for c in b])
+                self.assertTrue(all(a.status == "done" for a in out_w.actions))
+            self.assertTrue(env_w.full_clear)
+
+            # Codex C2 / Opus L4: validate_certified_instance rejects stub solver rows & tampered deadline
+            bad_val = json.loads(json.dumps(val_int))
+            bad_val["solver_runs"] = [{"purpose": "T_parallel", "status": "OPTIMAL"}]
+            self.assertTrue(validate_certified_instance(inst_int, bad_val))
+
+            # Codex H3 + M5: pricing.json tamper fails verify_campaign; truncated JSONL exits 1 without KeyError
+            cdir = root / "camp_r8"
+            pol = PolicyAdapter(SmartOnlinePolicy())
+            man = create_campaign(cdir, campaign_id="r8", instances=[inst_int], adapters=[pol], campaign_cap_usd=0.0, instances_root=inst_root)
+            resume_campaign(cdir, instances_root=inst_root, adapters=[pol], verbose=False)
+            self.assertTrue(verify_campaign(cdir, instances_root=inst_root, write_reports=False)["pricing_verified"])
+            orig_pricing = (cdir / "pricing.json").read_text(encoding="utf-8")
+            (cdir / "pricing.json").write_text('{"tampered": true}\n', encoding="utf-8")
+            vc_bad_p = verify_campaign(cdir, instances_root=inst_root, write_reports=False)
+            self.assertFalse(vc_bad_p["pricing_verified"])
+            self.assertEqual(vc_bad_p["counts"]["verified"], 0)
+            (cdir / "pricing.json").write_text(orig_pricing, encoding="utf-8")
+
+            # Codex M6: replay.py rejects tampered final.burns
+            ep_id = man["planned_episodes"][0]["episode_id"]
+            ep_p = cdir / "episodes" / f"{ep_id}.jsonl"
+            recs = [json.loads(ln) for ln in ep_p.read_text(encoding="utf-8").splitlines()]
+            recs[-1]["burns"] = 42
+            bad_rep = root / "bad_burns_replay.jsonl"
+            bad_rep.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_v4_replay_from_jsonl(bad_rep)
+
+            # Codex M5: truncated JSONL in run_v4.py verify exits 1 without KeyError
+            cdir_tr = root / "camp_trunc_cli"
+            man_tr = create_campaign(cdir_tr, campaign_id="r8tr", instances=[inst_int], adapters=[pol], campaign_cap_usd=0.0, instances_root=inst_root)
+            tr_ep = cdir_tr / "episodes" / f"{man_tr['planned_episodes'][0]['episode_id']}.jsonl"
+            tr_ep.write_text("{truncated_json", encoding="utf-8")
+            repo_root = Path(__file__).resolve().parents[1]
+            r_tr = subprocess.run(
+                [sys.executable, str(repo_root / "scripts/run_v4.py"), "verify", "--instances-dir", str(inst_root), "--campaign-dir", str(cdir_tr)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(r_tr.returncode, 0)
+            self.assertNotIn("KeyError", r_tr.stderr)
+
+            # Codex M2: multi-campaign SQLite index accurately counts missing planned episodes
+            db_m2 = build_index([cdir, cdir_tr], inst_root, root / "idx_m2.sqlite")
+            summ_m2 = summarize_from_db(db_m2)
+            self.assertEqual(summ_m2["counts"]["planned"], 2)
+
+            # Codex H1: SpendLedger.reconcile_from_episodes releases pre-intent orphan reservation
+            led = SpendLedger(root / "reconcile_spend.jsonl", cap_usd=1.0)
+            ok, rid, _ = led.reserve(0.75, "ep_orphan:t1:a0")
+            self.assertTrue(ok and rid)
+            self.assertFalse(led.can_spend(0.50))
+            empty_eps = root / "empty_eps"
+            empty_eps.mkdir()
+            n_rec = led.reconcile_from_episodes(empty_eps)
+            self.assertEqual(n_rec, 1)
+            self.assertTrue(led.can_spend(0.50))
+
+            # Codex H2: tampered sidecar caught BEFORE spending inside resume_campaign
+            bad_ir = root / "bad_inst_root"
+            save_instance(bad_ir, inst_int, val_int)
+            (bad_ir / inst_int.instance_id / "validation.json").write_text(json.dumps({**val_int, "certification": "FAKE"}), encoding="utf-8")
+            cdir_h2 = root / "camp_h2"
+            called = {"n": 0}
+            spec_h2 = ModelSpec("m-h2", "openai/m-h2", "small", 1.0, 2.0)
+            def _never_called(_p: dict, _t: int) -> tuple[int, dict]:
+                called["n"] += 1
+                raise AssertionError("transport must not be called on invalid instance")
+            ad_h2 = OpenRouterToolAdapter(spec_h2, transport=_never_called, retry_backoff_s=0.0)
+            create_campaign(cdir_h2, campaign_id="ch2", instances=[inst_int], adapters=[ad_h2], campaign_cap_usd=1.0, instances_root=inst_root)
+            res_h2 = resume_campaign(cdir_h2, instances_root=bad_ir, adapters=[ad_h2], verbose=False)
+            self.assertEqual(called["n"], 0)
+            self.assertEqual(res_h2["input_errors"], 1)
+
+            # PR #4 H3: pre-episode budget check skips unstarted episode without creating .jsonl
+            cdir_cap = root / "camp_cap_skip"
+            ad_cap = OpenRouterToolAdapter(ModelSpec("m-exp", "anthropic/m-exp", "frontier", 4.0, 20.0), transport=_never_called, retry_backoff_s=0.0)
+            man_cap = create_campaign(cdir_cap, campaign_id="ccap", instances=[inst_int], adapters=[ad_cap], campaign_cap_usd=0.01, instances_root=inst_root)
+            res_cap = resume_campaign(cdir_cap, instances_root=inst_root, adapters=[ad_cap], verbose=False)
+            self.assertEqual(res_cap["skipped_cap"], 1)
+            self.assertFalse((cdir_cap / "episodes" / f"{man_cap['planned_episodes'][0]['episode_id']}.jsonl").exists())
+
+            # Opus M4: context_overflow HTTP 400 ends with scored terminal="context_overflow"
+            cdir_ctx = root / "camp_ctx"
+            def _ctx_400(_p: dict, _t: int) -> tuple[int, dict]:
+                body = json.dumps({"error": {"code": 400, "message": "This model's maximum context length is 128000 tokens"}}).encode("utf-8")
+                raise urllib.error.HTTPError("https://openrouter.ai", 400, "Bad Request", {}, io.BytesIO(body))
+            ad_ctx = OpenRouterToolAdapter(ModelSpec("m-ctx", "openai/m-ctx", "small", 0.1, 0.5), transport=_ctx_400, retry_backoff_s=0.0)
+            man_ctx = create_campaign(cdir_ctx, campaign_id="cctx", instances=[inst_int], adapters=[ad_ctx], campaign_cap_usd=1.0, instances_root=inst_root)
+            resume_campaign(cdir_ctx, instances_root=inst_root, adapters=[ad_ctx], verbose=False)
+            v_ctx = verify_episode(cdir_ctx / "episodes" / f"{man_ctx['planned_episodes'][0]['episode_id']}.jsonl", instances_root=inst_root, manifest=man_ctx)
+            self.assertTrue(v_ctx["verified"], v_ctx["errors"])
+            self.assertEqual(v_ctx["terminal"], "context_overflow")
+            self.assertTrue(v_ctx["scorable"])
+
+        # Codex C1: fungible recipe-grouped plate bijection allows inverted-deadline clear
+        c1_menu = {"R1": Recipe("R1", (RecipeItem("bun", False, None),))}
+        c1_rules = {"bun": IngredientRule("bun", None, None, 0, 0, False)}
+        c1_caps = {"pan": 1, "pot": 1, "oven": 1, "grill": 1}
+        inv_orders = [Order("O1", "R1", 0, 100), Order("O2", "R1", 90, 91)]
+        res_c1 = solve_parallel_cpsat(inv_orders, c1_menu, c1_rules, c1_caps, objective="makespan", time_limit_s=5.0)
+        self.assertEqual(res_c1.status, "OPTIMAL")
+
+        # Codex L2: early-stop triggers at t=0 when all orders are impossible from tick 0
+        imp_menu = {"R1": Recipe("R1", (RecipeItem("beef", False, "pan"),))}
+        imp_inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 10),), menu=imp_menu)
+        env_t0 = KitchenEnv(imp_inst, early_stop=True)
+        self.assertTrue(env_t0.terminated)
+        self.assertEqual(env_t0.terminal_reason, "early_stop_impossible")
+
+        # Codex M4: EDDPolicy chooses earliest deadline over ready later-deadline order; SmartOnline does the reverse
+        m4_menu = {
+            "R1": Recipe("R1", (RecipeItem("beef", False, "pan"),)),
+            "R2": Recipe("R2", (RecipeItem("broth", False, "pot"),)),
+        }
+        m4_inst = _make_handcrafted_instance(orders=(Order("O1", "R1", 0, 100), Order("O2", "R2", 0, 150)), menu=m4_menu)
+        m4_static = KitchenEnv(m4_inst).static_context()
+        m4_dyn = {
+            "tick": 50, "chef": {"cell": [3, 3], "station": None}, "hands": [], "free_hands": 4,
+            "slots": [
+                {"slot_id": "pan_1", "appliance": "pan", "status": "COOKING", "ingredient": "beef", "ready_tick": 55, "burn_tick": 73},
+                {"slot_id": "pot_1", "appliance": "pot", "status": "READY", "ingredient": "broth", "ready_tick": 48, "burn_tick": 66},
+            ],
+            "orders": [
+                {"order_id": "O1", "recipe_id": "R1", "status": "ACTIVE", "arrival_tick": 0, "deadline_tick": 100, "time_left_s": 50},
+                {"order_id": "O2", "recipe_id": "R2", "status": "ACTIVE", "arrival_tick": 0, "deadline_tick": 150, "time_left_s": 100},
+            ],
+        }
+        edd_c = EDDPolicy().choose(m4_static, m4_dyn)
+        smart_c = SmartOnlinePolicy().choose(m4_static, m4_dyn)
+        self.assertEqual(smart_c[0].name, "collect_cooked")
+        self.assertEqual(smart_c[0].arguments["ingredient"], "broth")
+        self.assertEqual(edd_c[0].name, "wait")
+
+        # PR #4 H1: strip reasoning_details/thinking on finish_reason=='length' and filter sliced tool_calls[:8] IDs
+        _, am_len, _ = _parse_assistant_message(
+            {"role": "assistant", "content": None, "reasoning_details": [{"id": "r1", "text": "loop"}], "thinking": "loop"},
+            finish_reason="length",
+        )
+        self.assertNotIn("reasoning_details", am_len)
+        self.assertNotIn("thinking", am_len)
+
+        ten_tcs = [{"id": f"tc_{i}", "type": "function", "function": {"name": "wait", "arguments": '{"seconds":1}'}} for i in range(10)]
+        _, am_sl, _ = _parse_assistant_message(
+            {
+                "role": "assistant", "content": None, "tool_calls": ten_tcs,
+                "reasoning_details": [{"id": "tc_0", "text": "keep"}, {"id": "tc_9", "text": "drop"}],
+            },
+            finish_reason="tool_calls",
+        )
+        self.assertEqual([r["id"] for r in am_sl["reasoning_details"]], ["tc_0"])
+
+        # PR #4 M3: reject temperature with enabled reasoning; route_order emits allow_fallbacks=False & require_parameters=True
+        with self.assertRaises(ValueError):
+            OpenRouterToolAdapter(ModelSpec("bad-t", "openai/x", "small", 1.0, 2.0, reasoning={"effort": "low"}, temperature=0.5))
+        ad_rt = OpenRouterToolAdapter(ModelSpec("rt", "openai/x", "small", 1.0, 2.0, route_order=("OpenAI",)))
+        self.assertEqual(ad_rt.build_params()["provider"], {"order": ["OpenAI"], "allow_fallbacks": False, "require_parameters": True})
+
+        # PR #4 H2 + M4: official-15 roster & L1..L6 preset monotonicity
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import run_v4 as rv4
+        self.assertEqual(len(rv4.resolve_model_keys("official-15")), 15)
+        ks = [LEVEL_PRESETS[f"L{i}"]["K"] for i in range(1, 7)]
+        ps = [LEVEL_PRESETS[f"L{i}"]["P"] for i in range(1, 7)]
+        rs = [LEVEL_PRESETS[f"L{i}"]["R"] for i in range(1, 7)]
+        self.assertEqual(ks, sorted(ks))
+        self.assertEqual(ps, sorted(ps))
+        self.assertEqual(rs, sorted(rs))
 
 
 if __name__ == "__main__":

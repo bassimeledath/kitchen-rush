@@ -296,7 +296,11 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
                 max_wait = max(max_wait, max(0, min(sl["ready_tick"] for sl in mjs) - tick))
             if not possible:
                 continue
-            key = (0 if max_wait == 0 else 1, max_wait, self._order_priority(static_ctx, dyn, o))
+            # Codex M4 fix: EDD prioritizes earliest deadline first; SmartOnline prioritizes readiness first
+            if self.mode == "edd":
+                key = (self._order_priority(static_ctx, dyn, o), 0 if max_wait == 0 else 1, max_wait)
+            else:
+                key = (0 if max_wait == 0 else 1, max_wait, self._order_priority(static_ctx, dyn, o))
             if best_key is None or key < best_key:
                 best_key = key
                 target_o = o

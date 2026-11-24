@@ -18,7 +18,7 @@
 | Chef / actions | Retain **one chef**, **four hands**, automatic Manhattan walking, short **nonzero** tool handling times, and 8 native JSON tool calls. |
 | Appliances | Fixed catalog of **4 unattended cooking appliance types** (`pan`, `pot`, `oven`, `grill`) plus 1 chef-occupied cutting `board` (`M = 5` prep resource types). Vary independently usable slots `m_k >= 1`, **not station positions**, for `R`. |
 | Layout | Fixed **7×7 perimeter grid** (5×5 obstacle-free interior, **20 accessible perimeter cells**: 8 utility stations + 12 fixed ingredient dispensers), fixed walking rate, physics, and timer distributions across all K/P/R studies. |
-| Orders & menu | Fixed `n_orders = 4` (`2` visible at `t = 0`, `2` hidden arriving on integer seconds in `{25..90}`), sampled with replacement from a fixed-size **8-recipe kitchen menu** disclosed at `t = 0`. Online observations never reveal hidden order count, contents, or timestamps. |
+| Orders & menu | Fixed `n_orders = 4` (`2` visible at `t = 0`, `2` hidden arriving on integer seconds in `{25..90}`), sampled with replacement from a fixed-size **8-recipe kitchen menu** disclosed at `t = 0`. Online observations never reveal hidden order count, identities, or arrival timestamps (static physical kitchen hardware `m_k` is disclosed at `t = 0` to match calibrated scarcity `R`). |
 | Tool events | Preserve v3's batched calls (`1..8`/turn), event-driven interrupts (`invalid_action`, `order_arrived`, `burned`, `order_expired`, `terminal` — **NOT** `ready`), atomic integer-second waits, invalid-action penalty, and burns. |
 | Feasibility | Every **certified** instance has exact-solver (`ortools` CP-SAT) calibration (`OPTIMAL` in exact `1 tick = 1 s` integer seconds with fungible bounds) and an actual-engine replay witness serving every order with **zero invalid calls and zero burns**. |
 | Metrics | Full-clear rate primary; order completion, tool reliability, output tokens and actual USD per cleared order secondary/diagnostic. |
@@ -37,7 +37,7 @@
 - Static kitchen: fixed **7×7 grid** (see Appendix A for exact coordinates), 1 chef starting at `(3, 3)`, 4 hand slots, 4 unattended cooking appliance types (`pan`, `pot`, `oven`, `grill`) with `m_k >= 1` co-located slots each (unused appliances always have `m_k = 1`, never `0`), 1 cutting `board`, per-kitchen `ingredient_rules` for the **entire 12-ingredient catalog** (never filtered to realized orders), fixed **8-recipe menu** for the chosen `K`, and frozen physics.
 - Orders `O_i = (order_id, recipe_id, a_i, d_i)` (`n_orders = 4`, `2` at `a_i = 0`, `2` hidden with integer-second `a_i ∈ {25..90}` sampled from the menu with replacement).
 - Horizon `H = max_i d_i` (episode ends cleanly at or before `H`; an action whose `end_tick > H` is clamped at `H`, expiring any remaining orders at their deadlines `<= H` without post-horizon burns). Full order sequence is a **private engine input**, never exposed in observations.
-- At tick `t`, observations show only orders with `a_i <= t`, current chef/hands, static 8-recipe menu & full 12-ingredient `ingredient_rules`, station/slot contents, `ready_tick`/`burn_tick` for started items, active deadlines, and previous batch feedback. **Never** show `PENDING` orders, seed, K/P/R, witness, optimal schedule, or any cap derived from `n_orders`.
+- At tick `t`, observations show only orders with `a_i <= t`, current chef/hands, static 8-recipe menu & full 12-ingredient `ingredient_rules`, physical appliance slot counts `m_k` (calibrated to the full 4-order workload for exact `R`), station/slot contents, `ready_tick`/`burn_tick` for started items, active deadlines, and previous batch feedback. **Never** show `PENDING` orders, seed, K/P/R, witness, optimal schedule, or any cap derived from `n_orders`.
 
 Game time is deterministic in **integer ticks** (`1 tick = 1 s`) and advances only via tool execution (folded transit + handling), waits, and invalid-call penalties; inference/network latency costs zero game time. Order status: `PENDING -> ACTIVE -> SERVED | EXPIRED`.
 
@@ -141,7 +141,7 @@ Prevents clairvoyant pre-preparation for hidden future orders, preserves full fu
 
 $$N_{\text{prep}}(K) = K + 1, \qquad Q_{\text{types}}(K) = \min\Bigl(1 + \Bigl\lfloor \frac{K + 2}{2} \Bigr\rfloor,\; M\Bigr)$$
 
-| `K` | `N_prep` | `Q_types` | Recipe shape (2–4 distinct ingredients; minimal shape shown) | Median non-wait acts (`n = 4`) | Supported `R` grid |
+| `K` | `N_prep` | `Q_types` | Recipe shape (2–4 distinct ingredients; `K=1` enforces `n_cook=1`; other `K` allow any valid `(n_chop, n_cook)` matching `(N_prep, Q_types)`) | Median non-wait acts (`n = 4`) | Supported `R` grid |
 | :-: | :-: | :-: | :--- | :-: | :--- |
 | **1** | 2 | 2 | 2–4 ing: 1 chop + 1 cook (1 app) + optional raw | ~42 | **`R = 0.0`** (or `{0.0, 1.0}`; see C4) |
 | **2** | 3 | 3 | 2–4 ing: 1 chop + 2 cooks (2 apps) + optional raw | ~50–51 | **`R ∈ {0.0, 0.5, 0.75}`** (`C >= 4`) |
@@ -182,7 +182,7 @@ Install `ortools>=9.10` (`[project.optional-dependencies] v4 = ["ortools>=9.10"]
 **Exact modeling requirements (Phase-0 Verified):**
 1. **Integer-second `1 tick = 1 s` fixed-transit intervals:** Every chef action is a fixed-size interval (`1 s` short, `2 s` long) with `AddNoOverlap(chef_ivs)`—translating every idle gap losslessly into native `wait(seconds)` calls (`<= 120 s` chunks) with zero rounding drift.
 2. **Exact slot-occupancy boundary (`[start[cook], start[pickup])`):** Because `cook` checks for a free slot at `start[cook]` and `collect_cooked` lifts/frees the slot immediately at `start[pickup]` (`ready_tick <= start[pickup] < burn_tick`), model each appliance slot interval as `[start[cook], start[pickup])` (duration `cook_time + 1` to `cook_time + burn_window`).
-3. **Exact fungible release bounds (H1 & M2 fixes):** Constrain the `r`-th chronological operation of each shared `(ingredient, op)` (`collect`, `chop`, `cook`) via a bijection to sorted arrival times `a_{(r)}`, and enforce `start[plate] >= a_i` and `start[serve] >= a_i` (or only `start[serve] >= a_i` under `allow_speculative_preparation=True`).
+3. **Exact fungible release bounds (H1, M2 & C1 fixes):** Constrain the `r`-th chronological operation of each shared `(ingredient, op)` (`collect`, `chop`, `cook`) and each recipe-grouped `plate` via a bijection to sorted arrival times `a_{(r)}`, and enforce `start[serve] >= a_i` and `end[serve] <= d_i` (or only `start[serve] >= a_i` and `end[serve] <= d_i` under `allow_speculative_preparation=True`).
 4. **Strict order-by-order cross-order serial via 4 single-order solves + `4!` enumeration:** Because fixed-transit action durations are position-independent, solve 4 tiny single-order CP-SATs `L_i` under slots `m_k`, set `b_i = a_i + L_i`, and enumerate all `4! = 24` permutations (`start_k = max(C_{k-1}, a_{π(k)})`, `C_k = start_k + L_{π(k)}`) to obtain **100% exact `T_serial` and `h_serial` in < 0.05 s**.
 
 **Overlap advantage & deadlines with `δ_online = 8 s`:**

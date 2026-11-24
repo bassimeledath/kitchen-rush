@@ -271,8 +271,8 @@ class KitchenEnv:
         self.t0_events: list[dict[str, Any]] = []
         self.t0_changes: list[list[Any]] = []
         self._advance_events_to(0, self.t0_events, self.t0_changes)
-        if self.tick >= self.instance.horizon_tick:
-            self._check_terminal(self.t0_changes)
+        # Codex L2 fix: check terminal / t=0 early-stop unconditionally after t=0 events
+        self._check_terminal(self.t0_changes)
 
     # ------------------------------------------------------------------
     # Canonical Flat State & Change Recording
