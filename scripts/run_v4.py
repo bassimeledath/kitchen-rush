@@ -32,7 +32,7 @@ from kitchenrush.v4.index import build_index  # noqa: E402
 from kitchenrush.v4.metrics import format_markdown_report, summarize_from_db  # noqa: E402
 from kitchenrush.v4.replay import export_v4_replay  # noqa: E402
 from kitchenrush.v4.runner import create_campaign, resume_campaign  # noqa: E402
-from kitchenrush.v4.schema import LEVEL_PRESETS, ToolCall  # noqa: E402
+from kitchenrush.v4.schema import LEVEL_PRESETS, ToolCall, burn_window_for_p  # noqa: E402
 from kitchenrush.v4.verify import verify_campaign  # noqa: E402
 
 
@@ -203,12 +203,13 @@ def cmd_build_bank(args: argparse.Namespace) -> None:
         if lname not in LEVEL_PRESETS:
             raise SystemExit(f"Unknown level {lname!r}; available: {sorted(LEVEL_PRESETS)}")
         spec = LEVEL_PRESETS[lname]
-        K, P, R = int(spec["K"]), float(spec["P"]), float(spec["R"])
+        N, K, P, R = int(spec["N"]), int(spec["K"]), float(spec["P"]), float(spec["R"])
+        bw = burn_window_for_p(P)
         # Non-overlapping stride of 10,000 per level prevents seed collisions across levels
         level_stride = (level_order.index(lname) + 1) * 10000
         print(
             f"Generating {args.seeds_per_level} certified instances for {lname} "
-            f"(N={spec['n_orders']}, K={K}, P={P:.2f}, R={R:.2f}, burn={spec['burn_window']}s)..."
+            f"(N={N}, K={K}, P={P:.2f}, R={R:.2f} -> burn={bw}s)..."
         )
         for i in range(args.seeds_per_level):
             seed = args.start_seed + level_stride + i
@@ -219,11 +220,12 @@ def cmd_build_bank(args: argparse.Namespace) -> None:
                 "level": lname,
                 "instance_id": inst.instance_id,
                 "instance_full_sha256": inst.full_sha256,
+                "N": N,
                 "K": K,
                 "P": P,
                 "R": R,
                 "n_orders": len(inst.orders),
-                "burn_window": int(spec["burn_window"]),
+                "burn_window": bw,
                 "cooked_per_slot": diag.get("cooked_per_slot"),
                 "error_tolerance_s": diag.get("error_tolerance_s"),
                 "seed": seed,

@@ -54,6 +54,10 @@ from .schema import (
     N_INITIAL_VISIBLE,
     N_MENU_RECIPES,
     N_ORDERS_DEFAULT,
+    NKPR_ARRIVAL_MAX_TICKS,
+    NKPR_ARRIVAL_MIN_TICKS,
+    NKPR_COOK_MAX_TICKS,
+    NKPR_COOK_MIN_TICKS,
     PAD_GAP_MED_L_FRAC,
     PAD_GAP_MIN_TICKS,
     PROTOCOL,
@@ -63,8 +67,12 @@ from .schema import (
     TOOL_SCHEMAS_SHA256,
     KitchenInstance,
     ToolCall,
+    burn_window_for_p,
+    deadline_slack_for_p,
     file_sha256,
     frozen_physics_dict,
+    min_deadline_pad_for_p,
+    n_initial_visible_for_n,
     rules_text_for,
     semantic_sha256,
     state_at_tick_sha256,
@@ -94,32 +102,39 @@ def _float_close(a: float | None, b: float | None, tol: float = 1e-6) -> bool:
 
 
 def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, Any]) -> list[str]:
-    """Validate KPR_CERTIFIED (exact 4-order CP-SAT) or LEVEL_LADDER_CERTIFIED (monotonic L1..L6) instances."""
+    """Validate KPR_CERTIFIED (exact 4-order CP-SAT) or NKPR_CERTIFIED (pure 4-knob N/K/P/R) instances."""
     errs: list[str] = []
     cert = sidecar.get("certification")
-    if cert not in ("KPR_CERTIFIED", "LEVEL_LADDER_CERTIFIED"):
-        errs.append(f"Instance certification is {cert!r}, expected 'KPR_CERTIFIED' or 'LEVEL_LADDER_CERTIFIED'")
+    if cert not in ("KPR_CERTIFIED", "NKPR_CERTIFIED"):
+        errs.append(f"Instance certification is {cert!r}, expected 'KPR_CERTIFIED' or 'NKPR_CERTIFIED'")
     if sidecar.get("instance_full_sha256") != instance.full_sha256 or sidecar.get("instance_id") != instance.instance_id:
         errs.append("Validation sidecar instance identity mismatch")
 
-    is_ladder = cert == "LEVEL_LADDER_CERTIFIED"
-    level_spec: dict[str, Any] | None = None
-    if is_ladder:
+    is_nkpr = cert == "NKPR_CERTIFIED"
+    if is_nkpr:
         lvl = sidecar.get("level")
-        if not isinstance(lvl, str) or lvl not in LEVEL_PRESETS:
-            errs.append(f"LEVEL_LADDER_CERTIFIED sidecar has unknown level={lvl!r}")
-            return errs
-        level_spec = LEVEL_PRESETS[lvl]
-        if instance.K != int(level_spec["K"]) or abs(instance.P - float(level_spec["P"])) > 1e-6 or abs(instance.R - float(level_spec["R"])) > 1e-6:
-            errs.append(
-                f"Instance (K={instance.K}, P={instance.P}, R={instance.R}) does not match {lvl} preset "
-                f"({level_spec['K']}, {level_spec['P']}, {level_spec['R']})"
-            )
-        cook_min, cook_max = int(level_spec["cook_time_range"][0]), int(level_spec["cook_time_range"][1])
-        exp_burn_window = int(level_spec["burn_window"])
-        exp_n_orders = int(level_spec["n_orders"])
-        exp_n_init = int(level_spec["n_initial_visible"])
-        arr_min, arr_max = int(level_spec["arrival_range"][0]), int(level_spec["arrival_range"][1])
+        if lvl is not None:
+            if not isinstance(lvl, str) or lvl not in LEVEL_PRESETS:
+                errs.append(f"NKPR_CERTIFIED sidecar has unknown level={lvl!r}")
+                return errs
+            ps = LEVEL_PRESETS[lvl]
+            if (
+                len(instance.orders) != int(ps["N"])
+                or instance.K != int(ps["K"])
+                or abs(instance.P - float(ps["P"])) > 1e-6
+                or abs(instance.R - float(ps["R"])) > 1e-6
+            ):
+                errs.append(
+                    f"Instance (N={len(instance.orders)}, K={instance.K}, P={instance.P}, R={instance.R}) "
+                    f"does not match {lvl} preset ({ps['N']}, {ps['K']}, {ps['P']}, {ps['R']})"
+                )
+        exp_n_orders = len(instance.orders)
+        if not (2 <= exp_n_orders <= 10):
+            errs.append(f"NKPR_CERTIFIED order count N={exp_n_orders} outside [2, 10]")
+        exp_n_init = n_initial_visible_for_n(exp_n_orders)
+        cook_min, cook_max = NKPR_COOK_MIN_TICKS, NKPR_COOK_MAX_TICKS
+        exp_burn_window = burn_window_for_p(instance.P)
+        arr_min, arr_max = NKPR_ARRIVAL_MIN_TICKS, NKPR_ARRIVAL_MAX_TICKS
     else:
         cook_min, cook_max = COOK_MIN_TICKS, COOK_MAX_TICKS
         exp_burn_window = BURN_WINDOW_TICKS
@@ -198,34 +213,33 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
         if instance.horizon_tick != max(o.deadline_tick for o in instance.orders):
             errs.append(f"Certified horizon_tick={instance.horizon_tick} != max deadline {max(o.deadline_tick for o in instance.orders)}")
 
-    if is_ladder:
-        assert level_spec is not None
+    if is_nkpr:
         peaks = compute_abundant_peaks(instance.orders, instance.menu, instance.ingredient_rules)
         C = sum(max(0, peaks.get(a, 0) - 1) for a in APPLIANCES)
         min_c = 1 if instance.K == 1 else 3
         r_tol = R_TOLERANCE + 0.02
         if C < min_c:
-            errs.append(f"Level ladder instance C={C} < min_c={min_c}")
+            errs.append(f"NKPR instance C={C} < min_c={min_c}")
         else:
             r_actual = 1.0 - sum(max(0, instance.capacities[a] - 1) for a in APPLIANCES if peaks.get(a, 0) > 0) / C
             if abs(r_actual - instance.R) > r_tol + 1e-6:
-                errs.append(f"Level ladder R_actual={r_actual:.4f} violates R={instance.R} tolerance {r_tol:.2f}")
+                errs.append(f"NKPR R_actual={r_actual:.4f} violates R={instance.R} tolerance {r_tol:.2f}")
 
         diag = sidecar.get("diagnostics") if isinstance(sidecar.get("diagnostics"), dict) else {}
         serve_ticks = diag.get("serve_ticks_online")
         if not isinstance(serve_ticks, dict):
-            errs.append("Level ladder sidecar missing diagnostics.serve_ticks_online")
+            errs.append("NKPR sidecar missing diagnostics.serve_ticks_online")
         else:
-            slack_frac = float(level_spec["deadline_slack"])
-            min_pad = int(level_spec["min_deadline_pad"])
+            slack_frac = deadline_slack_for_p(instance.P)
+            min_pad = min_deadline_pad_for_p(instance.P)
             for o in instance.orders:
                 ts = serve_ticks.get(o.order_id)
                 if type(ts) is not int or ts < o.arrival_tick:
-                    errs.append(f"Level ladder invalid serve_ticks_online[{o.order_id!r}]={ts!r}")
+                    errs.append(f"NKPR invalid serve_ticks_online[{o.order_id!r}]={ts!r}")
                     continue
                 exp_dl = ts + max(min_pad, int(math.ceil(max(10, ts - o.arrival_tick) * slack_frac)))
                 if o.deadline_tick != exp_dl:
-                    errs.append(f"Level ladder order {o.order_id} deadline_tick={o.deadline_tick} != calibrated {exp_dl}")
+                    errs.append(f"NKPR order {o.order_id} deadline_tick={o.deadline_tick} != calibrated {exp_dl}")
         return errs
 
     # 4. Solver runs & calibration math re-check (Codex C2 & Opus L4) for KPR_CERTIFIED

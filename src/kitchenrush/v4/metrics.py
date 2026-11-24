@@ -11,8 +11,8 @@ from typing import Any
 
 from .schema import LEVEL_PRESETS, RC_BURNED_IN_TRANSIT
 
-_LEVEL_BY_KPR: dict[tuple[int, float, float], str] = {
-    (int(v["K"]), round(float(v["P"]), 2), round(float(v["R"]), 2)): lname
+_LEVEL_BY_NKPR: dict[tuple[int, int, float, float], str] = {
+    (int(v["N"]), int(v["K"]), round(float(v["P"]), 2), round(float(v["R"]), 2)): lname
     for lname, v in LEVEL_PRESETS.items()
 }
 
@@ -228,17 +228,17 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
         e["reason_counts"] = rc_by_ep.get(e["episode_id"], {})
 
     digests_by_setup: dict[str, set[str]] = defaultdict(set)
-    by_cell: dict[tuple[str, str, int, float, float, int], list[dict[str, Any]]] = defaultdict(list)
+    by_cell: dict[tuple[str, str, int, int, float, float, int], list[dict[str, Any]]] = defaultdict(list)
     for e in ep_rows:
         spec_flag = int(e.get("allow_speculative_preparation", 0))
         digest = str(e.get("model_meta_sha256") or "")
         digests_by_setup[e["model_setup"]].add(digest)
-        by_cell[(e["model_setup"], digest, int(e["K"]), float(e["P"]), float(e["R"]), spec_flag)].append(e)
+        by_cell[(e["model_setup"], digest, int(e["n_orders"]), int(e["K"]), float(e["P"]), float(e["R"]), spec_flag)].append(e)
 
     cells = []
     cap_alerts: list[str] = []
-    for (model, digest, K, P, R, spec_flag), eps in sorted(
-        by_cell.items(), key=lambda kv: (kv[0][5], kv[0][2], kv[0][3], kv[0][4], kv[0][0], kv[0][1])
+    for (model, digest, N, K, P, R, spec_flag), eps in sorted(
+        by_cell.items(), key=lambda kv: (kv[0][6], kv[0][2], kv[0][3], kv[0][4], kv[0][5], kv[0][0], kv[0][1])
     ):
         m = compute_cell_metrics(eps)
         label = f"{model} [{digest[:8]}]" if (len(digests_by_setup[model]) > 1 and digest) else model
@@ -246,6 +246,7 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
             "model_setup": label,
             "model_setup_raw": model,
             "model_meta_sha256": digest,
+            "N": N,
             "K": K,
             "P": P,
             "R": R,
@@ -256,11 +257,11 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
         if m.get("scorable", 0) > 0:
             if m.get("empty_turns", 0) > 0 or m.get("truncated_turns", 0) > 0:
                 cap_alerts.append(
-                    f"{label} ({K},{P:.2f},{R:.2f}): empty_turns={m['empty_turns']}, truncated_turns={m['truncated_turns']}"
+                    f"{label} ({N},{K},{P:.2f},{R:.2f}): empty_turns={m['empty_turns']}, truncated_turns={m['truncated_turns']}"
                 )
             if m.get("adapter_type") == "llm" and m.get("missing_cost_episodes", 0) > 0:
                 cap_alerts.append(
-                    f"{label} ({K},{P:.2f},{R:.2f}): missing_cost_episodes={m['missing_cost_episodes']}"
+                    f"{label} ({N},{K},{P:.2f},{R:.2f}): missing_cost_episodes={m['missing_cost_episodes']}"
                 )
 
     ep_ids = {str(e["episode_id"]) for e in ep_rows}
@@ -294,12 +295,16 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         f"**Coverage:** planned={c['planned']} | attempted={c['attempted']} | complete={c['complete']} | "
         f"verified={c['verified']} | scorable={c['scorable']} | excluded={c['excluded']} | missing={c['missing']}",
         "",
-        "| (K, P, R) | Model / Policy | Clears (95% Wilson) | Ord Comp | Out Tok / Clr | USD / Clr | USD / Srv | Spend | Cache % | Avg Batch | Rel / 100 | Emp/Trn | Miss Cost |",
+        "| (N, K, P, R) | Model / Policy | Clears (95% Wilson) | Ord Comp | Out Tok / Clr | USD / Clr | USD / Srv | Spend | Cache % | Avg Batch | Rel / 100 | Emp/Trn | Miss Cost |",
         "| :---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :-: |",
     ]
     for cell in summary["cells"]:
-        lv_tag = _LEVEL_BY_KPR.get((int(cell["K"]), round(float(cell["P"]), 2), round(float(cell["R"]), 2)))
-        kpr_core = f"({cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})"
+        if cell.get("N") is not None:
+            lv_tag = _LEVEL_BY_NKPR.get((int(cell["N"]), int(cell["K"]), round(float(cell["P"]), 2), round(float(cell["R"]), 2)))
+            kpr_core = f"({int(cell['N'])}, {cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})"
+        else:
+            lv_tag = None
+            kpr_core = f"({cell['K']}, {cell['P']:.2f}, {cell['R']:.2f})"
         kpr = (f"{lv_tag} {kpr_core}" if lv_tag else kpr_core) + (" [spec]" if cell.get("allow_speculative_preparation") else "")
         n = cell["scorable"]
         if n == 0:

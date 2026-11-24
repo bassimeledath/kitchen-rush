@@ -194,27 +194,29 @@ Install `ortools>=9.10` (`[project.optional-dependencies] v4 = ["ortools>=9.10"]
    $$h(P) = \left\lceil (1 - P)\cdot h_{\text{serial}} + P\cdot (h_{\text{parallel}} + \delta_{\text{online}}) \right\rceil, \qquad d_i(P) = a_i + L_i + h(P)$$
 4. **Witness reuse & replay verification:** Translate the optimal `h_parallel` schedule directly into native tool batches and replay through `env.py`, requiring `full_clear`, `invalids == 0`, `burns == 0`, `chef_busy_share <= 0.40`, and `actions <= 160`.
 
-### 4.3 Canonical 6-Level Strictly Monotonic Difficulty Staircase (`L1–L6`, `v4.3`)
+### 4.3 Canonical 6-Level Pure `(N, K, P, R)` Staircase (`L1–L6`, `v4.3` — Zero Hidden Knobs)
 
-While exact 4-order `(K, P, R)` CP-SAT certification (`generate_kitchen`) remains available for controlled matched-`P` and matched-`R` orthogonal ablations, the canonical leaderboard ladder (`generate_level_kitchen` / `LEVEL_PRESETS`, `certification = "LEVEL_LADDER_CERTIFIED"`) incorporates the core lessons from `v3.2` (`PR #4`) so that **every structural bottleneck and Order Completion curve moves strictly monotonically from `L1` to `L6`**:
+While exact 4-order `(K, P, R)` CP-SAT certification (`generate_kitchen`) remains available for legacy matched-`P`/matched-`R` slices, the canonical leaderboard ladder (`generate_nkpr_kitchen(N, K, P, R, seed)` / `generate_level_kitchen(level, seed)`, `certification = "NKPR_CERTIFIED"`) is **100% determined by 4 explicit physical coordinates `(N, K, P, R)` with zero hidden per-level knobs**:
 
-1. **Per-order deadlines anchored to a non-clairvoyant, burn-safe online witness (`run_online_pipelined_witness`):**
-   - Eliminates both the uniform-minimax free-padding distortion (which previously gave non-bottleneck orders `+100 s` of spare time) and clairvoyant arrival-peeking traps.
-   - Every order $O_i$ receives tight, calibrated per-order slack:
-     $$d_i = t_i^* + \max\Bigl(p_{\min}(L),\; \bigl\lceil \max(10,\; t_i^* - a_i) \cdot \sigma(L) \bigr\rceil\Bigr)$$
-   - Every accepted kitchen is **100% online-solvable** (`0` invalids, `0` burns, `<= 160` actions) with its exact witness replay verified in `validation.json`.
-2. **Simultaneous monotonic scaling across all physical dials (capped at `R <= 0.75` so parallelism never collapses into 1-slot serial queuing):**
+- **`N` (Workload, `2..10`):** total orders in the kitchen; initial visible orders at `t = 0` are `n_init(N) = min(N, max(2, ceil(N / 2)))` and the rest arrive hidden in the fixed universal window `[12 s, 48 s]`.
+- **`K` (Recipe Complexity, `1..4`):** prep operations and distinct station types per recipe (`N_prep = K + 1`).
+- **`P` (Time Pressure, `0.00..1.00`):** directly computes burn window and per-order deadline slack in closed form:
+  $$\text{burn\_window}(P) = \operatorname{round}(18 - 12P), \qquad \sigma(P) = 0.65 \cdot \left(\frac{0.012}{0.65}\right)^{P}, \qquad p_{\min}(P) = \max\!\left(1,\; \operatorname{round}\!\left(16 \cdot 16^{-P}\right)\right)$$
+  Anchored per-order to the non-clairvoyant, burn-safe online witness `run_online_pipelined_witness` (`0` future peeking, `0` invalids, `0` burns):
+  $$d_i = t_i^* + \max\Bigl(p_{\min}(P),\; \bigl\lceil \max(10,\; t_i^* - a_i) \cdot \sigma(P) \bigr\rceil\Bigr)$$
+- **`R` (Appliance Scarcity, `0.00..0.75`):** fraction of spare appliance slots removed via Hamilton apportionment (capped at `<= 0.75` on `L1–L6` so parallelism never collapses into 1-slot serial queuing).
+- **Universal fixed physics across all levels:** randomized cook time `[30 s, 60 s]`, hidden arrival window `[12 s, 48 s]`, 4 hand slots, `max_actions = 160`.
 
-| Level | `(K, P, R)` | Orders (`Init+Hid`) | Burn Win | Cook Time | Slack `σ / p_min` | Mean `c/slot` | Witness Acts | Error Tol | Role |
-| :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--- |
-| **L1** | `(1, 0.00, 0.00)` | `2` (`2+0`) | `18 s` | `14–22 s` | `65% / 16 s` | `0.40` | `~18` | `~17 s` | **Serial Warmup**: floor check, abundant slots |
-| **L2** | `(2, 0.35, 0.25)` | `3` (`2+1`) | `14 s` | `22–34 s` | `24% / 9 s` | `1.03` | `~36` | `~10 s` | **Basic Overlap**: first hidden order & tighter burn window |
-| **L3** | `(2, 0.60, 0.40)` | `4` (`2+2`) | `11 s` | `28–44 s` | `12% / 5 s` | `1.21` | `~47` | `~6 s` | **Multi-Wave Overlap**: scarce slots + 2 hidden arrivals |
-| **L4** | `(3, 0.80, 0.50)` | `5` (`3+2`) | `9 s` | `34–54 s` | `5.5% / 3 s` | `1.41` | `~65` | `~4 s` | **Tight Pipeline**: multi-chop recipes + sharp timing pressure |
-| **L5** | `(3, 0.92, 0.65)` | `6` (`4+2`) | `7 s` | `40–64 s` | `2.5% / 2 s` | `1.77` | `~80` | `~2 s` | **High-Pressure Rush**: heavy appliance queuing + 7 s burn window |
-| **L6** | `(4, 1.00, 0.75)` | `7` (`4+3`) | `6 s` | `46–74 s` | `0.8% / 1 s` | `2.58` | `~110` | `~1 s` | **Frontier Stress**: 4-ingredient recipes, 6 s burn window, razor margins |
+| Level | `(N, K, P, R)` | Derived `BW / σ(P) / p_min(P)` | Mean `c/slot` | `util_lb` | Witness Acts | Error Tol | `NaiveGreedy` Comp | Role |
+| :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--- |
+| **L1** | `(2, 1, 0.00, 0.00)` | `18 s / 65.0% / 16 s` | `0.40` | `0.178` | `~18` | `~35 s` | `100.0%` | **Serial Warmup** |
+| **L2** | `(3, 2, 0.25, 0.25)` | `15 s / 24.0% / 8 s` | `1.03` | `0.294` | `~37` | `~15 s` | `95.6%` | **Basic Overlap** |
+| **L3** | `(4, 2, 0.50, 0.40)` | `12 s / 8.8% / 4 s` | `1.31` | `0.340` | `~49` | `~5.5 s` | `73.3%` | **Multi-Wave Overlap** |
+| **L4** | `(5, 3, 0.70, 0.50)` | `10 s / 4.0% / 2 s` | `1.43` | `0.342` | `~66` | `~2.9 s` | `42.7%` | **Tight Pipeline** |
+| **L5** | `(6, 3, 0.85, 0.65)` | `8 s / 2.2% / 2 s` | `1.89` | `0.359` | `~79` | `~2.0 s` | `36.7%` | **High-Pressure Rush** |
+| **L6** | `(7, 4, 1.00, 0.75)` | `6 s / 1.2% / 1 s` | `2.77` | `0.416` | `~110` | `~1.0 s` | `33.3%` | **Frontier Stress** |
 
-*(Monotonicity across `n_orders`, `burn_window`, `deadline_slack`, `cooked_per_slot`, `witness_actions`, `error_tolerance_s`, and noisy/naive online completion is enforced in CI by `test_v4_difficulty_ladder_monotonicity`.)*
+*(Strict monotonicity across `N`, `burn_window(P)`, `σ(P)`, `cooked_per_slot`, `witness_actions`, `error_tolerance_s`, `NaiveGreedy`, and noisy-agent completion—plus 1D `P`-sweep monotonicity—is enforced in CI by `test_v4_difficulty_ladder_monotonicity`.)*
 
 ---
 

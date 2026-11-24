@@ -2240,27 +2240,33 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertEqual(rs, sorted(rs))
 
     def test_v4_difficulty_ladder_monotonicity(self) -> None:
-        """CI gate modeled on v3.2: verify L1..L6 structural, tolerance, and noisy-agent monotonicity."""
+        """CI gate modeled on v3.2: verify pure (N, K, P, R) L1..L6 monotonicity + 1D P-sweep control."""
         import random
         import statistics
-        from kitchenrush.v4.generator import generate_level_kitchen
+        from kitchenrush.v4.generator import generate_level_kitchen, generate_nkpr_kitchen
         from kitchenrush.v4.heuristics import make_online_policy
+        from kitchenrush.v4.schema import burn_window_for_p, deadline_slack_for_p
         from kitchenrush.v4.verify import validate_certified_instance
+
+        # Verify LEVEL_PRESETS has zero hidden knobs beyond (N, K, P, R, label)
+        for lv, spec in LEVEL_PRESETS.items():
+            self.assertEqual(set(spec.keys()), {"N", "K", "P", "R", "label"}, f"{lv} has unexpected extra knobs: {spec.keys()}")
 
         stats = []
         for lv_idx in range(1, 7):
             lv = f"L{lv_idx}"
             spec = LEVEL_PRESETS[lv]
+            P = float(spec["P"])
             cps_list, acts_list, tol_list, mid_list, ng_list = [], [], [], [], []
             for i in range(6):
                 inst, val = generate_level_kitchen(lv, 51000 + lv_idx * 1000 + i)
+                self.assertEqual(val["certification"], "NKPR_CERTIFIED")
                 self.assertEqual(validate_certified_instance(inst, val), [], f"{lv} seed {i} failed validation")
                 d = val["diagnostics"]
                 cps_list.append(float(d["cooked_per_slot"]))
                 acts_list.append(len(val["witness_actions"]))
                 tol_list.append(float(d["error_tolerance_s"]))
 
-                # NaiveGreedy completion
                 env_ng = KitchenEnv(inst)
                 pol_ng = make_online_policy("naive_greedy")
                 pol_ng.reset()
@@ -2269,7 +2275,6 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                     env_ng.step_batch(pol_ng.choose(sctx, env_ng.dynamic_state()))
                 ng_list.append(env_ng.served_count / len(inst.orders))
 
-                # Mid-tier noisy agent (7% +3s timing slip on non-wait witness actions)
                 rng = random.Random(200 + i)
                 env_m = KitchenEnv(inst)
                 for a in val["witness_actions"]:
@@ -2284,9 +2289,10 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
 
             stats.append({
                 "level": lv,
-                "n_orders": int(spec["n_orders"]),
-                "burn_window": int(spec["burn_window"]),
-                "slack": float(spec["deadline_slack"]),
+                "N": int(spec["N"]),
+                "P": P,
+                "burn_window": burn_window_for_p(P),
+                "slack": deadline_slack_for_p(P),
                 "cps": statistics.mean(cps_list),
                 "acts": statistics.mean(acts_list),
                 "tol": statistics.mean(tol_list),
@@ -2295,19 +2301,32 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             })
 
         for a, b in zip(stats, stats[1:]):
-            self.assertLess(a["n_orders"], b["n_orders"], f"n_orders not increasing: {a} vs {b}")
-            self.assertGreater(a["burn_window"], b["burn_window"], f"burn_window not tightening: {a} vs {b}")
-            self.assertGreater(a["slack"], b["slack"], f"deadline_slack not tightening: {a} vs {b}")
+            self.assertLess(a["N"], b["N"], f"N not increasing: {a} vs {b}")
+            self.assertLess(a["P"], b["P"], f"P not increasing: {a} vs {b}")
+            self.assertGreater(a["burn_window"], b["burn_window"], f"burn_window(P) not tightening: {a} vs {b}")
+            self.assertGreater(a["slack"], b["slack"], f"slack(P) not tightening: {a} vs {b}")
             self.assertLess(a["cps"], b["cps"], f"cooked/slot did not increase: {a} vs {b}")
             self.assertLess(a["acts"], b["acts"], f"witness_actions did not increase: {a} vs {b}")
             self.assertGreater(a["tol"], b["tol"], f"error_tolerance did not tighten: {a} vs {b}")
             self.assertGreaterEqual(a["mid"], b["mid"], f"mid noisy completion increased: {a} vs {b}")
-        # Strict overall drop on NaiveGreedy and Mid noisy completion from L1 to L6
         self.assertGreater(stats[0]["ng"], stats[-1]["ng"] + 0.30)
         self.assertGreater(stats[0]["mid"], stats[-1]["mid"] + 0.50)
 
+        # Verify P genuinely drives burn_window & deadline tightness in a pure 1D P-sweep (holding N, K, R fixed)
+        p_tols = []
+        p_bws = []
+        for p_val in (0.0, 0.5, 1.0):
+            inst_p, val_p = generate_nkpr_kitchen(4, 2, p_val, 0.40, 77000)
+            self.assertEqual(validate_certified_instance(inst_p, val_p), [])
+            p_tols.append(int(val_p["diagnostics"]["error_tolerance_s"]))
+            p_bws.append(int(val_p["diagnostics"]["burn_window"]))
+        self.assertGreater(p_bws[0], p_bws[1])
+        self.assertGreater(p_bws[1], p_bws[2])
+        self.assertGreater(p_tols[0], p_tols[1])
+        self.assertGreater(p_tols[1], p_tols[2])
+
     def test_level_ladder_verify_roundtrip_and_solo_l_setdefault_fix(self) -> None:
-        """Verify LEVEL_LADDER_CERTIFIED full episode/campaign/index roundtrip + tamper checks + KPR solo_L setdefault fix."""
+        """Verify NKPR_CERTIFIED full episode/campaign/index roundtrip + tamper checks + KPR solo_L setdefault fix."""
         from dataclasses import replace
         from kitchenrush.v4.generator import generate_level_kitchen
         from kitchenrush.v4.verify import validate_certified_instance
@@ -2320,7 +2339,6 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             for lv, seed in (("L1", 61000), ("L4", 64000), ("L6", 66000)):
                 inst, val = generate_level_kitchen(lv, seed)
                 self.assertEqual(validate_certified_instance(inst, val), [])
-                # Tampered deadline must be caught by validate_certified_instance
                 bad_orders = (replace(inst.orders[0], deadline_tick=inst.orders[0].deadline_tick + 5),) + inst.orders[1:]
                 bad_inst = replace(inst, orders=bad_orders, horizon_tick=max(o.deadline_tick for o in bad_orders))
                 bad_val = dict(val, instance_id=bad_inst.instance_id, instance_full_sha256=bad_inst.full_sha256)
@@ -2338,11 +2356,11 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             build_index([cdir], inst_root, db)
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
-            self.assertIn("L1 (1, 0.00, 0.00)", md)
-            self.assertIn("L4 (3, 0.80, 0.50)", md)
-            self.assertIn("L6 (4, 1.00, 0.75)", md)
+            self.assertIn("L1 (2, 1, 0.00, 0.00)", md)
+            self.assertIn("L4 (5, 3, 0.70, 0.50)", md)
+            self.assertIn("L6 (7, 4, 1.00, 0.75)", md)
 
-            # Regression test for solo_L by_purpose.setdefault fix: second R=0 binding solo_L must not overwrite scarce solo_L
+            # Regression test for solo_L by_purpose.setdefault fix
             inst_kpr, val_kpr = generate_kitchen(4, 1.0, 0.75, 100002)
             self.assertEqual(validate_certified_instance(inst_kpr, val_kpr), [])
 

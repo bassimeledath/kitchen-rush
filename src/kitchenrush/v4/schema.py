@@ -49,86 +49,52 @@ PAD_GAP_MED_L_FRAC = 0.15
 
 SUPPORTED_K = (1, 2, 3, 4)
 
-# Canonical 6-level strictly monotonic difficulty staircase (v4.3, modeled on v3.2 ladder principles)
+# =============================================================================
+# Pure (N, K, P, R) Ladder Physics & Closed-Form P-Mapping (Zero Hidden Knobs)
+# =============================================================================
+NKPR_COOK_MIN_TICKS = 30
+NKPR_COOK_MAX_TICKS = 60
+NKPR_ARRIVAL_MIN_TICKS = 12
+NKPR_ARRIVAL_MAX_TICKS = 48
+NKPR_BURN_MAX_TICKS = 18
+NKPR_BURN_MIN_TICKS = 6
+NKPR_SLACK_MAX = 0.65
+NKPR_SLACK_MIN = 0.012
+NKPR_MIN_PAD_MAX = 16
+NKPR_MIN_PAD_MIN = 1
+
+
+def n_initial_visible_for_n(n_orders: int) -> int:
+    """Deterministic t=0 visible order count as a pure function of workload N."""
+    return min(int(n_orders), max(2, (int(n_orders) + 1) // 2))
+
+
+def burn_window_for_p(P: float) -> int:
+    """Burn window (seconds) as a pure linear function of Time Pressure P in [0, 1] (18s -> 6s)."""
+    p = float(P)
+    return int(round(NKPR_BURN_MAX_TICKS - (NKPR_BURN_MAX_TICKS - NKPR_BURN_MIN_TICKS) * p))
+
+
+def deadline_slack_for_p(P: float) -> float:
+    """Per-order fractional deadline slack sigma(P) as a pure exponential decay of P in [0, 1] (65% -> 1.2%)."""
+    p = float(P)
+    return float(NKPR_SLACK_MAX * ((NKPR_SLACK_MIN / NKPR_SLACK_MAX) ** p))
+
+
+def min_deadline_pad_for_p(P: float) -> int:
+    """Per-order minimum deadline pad p_min(P) as a pure exponential decay of P in [0, 1] (16s -> 1s)."""
+    p = float(P)
+    return max(NKPR_MIN_PAD_MIN, int(round(NKPR_MIN_PAD_MAX * ((NKPR_MIN_PAD_MIN / NKPR_MIN_PAD_MAX) ** p))))
+
+
+# Canonical 6-level pure (N, K, P, R) staircase — zero hidden per-level knobs!
 LEVEL_PRESETS: dict[str, dict[str, Any]] = {
-    "L1": {
-        "K": 1,
-        "P": 0.00,
-        "R": 0.00,
-        "n_orders": 2,
-        "n_initial_visible": 2,
-        "burn_window": 18,
-        "cook_time_range": (14, 22),
-        "arrival_range": (0, 0),
-        "deadline_slack": 0.65,
-        "min_deadline_pad": 16,
-        "label": "Serial Warmup",
-    },
-    "L2": {
-        "K": 2,
-        "P": 0.35,
-        "R": 0.25,
-        "n_orders": 3,
-        "n_initial_visible": 2,
-        "burn_window": 14,
-        "cook_time_range": (22, 34),
-        "arrival_range": (10, 20),
-        "deadline_slack": 0.24,
-        "min_deadline_pad": 9,
-        "label": "Basic Overlap",
-    },
-    "L3": {
-        "K": 2,
-        "P": 0.60,
-        "R": 0.40,
-        "n_orders": 4,
-        "n_initial_visible": 2,
-        "burn_window": 11,
-        "cook_time_range": (28, 44),
-        "arrival_range": (12, 28),
-        "deadline_slack": 0.12,
-        "min_deadline_pad": 5,
-        "label": "Multi-Wave Overlap",
-    },
-    "L4": {
-        "K": 3,
-        "P": 0.80,
-        "R": 0.50,
-        "n_orders": 5,
-        "n_initial_visible": 3,
-        "burn_window": 9,
-        "cook_time_range": (34, 54),
-        "arrival_range": (14, 36),
-        "deadline_slack": 0.055,
-        "min_deadline_pad": 3,
-        "label": "Tight Pipeline",
-    },
-    "L5": {
-        "K": 3,
-        "P": 0.92,
-        "R": 0.65,
-        "n_orders": 6,
-        "n_initial_visible": 4,
-        "burn_window": 7,
-        "cook_time_range": (40, 64),
-        "arrival_range": (16, 42),
-        "deadline_slack": 0.025,
-        "min_deadline_pad": 2,
-        "label": "High-Pressure Rush",
-    },
-    "L6": {
-        "K": 4,
-        "P": 1.00,
-        "R": 0.75,
-        "n_orders": 7,
-        "n_initial_visible": 4,
-        "burn_window": 6,
-        "cook_time_range": (46, 74),
-        "arrival_range": (16, 50),
-        "deadline_slack": 0.008,
-        "min_deadline_pad": 1,
-        "label": "Frontier Stress",
-    },
+    "L1": {"N": 2, "K": 1, "P": 0.00, "R": 0.00, "label": "Serial Warmup"},
+    "L2": {"N": 3, "K": 2, "P": 0.25, "R": 0.25, "label": "Basic Overlap"},
+    "L3": {"N": 4, "K": 2, "P": 0.50, "R": 0.40, "label": "Multi-Wave Overlap"},
+    "L4": {"N": 5, "K": 3, "P": 0.70, "R": 0.50, "label": "Tight Pipeline"},
+    "L5": {"N": 6, "K": 3, "P": 0.85, "R": 0.65, "label": "High-Pressure Rush"},
+    "L6": {"N": 7, "K": 4, "P": 1.00, "R": 0.75, "label": "Frontier Stress"},
 }
 
 INTERRUPT_EVENTS = frozenset({"order_arrived", "burned", "order_expired", "invalid_action", "terminal"})
