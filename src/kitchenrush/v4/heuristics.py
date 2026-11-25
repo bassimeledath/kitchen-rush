@@ -918,6 +918,109 @@ class OfflineWitnessPolicy(ReferencePolicy):
         return batch
 
 
+class BoundedWIPOraclePolicy(ReferencePolicy):
+    """Exact CP-SAT concurrency-bounded offline oracle capped at `max_wip` in-flight orders.
+
+    Designed to measure monotonically increasing concurrency across levels with zero heuristic
+    burn/deadlock noise: replays timestamped CP-SAT actions cleanly through KitchenEnv,
+    automatically re-synchronizing across mid-wait `order_arrived` and `order_expired` interrupts.
+    """
+
+    clairvoyant = True
+
+    def __init__(
+        self,
+        instance: Any,
+        *,
+        max_wip: int = 2,
+        time_limit_s: float = 3.0,
+        solver_seed: int = 42,
+    ) -> None:
+        if int(max_wip) < 1:
+            raise ValueError(f"max_wip must be >= 1, got {max_wip!r}")
+        self.instance = instance
+        self.max_wip = int(max_wip)
+        self.name = f"policy:oracle_wip_{self.max_wip}"
+        self._time_limit_s = float(time_limit_s)
+        self._solver_seed = int(solver_seed)
+        self._schedule: tuple[tuple[int, int, ToolCall], ...] | None = None
+        self._cursor = 0
+        self._last_sent_turn: int | None = None
+        self._sent_non_wait = False
+
+    def _ensure_solved(self) -> tuple[tuple[int, int, ToolCall], ...]:
+        if self._schedule is None:
+            from .exact_solver import solve_bounded_wip_oracle
+
+            res = solve_bounded_wip_oracle(
+                self.instance,
+                self.max_wip,
+                time_limit_s=self._time_limit_s,
+                solver_seed=self._solver_seed,
+            )
+            self._schedule = tuple(res["schedule"])
+        return self._schedule
+
+    def reset(self) -> None:
+        self._cursor = 0
+        self._last_sent_turn = None
+        self._sent_non_wait = False
+
+    def choose(self, static_ctx: dict[str, Any], dyn: dict[str, Any]) -> list[ToolCall]:
+        sched = self._ensure_solved()
+        lt = dyn.get("last_turn")
+        if lt is not None and lt.get("turn") != self._last_sent_turn:
+            self._last_sent_turn = lt.get("turn")
+            if self._sent_non_wait:
+                done_non_wait = sum(
+                    1 for c in lt.get("calls", []) if c.get("status") == "done" and c.get("name") != "wait"
+                )
+                self._cursor += done_non_wait
+                self._sent_non_wait = False
+
+        if self._cursor >= len(sched):
+            self._sent_non_wait = False
+            return [ToolCall("wait", {"seconds": MAX_WAIT_SECONDS})]
+
+        cur_tick = int(dyn["tick"])
+        next_start, _, next_call = sched[self._cursor]
+        if cur_tick < next_start:
+            self._sent_non_wait = False
+            return [ToolCall("wait", {"seconds": min(MAX_WAIT_SECONDS, next_start - cur_tick)})]
+
+        self._sent_non_wait = True
+        return [next_call]
+
+
+def measure_min_wip_required(
+    instance: Any,
+    *,
+    max_check: int | None = None,
+    time_limit_s: float = 2.0,
+) -> dict[str, Any]:
+    """Compute exact concurrency-cap curve {m: served/N} and minimum WIP needed for 100% clear."""
+    from .exact_solver import solve_bounded_wip_oracle
+
+    n = len(instance.orders)
+    hi = min(n, int(max_check)) if max_check is not None else n
+    curve: dict[int, float] = {}
+    served_by_m: dict[int, int] = {}
+    min_wip: int | None = None
+    for m in range(1, hi + 1):
+        res = solve_bounded_wip_oracle(instance, m, time_limit_s=time_limit_s)
+        srv = int(res["served"])
+        served_by_m[m] = srv
+        curve[m] = srv / n if n else 0.0
+        if srv == n and min_wip is None:
+            min_wip = m
+    return {
+        "n_orders": n,
+        "min_wip_to_clear": min_wip if min_wip is not None else n,
+        "served_by_wip": served_by_m,
+        "completion_by_wip": curve,
+    }
+
+
 def make_online_policy(name: str) -> ReferencePolicy:
     mapping = {
         "sequential": SequentialPolicy,

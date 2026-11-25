@@ -34,6 +34,7 @@ from .schema import (
     Order,
     Recipe,
     ToolCall,
+    nkpr_wave_sizes,
 )
 
 
@@ -75,6 +76,34 @@ def compute_abundant_peaks(
             if cur > mx:
                 mx = cur
         peaks[app] = mx
+    return peaks
+
+
+def compute_two_wave_peaks(
+    orders: tuple[Order, ...],
+    menu: dict[str, Recipe],
+    rules: dict[str, IngredientRule],
+) -> dict[str, int]:
+    """Max per-appliance earliest-feasible peak over any 2 consecutive balanced waves.
+
+    For N <= 2 * NKPR_MAX_WAVE_SIZE (L1..L7), this equals `compute_abundant_peaks(orders)`.
+    For unbounded large N (L10, L20), bounding peak estimation to 2 consecutive waves keeps
+    physical appliance slot counts realistic while letting cooked/slot scarcity grow with N.
+    """
+    sizes = nkpr_wave_sizes(len(orders))
+    if len(sizes) <= 2:
+        return compute_abundant_peaks(orders, menu, rules)
+    waves: list[tuple[Order, ...]] = []
+    idx = 0
+    for sz in sizes:
+        waves.append(orders[idx : idx + sz])
+        idx += sz
+    peaks: dict[str, int] = {}
+    for i in range(len(waves) - 1):
+        wp = compute_abundant_peaks(waves[i] + waves[i + 1], menu, rules)
+        for app, val in wp.items():
+            if val > peaks.get(app, 0):
+                peaks[app] = val
     return peaks
 
 

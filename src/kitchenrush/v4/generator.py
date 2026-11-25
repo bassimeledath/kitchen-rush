@@ -12,8 +12,21 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .calibrate import CalibrationResult, allocate_capacities, calibrate_candidate, compute_abundant_peaks
-from .exact_solver import ORTOOLS_VERSION, chunk_witness_batches, replay_verify_witness
+from .calibrate import (
+    CalibrationResult,
+    allocate_capacities,
+    calibrate_candidate,
+    compute_abundant_peaks,
+    compute_two_wave_peaks,
+)
+from .exact_solver import (
+    ORTOOLS_VERSION,
+    chunk_witness_batches,
+    peak_interval_concurrency,
+    replay_verify_witness,
+    schedule_to_actions,
+    solve_compact_wave_cpsat,
+)
 from .heuristics import SequentialPolicy, run_online_pipelined_witness
 from .recipes import UnsupportedK, generate_ingredient_rules, generate_recipe_menu, recipe_diagnostics, recipe_targets
 from .schema import (
@@ -25,9 +38,9 @@ from .schema import (
     MAX_ACTIONS,
     N_INITIAL_VISIBLE,
     N_ORDERS_DEFAULT,
-    NKPR_CAP_MAX,
     NKPR_COOK_MAX_TICKS,
     NKPR_COOK_MIN_TICKS,
+    NKPR_MAX_WAVE_SIZE,
     PROTOCOL,
     R_TOLERANCE,
     KitchenInstance,
@@ -39,6 +52,7 @@ from .schema import (
     deadline_pad_for_p,
     max_actions_for_n,
     nkpr_for_level,
+    nkpr_wave_sizes,
     parse_level_number,
 )
 
@@ -341,8 +355,9 @@ def generate_nkpr_kitchen(
     - N: workload (total orders, integer >= 2 — works for L1..L5, L10, L20, ...).
     - K: recipe complexity (1..4).
     - P: time pressure in [0, 1], driving burn_window(P), deadline_pad(P), and arrival_lead(P) in closed form.
-    - R: appliance scarcity in [0, 1], removing fraction R of spare appliance slots from a bounded kitchen (<= NKPR_CAP_MAX/app).
-    - Exact first-touch arrival anchoring prevents queue-backlog window inflation so cherry-picking/triage never inverts.
+    - R: appliance scarcity in [0, 1], removing fraction R of spare appliance slots from 2-wave concurrent peaks.
+    - Deterministic balanced-wave CP-SAT scheduling guarantees monotonically increasing concurrency
+      (min_wip: L1=1 -> L2=2 -> L3=3 -> L4=4 -> L5=5 -> ...) and tight non-bloated per-order windows.
     """
     if config_version != CONFIG_VERSION:
         raise ValueError(f"Unsupported config_version {config_version!r}; expected {CONFIG_VERSION!r}")
@@ -361,6 +376,7 @@ def generate_nkpr_kitchen(
     lead_s = arrival_lead_for_p(P_f)
     cook_min, cook_max = NKPR_COOK_MIN_TICKS, NKPR_COOK_MAX_TICKS
     act_cap = max_actions_for_n(N)
+    wave_sizes = nkpr_wave_sizes(N)
 
     rejections: list[dict[str, Any]] = []
     min_c = 1 if K == 1 else 3
@@ -386,8 +402,7 @@ def generate_nkpr_kitchen(
             for i in range(N)
         )
 
-        raw_peaks = compute_abundant_peaks(draft_orders, menu, rules)
-        peaks = {a: min(NKPR_CAP_MAX, p) for a, p in raw_peaks.items()}
+        peaks = compute_two_wave_peaks(draft_orders, menu, rules)
         rng_alloc = _deterministic_rng(seed, cand_id, config_version, salt=f"nkpr:alloc:{N}:{K}:{R_f:.6f}")
         caps, C, r_actual = allocate_capacities(peaks, R_f, rng_alloc)
         if C < min_c:
@@ -415,17 +430,46 @@ def generate_nkpr_kitchen(
             capacities=caps,
             horizon_tick=100_000,
         )
-        w = run_online_pipelined_witness(draft_inst, max_actions=act_cap)
-        if not w["ok"]:
-            rejections.append({
-                "candidate_id": cand_id,
-                "stage": "ONLINE_WITNESS",
-                "reason": f"served={w['served']}/{N} inv={w['invalids']} burn={w['burns']}",
-            })
+
+        # Solve each balanced wave via deterministic single-worker CP-SAT and stitch seamlessly
+        full_schedule: list[tuple[int, int, ToolCall]] = []
+        first_touch: dict[str, int] = {}
+        serve_ticks: dict[str, int] = {}
+        wave_statuses: list[str] = []
+        offset = 0
+        wave_failed = False
+        order_cursor = 0
+        for wi, wsz in enumerate(wave_sizes):
+            wave_orders = list(draft_orders[order_cursor : order_cursor + wsz])
+            order_cursor += wsz
+            w_res = solve_compact_wave_cpsat(
+                wave_orders,
+                menu,
+                rules,
+                caps,
+                time_limit_s=2.0,
+                horizon=400,
+                solver_seed=42 + wi,
+            )
+            if not w_res.get("ok"):
+                rejections.append({
+                    "candidate_id": cand_id,
+                    "stage": "WAVE_CPSAT",
+                    "reason": f"wave={wi} status={w_res.get('status')}",
+                })
+                wave_failed = True
+                break
+            wave_statuses.append(str(w_res["status"]))
+            for oid, ft_t in w_res["first_touch"].items():
+                first_touch[oid] = offset + int(ft_t)
+            for oid, sv_t in w_res["serve_ticks"].items():
+                serve_ticks[oid] = offset + int(sv_t)
+            for s_t, e_t, call in w_res["schedule"]:
+                full_schedule.append((offset + int(s_t), offset + int(e_t), call))
+            offset += int(w_res["makespan"])
+        if wave_failed:
             continue
 
-        serve_ticks: dict[str, int] = dict(w["serve_ticks"])
-        first_touch: dict[str, int] = dict(w["first_touch"])
         serial_serve_ticks: dict[str, int] | None = None
         if P_f <= 1e-9:
             serial_serve_ticks = _run_serial_serve_ticks(draft_inst, act_cap)
@@ -458,7 +502,8 @@ def generate_nkpr_kitchen(
         horizon_tick = max(o.deadline_tick for o in final_orders)
         inst = replace(draft_inst, orders=final_orders, horizon_tick=horizon_tick)
 
-        witness_actions = tuple(w["actions"])
+        arrival_ints = tuple(o.arrival_tick for o in final_orders if o.arrival_tick > 0)
+        witness_actions = schedule_to_actions(full_schedule, interrupt_ticks=arrival_ints)
         rep = replay_verify_witness(inst, witness_actions)
         if not rep["ok"]:
             rejections.append({"candidate_id": cand_id, "stage": "WITNESS_REPLAY", "reason": str(rep.get("reason"))})
@@ -471,6 +516,11 @@ def generate_nkpr_kitchen(
         )
         min_margin = min(o.deadline_tick - int(serve_ticks[o.order_id]) for o in final_orders)
         n_init = sum(1 for o in final_orders if o.arrival_tick == 0)
+        peak_active = peak_interval_concurrency([(o.arrival_tick, o.deadline_tick) for o in final_orders])
+        peak_inflight = peak_interval_concurrency([(first_touch[o.order_id], serve_ticks[o.order_id]) for o in final_orders])
+        order_windows = [o.deadline_tick - o.arrival_tick for o in final_orders]
+        avg_window = round(sum(order_windows) / len(order_windows), 2) if order_windows else 0.0
+        max_window = max(order_windows) if order_windows else 0
         batches = chunk_witness_batches(witness_actions)
 
         rejection_counts: dict[str, int] = {}
@@ -498,16 +548,21 @@ def generate_nkpr_kitchen(
                 "cook_time_range": [cook_min, cook_max],
                 "deadline_pad": pad_s,
                 "arrival_lead": lead_s,
-                "cap_max": NKPR_CAP_MAX,
+                "max_wave_size": NKPR_MAX_WAVE_SIZE,
+                "wave_sizes": list(wave_sizes),
                 "max_actions": act_cap,
-                "arrival_profile": "v4_nkpr_first_touch",
+                "arrival_profile": "v4_nkpr_wave_cpsat",
                 "allow_speculative_preparation": allow_speculative_preparation,
             },
             "accepted_candidate_id": cand_id,
             "total_candidates_attempted": len(rejections) + 1,
             "rejection_counts": rejection_counts,
             "rejections_sample": rejections[:25],
-            "solver_environment": {"witness": "burst_first_touch_online_witness", "ortools_version": ORTOOLS_VERSION},
+            "solver_environment": {
+                "witness": "deterministic_wave_cpsat",
+                "wave_statuses": wave_statuses,
+                "ortools_version": ORTOOLS_VERSION,
+            },
             "recipe_diagnostics": {rid: recipe_diagnostics(rec) for rid, rec in sorted(menu.items())},
             "arrival_ticks": [o.arrival_tick for o in final_orders],
             "diagnostics": {
@@ -522,6 +577,11 @@ def generate_nkpr_kitchen(
                 "total_slots": total_slots,
                 "cooked_per_slot": round(cooked_cnt / total_slots, 4) if total_slots else 0.0,
                 "util_lb": round(total_cook_time / (total_slots * horizon_tick), 4) if (total_slots and horizon_tick) else 0.0,
+                "wave_sizes": list(wave_sizes),
+                "peak_active_orders": int(peak_active),
+                "peak_inflight_orders": int(peak_inflight),
+                "avg_order_window_s": avg_window,
+                "max_order_window_s": int(max_window),
                 "burn_window": burn_window,
                 "cook_time_range": [cook_min, cook_max],
                 "deadline_pad": pad_s,

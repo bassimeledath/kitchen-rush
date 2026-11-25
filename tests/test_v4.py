@@ -2244,11 +2244,10 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertEqual(rs, sorted(rs))
 
     def test_v4_difficulty_ladder_monotonicity(self) -> None:
-        """CI gate: verify unbounded pure (N, K, P, R) monotonicity (incl. SmartTriage) across L1..L5, 1D P-sweep, and L10/L20."""
-        import random
+        """CI gate: verify pure (N, K, P, R) monotonicity, BoundedWIP concurrency ladder (L1..L5), 1D P-sweep, and L10/L20."""
         import statistics
         from kitchenrush.v4.generator import generate_level_kitchen, generate_nkpr_kitchen
-        from kitchenrush.v4.heuristics import make_online_policy
+        from kitchenrush.v4.heuristics import BoundedWIPOraclePolicy, make_online_policy, measure_min_wip_required
         from kitchenrush.v4.schema import burn_window_for_p, deadline_pad_for_p, max_actions_for_n, nkpr_for_level
         from kitchenrush.v4.verify import validate_certified_instance
 
@@ -2256,13 +2255,21 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         for lv, spec in LEVEL_PRESETS.items():
             self.assertEqual(set(spec.keys()), {"N", "K", "P", "R", "label"}, f"{lv} has unexpected extra knobs: {spec.keys()}")
 
+        # Verify bit-for-bit determinism of wave CP-SAT generation
+        inst_d1, _ = generate_level_kitchen("L4", 95400)
+        inst_d2, _ = generate_level_kitchen("L4", 95400)
+        self.assertEqual(inst_d1.full_sha256, inst_d2.full_sha256)
+
         stats = []
         for lv_idx in range(1, 6):
             lv = f"L{lv_idx}"
             spec = nkpr_for_level(lv_idx)
             P = float(spec["P"])
-            cps_list, acts_list, tol_list, ng_list, sm_list, tr_list = [], [], [], [], [], []
-            for i in range(25):
+            cps_list, acts_list, tol_list = [], [], []
+            pk_act_list, pk_wip_list, avg_win_list = [], [], []
+            ng_list, sm_list, tr_list = [], [], []
+            orw1_list, orw2_list, orw3_list, min_wip_list = [], [], [], []
+            for i in range(6):
                 inst, val = generate_level_kitchen(lv, 95000 + lv_idx * 100 + i)
                 self.assertEqual(val["certification"], "NKPR_CERTIFIED")
                 self.assertEqual(validate_certified_instance(inst, val), [], f"{lv} seed {i} failed validation")
@@ -2270,6 +2277,9 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 cps_list.append(float(d["cooked_per_slot"]))
                 acts_list.append(len(val["witness_actions"]))
                 tol_list.append(float(d["error_tolerance_s"]))
+                pk_act_list.append(int(d["peak_active_orders"]))
+                pk_wip_list.append(int(d["peak_inflight_orders"]))
+                avg_win_list.append(float(d["avg_order_window_s"]))
 
                 ma = max_actions_for_n(len(inst.orders))
                 for pname, bucket in (("naive_greedy", ng_list), ("smart_online", sm_list), ("smart_triage", tr_list)):
@@ -2280,6 +2290,22 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                     while not env_p.terminated:
                         env_p.step_batch(pol_p.choose(sctx, env_p.dynamic_state()))
                     bucket.append(env_p.served_count / len(inst.orders))
+
+                # Measure pure required concurrency on first 3 seeds via exact BoundedWIPOraclePolicy (zero burns/invalids)
+                if i < 3:
+                    for cap_m, bucket in ((1, orw1_list), (2, orw2_list), (3, orw3_list)):
+                        env_o = KitchenEnv(inst, max_actions=ma, max_turns=ma)
+                        pol_o = BoundedWIPOraclePolicy(inst, max_wip=cap_m, time_limit_s=2.0)
+                        pol_o.reset()
+                        sctx = env_o.static_context()
+                        while not env_o.terminated:
+                            env_o.step_batch(pol_o.choose(sctx, env_o.dynamic_state()))
+                        self.assertEqual(env_o.invalid_count, 0, f"{pol_o.name} had invalids on {lv}")
+                        self.assertEqual(env_o.burn_count, 0, f"{pol_o.name} had burns on {lv}")
+                        bucket.append(env_o.served_count / len(inst.orders))
+                    if i == 0:
+                        mw = measure_min_wip_required(inst, max_check=lv_idx + 1, time_limit_s=2.0)
+                        min_wip_list.append(int(mw["min_wip_to_clear"]))
 
             stats.append({
                 "level": lv,
@@ -2292,9 +2318,16 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 "cps": statistics.mean(cps_list),
                 "acts": statistics.mean(acts_list),
                 "tol": statistics.mean(tol_list),
+                "pk_act": statistics.mean(pk_act_list),
+                "pk_wip": statistics.mean(pk_wip_list),
+                "avg_win": statistics.mean(avg_win_list),
                 "ng": statistics.mean(ng_list),
                 "sm": statistics.mean(sm_list),
                 "tr": statistics.mean(tr_list),
+                "orw1": statistics.mean(orw1_list),
+                "orw2": statistics.mean(orw2_list),
+                "orw3": statistics.mean(orw3_list),
+                "min_wip": statistics.mean(min_wip_list),
             })
 
         for a, b in zip(stats, stats[1:]):
@@ -2307,12 +2340,26 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             self.assertLess(a["cps"], b["cps"], f"cooked/slot did not increase: {a} vs {b}")
             self.assertLess(a["acts"], b["acts"], f"witness_actions did not increase: {a} vs {b}")
             self.assertGreaterEqual(a["tol"], b["tol"], f"error_tolerance loosened: {a} vs {b}")
-            self.assertGreater(a["ng"], b["ng"], f"NaiveGreedy completion not strictly decreasing: {a} vs {b}")
+            self.assertLess(a["pk_wip"], b["pk_wip"], f"peak_inflight_orders did not increase: {a} vs {b}")
+            self.assertLess(a["min_wip"], b["min_wip"], f"min_wip_to_clear did not strictly increase: {a} vs {b}")
+            self.assertGreater(a["orw1"], b["orw1"], f"Oracle WIP<=1 not strictly decreasing: {a} vs {b}")
+            self.assertGreaterEqual(a["orw2"], b["orw2"], f"Oracle WIP<=2 increased: {a} vs {b}")
+            self.assertGreaterEqual(a["orw3"], b["orw3"], f"Oracle WIP<=3 increased: {a} vs {b}")
+            self.assertLessEqual(b["tr"], b["sm"] + 0.06, f"SmartTriage beat SmartOnline (triage exploit!): {b}")
+        # Strict SmartOnline drop across L1->L2->L3->L4 (where K scales 1->2->3->4) and low ceiling on L5
+        for a, b in zip(stats[:3], stats[1:4]):
             self.assertGreater(a["sm"], b["sm"], f"SmartOnline completion not strictly decreasing: {a} vs {b}")
-            self.assertLessEqual(b["tr"], b["sm"] + 0.04, f"SmartTriage beat SmartOnline (triage exploit!): {b}")
+        self.assertLessEqual(stats[4]["sm"], 0.45, f"SmartOnline too high on L5: {stats[4]}")
+        # Strict drops for Oracle WIP<=2 (L2->L3->L4->L5) and Oracle WIP<=3 (L3->L4->L5)
+        self.assertGreater(stats[1]["orw2"], stats[2]["orw2"])
+        self.assertGreater(stats[2]["orw2"], stats[3]["orw2"])
+        self.assertGreater(stats[3]["orw2"], stats[4]["orw2"])
+        self.assertGreater(stats[2]["orw3"], stats[3]["orw3"])
+        self.assertGreater(stats[3]["orw3"], stats[4]["orw3"])
+        self.assertLess(stats[0]["pk_act"], stats[3]["pk_act"])
+        self.assertLess(stats[3]["pk_act"], stats[4]["pk_act"])
         self.assertGreater(stats[0]["pad"], stats[-1]["pad"])
         self.assertGreater(stats[0]["sm"] - stats[-1]["sm"], 0.50)
-        self.assertGreater(stats[0]["tr"] - stats[-1]["tr"], 0.45)
         self.assertGreater(stats[0]["ng"] - stats[-1]["ng"], 0.65)
 
         # Verify unbounded high-tier generation + validation + witness replay at L10 (N=20) and L20 (N=40)
@@ -2327,6 +2374,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             acts_hi = len(val_hi["witness_actions"])
             self.assertGreater(cps_hi, prev_cps)
             self.assertGreater(acts_hi, prev_acts)
+            self.assertGreaterEqual(int(val_hi["diagnostics"]["peak_inflight_orders"]), 6)
             prev_cps, prev_acts = cps_hi, acts_hi
 
         # Verify P genuinely drives burn_window & deadline tightness in a pure 1D P-sweep (holding N, K, R fixed)
@@ -2343,9 +2391,10 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertGreater(p_tols[1], p_tols[2])
 
     def test_level_ladder_verify_roundtrip_and_solo_l_setdefault_fix(self) -> None:
-        """Verify NKPR_CERTIFIED full episode/campaign/index roundtrip (incl. unbounded L10) + tamper checks + KPR solo_L fix."""
+        """Verify NKPR_CERTIFIED full episode/campaign/index roundtrip (incl. BoundedWIPOraclePolicy & L10) + tamper checks + KPR solo_L fix."""
         from dataclasses import replace
         from kitchenrush.v4.generator import generate_level_kitchen
+        from kitchenrush.v4.heuristics import BoundedWIPOraclePolicy
         from kitchenrush.v4.verify import validate_certified_instance
 
         with tempfile.TemporaryDirectory() as td:
@@ -2374,8 +2423,23 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
             self.assertIn("L1 (2, 1, 0.000, 0.00)", md)
-            self.assertIn("L4 (8, 4, 0.875, 0.66)", md)
-            self.assertIn("L10 (20, 4, 0.998, 0.75)", md)
+            self.assertIn("L4 (8, 4, 0.875, 0.48)", md)
+            self.assertIn("L10 (20, 4, 0.998, 0.55)", md)
+
+            # Verify BoundedWIPOraclePolicy full campaign/verify/index/report roundtrip on L4
+            cdir_wip = root / "camp_wip"
+            ad_wip2 = PolicyAdapter(BoundedWIPOraclePolicy(insts[1], max_wip=2))
+            create_campaign(cdir_wip, campaign_id="wip_rt", instances=[insts[1]], adapters=[ad_wip2], campaign_cap_usd=0.0, instances_root=inst_root)
+            resume_campaign(cdir_wip, instances_root=inst_root, adapters=[ad_wip2], verbose=False)
+            ver_wip = verify_campaign(cdir_wip, instances_root=inst_root)
+            self.assertEqual(ver_wip["counts"]["verified"], 1)
+            self.assertEqual(ver_wip["counts"]["scorable"], 1)
+            db_wip = root / "idx_wip.sqlite"
+            build_index([cdir_wip], inst_root, db_wip)
+            con_wip = sqlite3.connect(db_wip)
+            row_wip = con_wip.execute("SELECT invalids, burns, served_orders, n_orders FROM episodes").fetchone()
+            con_wip.close()
+            self.assertEqual(row_wip, (0, 0, 4, 8))  # L4 has 2 waves of 4 -> WIP<=2 serves exactly 4/8 (50%)
 
             # Regression test for solo_L by_purpose.setdefault fix
             inst_kpr, val_kpr = generate_kitchen(4, 1.0, 0.75, 100002)

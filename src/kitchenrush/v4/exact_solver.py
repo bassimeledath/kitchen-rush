@@ -450,3 +450,440 @@ def replay_verify_witness(
         "final_tick": env.tick,
         "terminal_state_hash": env.state_hash(),
     }
+
+
+def peak_interval_concurrency(intervals: list[tuple[int, int]]) -> int:
+    """Compute exact peak overlap of half-open [start, end) intervals (-1 before +1 at ties)."""
+    pts: list[tuple[int, int]] = []
+    for a, b in intervals:
+        if b > a:
+            pts.append((int(a), 1))
+            pts.append((int(b), -1))
+    pts.sort(key=lambda x: (x[0], x[1]))
+    cur = mx = 0
+    for _, delta in pts:
+        cur += delta
+        if cur > mx:
+            mx = cur
+    return mx
+
+
+def schedule_to_actions(
+    schedule: tuple[tuple[int, int, ToolCall], ...] | list[tuple[int, int, ToolCall]],
+    *,
+    interrupt_ticks: tuple[int, ...] | list[int] = (),
+) -> tuple[ToolCall, ...]:
+    """Convert timestamped (start_tick, end_tick, ToolCall) tuples into exact wait-split actions.
+
+    Splits any `wait` that would span across a known `interrupt_tick` (e.g. `order_arrived`)
+    so sequential replay stays synchronized to the exact tick.
+    """
+    ints = sorted({int(t) for t in interrupt_ticks if int(t) > 0})
+    actions: list[ToolCall] = []
+    cur_t = 0
+    for s_t, e_t, call in schedule:
+        while cur_t < s_t:
+            next_int = next((t for t in ints if cur_t < t < s_t), None)
+            target_t = min(s_t, next_int) if next_int is not None else s_t
+            gap = target_t - cur_t
+            while gap > 0:
+                chunk = min(MAX_WAIT_SECONDS, gap)
+                actions.append(ToolCall("wait", {"seconds": chunk}))
+                cur_t += chunk
+                gap -= chunk
+        actions.append(call)
+        cur_t = e_t
+    return tuple(actions)
+
+
+def _extract_timestamped_schedule(
+    nodes: list[_Node],
+    start_vals: list[int],
+    end_vals: list[int],
+    included_orders: set[int] | None = None,
+) -> tuple[tuple[int, int, ToolCall], ...]:
+    idxs = [i for i, nd in enumerate(nodes) if included_orders is None or nd.oi in included_orders]
+    idxs.sort(key=lambda i: (start_vals[i], end_vals[i]))
+    out: list[tuple[int, int, ToolCall]] = []
+    for idx in idxs:
+        nd = nodes[idx]
+        if nd.kind == "collect":
+            call = ToolCall("collect", {"ingredient": nd.ing})
+        elif nd.kind == "chop":
+            call = ToolCall("chop", {"ingredient": nd.ing})
+        elif nd.kind == "cook":
+            call = ToolCall("cook", {"ingredient": nd.ing})
+        elif nd.kind == "pickup":
+            call = ToolCall("collect_cooked", {"ingredient": nd.ing})
+        elif nd.kind == "plate":
+            call = ToolCall("plate", {"recipe_id": nd.rid})
+        elif nd.kind == "serve":
+            call = ToolCall("serve", {"order_id": nd.oid})
+        else:  # pragma: no cover
+            raise ValueError(f"Unknown node kind {nd.kind!r}")
+        out.append((start_vals[idx], end_vals[idx], call))
+    return tuple(out)
+
+
+def solve_compact_wave_cpsat(
+    orders: list[Order],
+    menu: dict[str, Recipe],
+    rules: dict[str, IngredientRule],
+    capacities: dict[str, int],
+    *,
+    time_limit_s: float = 2.0,
+    horizon: int = 400,
+    solver_seed: int = 42,
+    max_wip: int | None = None,
+) -> dict[str, Any]:
+    """Deterministic single-worker CP-SAT minimizing (makespan, sum of per-order spans).
+
+    Minimizing makespan packs maximum within-wave concurrency; the secondary sum-of-spans
+    term keeps each order's active window [first_touch, serve] as compact as physically
+    possible so no order accumulates artificial triage slack.
+    """
+    _require_ortools()
+    t0 = time.perf_counter()
+
+    nodes: list[_Node] = []
+    item_n: dict[tuple[int, int], dict[str, int]] = {}
+    ord_n: dict[int, dict[str, int]] = {}
+    for oi, o in enumerate(orders):
+        for ji, it in enumerate(menu[o.recipe_id].ingredients):
+            d: dict[str, int] = {}
+            d["collect"] = len(nodes)
+            nodes.append(_Node(len(nodes), oi, "collect", DUR_SHORT, ing=it.ingredient))
+            if it.chop:
+                d["chop"] = len(nodes)
+                nodes.append(_Node(len(nodes), oi, "chop", DUR_LONG, ing=it.ingredient))
+            if it.cook is not None:
+                d["cook"] = len(nodes)
+                nodes.append(_Node(len(nodes), oi, "cook", DUR_SHORT, ing=it.ingredient, app=it.cook))
+                d["pickup"] = len(nodes)
+                nodes.append(_Node(len(nodes), oi, "pickup", DUR_SHORT, ing=it.ingredient, app=it.cook))
+            item_n[(oi, ji)] = d
+        pl = len(nodes)
+        nodes.append(_Node(pl, oi, "plate", DUR_LONG, rid=o.recipe_id))
+        sv = len(nodes)
+        nodes.append(_Node(sv, oi, "serve", DUR_SHORT, oid=o.order_id))
+        ord_n[oi] = {"plate": pl, "serve": sv}
+
+    n_nodes = len(nodes)
+    model = cp_model.CpModel()
+    start = [model.NewIntVar(0, horizon, f"s_{i}") for i in range(n_nodes)]
+    end = [model.NewIntVar(0, horizon, f"e_{i}") for i in range(n_nodes)]
+    chef_ivs = []
+    for i, nd in enumerate(nodes):
+        model.Add(end[i] == start[i] + nd.dur)
+        chef_ivs.append(model.NewFixedSizeIntervalVar(start[i], nd.dur, f"c_{i}"))
+    model.AddNoOverlap(chef_ivs)
+
+    cook_ivs: dict[str, list[Any]] = {app: [] for app in APPLIANCES}
+    hand_ivs: list[tuple[int, Any, bool]] = []
+    ft_vars = []
+    sv_vars = []
+    wip_ivs = []
+
+    for oi, o in enumerate(orders):
+        pl, sv = ord_n[oi]["plate"], ord_n[oi]["serve"]
+        collect_starts = []
+        for ji, _ in enumerate(menu[o.recipe_id].ingredients):
+            c_idx = item_n[(oi, ji)]["collect"]
+            collect_starts.append(start[c_idx])
+            if o.arrival_tick > 0:
+                model.Add(start[c_idx] >= o.arrival_tick)
+        if o.arrival_tick > 0:
+            model.Add(start[pl] >= o.arrival_tick)
+            model.Add(start[sv] >= o.arrival_tick)
+
+        ft = model.NewIntVar(0, horizon, f"ft_{oi}")
+        model.AddMinEquality(ft, collect_starts)
+        ft_vars.append(ft)
+        sv_vars.append(end[sv])
+
+        if max_wip is not None:
+            wd = model.NewIntVar(1, horizon, f"wd_{oi}")
+            model.Add(wd == end[sv] - ft)
+            wip_ivs.append(model.NewIntervalVar(ft, wd, end[sv], f"wip_{oi}"))
+
+        model.Add(start[sv] >= end[pl])
+        dd = model.NewIntVar(DUR_SHORT, horizon, f"dd_{oi}")
+        model.Add(dd == end[sv] - end[pl])
+        hand_ivs.append((oi, model.NewIntervalVar(end[pl], dd, end[sv], f"div_{oi}"), False))
+
+        for ji, it in enumerate(menu[o.recipe_id].ingredients):
+            d = item_n[(oi, ji)]
+            c_idx = d["collect"]
+            last = c_idx
+            if "chop" in d:
+                model.Add(start[d["chop"]] >= end[c_idx])
+                last = d["chop"]
+            if "cook" in d:
+                ck, pk = d["cook"], d["pickup"]
+                model.Add(start[ck] >= end[last])
+                ct = rules[it.ingredient].cook_time
+                bw = rules[it.ingredient].burn_window
+                model.Add(start[pk] >= end[ck] + ct)
+                model.Add(start[pk] <= end[ck] + ct + bw - 1)
+                model.Add(start[pl] >= end[pk])
+
+                sd = model.NewIntVar(ct + DUR_SHORT, ct + DUR_SHORT + bw - 1, f"sd_{oi}_{ji}")
+                model.Add(sd == start[pk] - start[ck])
+                cook_ivs[it.cook].append(model.NewIntervalVar(start[ck], sd, start[pk], f"siv_{oi}_{ji}"))
+
+                h1d = model.NewIntVar(DUR_SHORT, horizon, f"h1d_{oi}_{ji}")
+                model.Add(h1d == end[ck] - start[c_idx])
+                hand_ivs.append((oi, model.NewIntervalVar(start[c_idx], h1d, end[ck], f"h1_{oi}_{ji}"), True))
+
+                h2d = model.NewIntVar(DUR_SHORT, horizon, f"h2d_{oi}_{ji}")
+                model.Add(h2d == end[pl] - start[pk])
+                hand_ivs.append((oi, model.NewIntervalVar(start[pk], h2d, end[pl], f"h2_{oi}_{ji}"), True))
+            else:
+                model.Add(start[pl] >= end[last])
+                hd = model.NewIntVar(DUR_SHORT, horizon, f"hd_{oi}_{ji}")
+                model.Add(hd == end[pl] - start[c_idx])
+                hand_ivs.append((oi, model.NewIntervalVar(start[c_idx], hd, end[pl], f"h_{oi}_{ji}"), True))
+
+    for app, ivs in cook_ivs.items():
+        if ivs:
+            cap = capacities[app]
+            if cap == 1:
+                model.AddNoOverlap(ivs)
+            else:
+                model.AddCumulative(ivs, [1] * len(ivs), cap)
+
+    model.AddCumulative([iv for _, iv, _ in hand_ivs], [1] * len(hand_ivs), MAX_HANDS)
+    if max_wip is not None and wip_ivs:
+        model.AddCumulative(wip_ivs, [1] * len(wip_ivs), int(max_wip))
+
+    if len(orders) > 1:
+        for oi in range(len(orders)):
+            pl = ord_n[oi]["plate"]
+            for o_other, iv_other, is_unplated in hand_ivs:
+                if not is_unplated or o_other == oi:
+                    continue
+                b = model.NewBoolVar(f"pe_{oi}_{iv_other.Name()}")
+                model.Add(iv_other.EndExpr() <= start[pl]).OnlyEnforceIf(b)
+                model.Add(iv_other.StartExpr() >= end[pl]).OnlyEnforceIf(b.Not())
+
+    ms = model.NewIntVar(0, horizon, "makespan")
+    model.AddMaxEquality(ms, sv_vars)
+    spans = []
+    for oi in range(len(orders)):
+        sp = model.NewIntVar(0, horizon, f"sp_{oi}")
+        model.Add(sp == sv_vars[oi] - ft_vars[oi])
+        spans.append(sp)
+    model.Minimize(ms * 10000 + sum(spans))
+
+    solver = cp_model.CpSolver()
+    solver.parameters.max_deterministic_time = time_limit_s
+    solver.parameters.max_time_in_seconds = max(30.0, 5.0 * time_limit_s)
+    solver.parameters.num_search_workers = 1
+    solver.parameters.random_seed = solver_seed
+    st = solver.Solve(model)
+    elapsed = time.perf_counter() - t0
+    status = solver.StatusName(st)
+
+    if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return {"ok": False, "status": status, "solve_s": round(elapsed, 4)}
+
+    s_vals = [int(solver.Value(v)) for v in start]
+    e_vals = [int(solver.Value(v)) for v in end]
+    sched = _extract_timestamped_schedule(nodes, s_vals, e_vals)
+    first_touch = {orders[oi].order_id: int(solver.Value(ft_vars[oi])) for oi in range(len(orders))}
+    serve_ticks = {orders[oi].order_id: int(solver.Value(sv_vars[oi])) for oi in range(len(orders))}
+    return {
+        "ok": True,
+        "status": status,
+        "makespan": int(solver.Value(ms)),
+        "first_touch": first_touch,
+        "serve_ticks": serve_ticks,
+        "schedule": sched,
+        "solve_s": round(elapsed, 4),
+    }
+
+
+def solve_bounded_wip_oracle(
+    instance: KitchenInstance,
+    max_wip: int,
+    *,
+    time_limit_s: float = 3.0,
+    solver_seed: int = 42,
+) -> dict[str, Any]:
+    """Exact CP-SAT concurrency-bounded oracle maximizing on-time orders with <= max_wip in flight.
+
+    Because this oracle has zero burn mistakes, zero hand-deadlock noise, and full visibility,
+    its order completion rate isolates pure required concurrency: as level concurrency grows
+    above `max_wip`, `oracle_wip_<max_wip>` order completion must strictly decrease.
+    """
+    _require_ortools()
+    if int(max_wip) < 1:
+        raise ValueError(f"max_wip must be >= 1, got {max_wip!r}")
+    t0 = time.perf_counter()
+
+    orders = list(instance.orders)
+    menu = instance.menu
+    rules = instance.ingredient_rules
+    capacities = instance.capacities
+    horizon = max(int(instance.horizon_tick) + 2, 10)
+
+    nodes: list[_Node] = []
+    item_n: dict[tuple[int, int], dict[str, int]] = {}
+    ord_n: dict[int, dict[str, int]] = {}
+    for oi, o in enumerate(orders):
+        for ji, it in enumerate(menu[o.recipe_id].ingredients):
+            d: dict[str, int] = {}
+            d["collect"] = len(nodes)
+            nodes.append(_Node(len(nodes), oi, "collect", DUR_SHORT, ing=it.ingredient))
+            if it.chop:
+                d["chop"] = len(nodes)
+                nodes.append(_Node(len(nodes), oi, "chop", DUR_LONG, ing=it.ingredient))
+            if it.cook is not None:
+                d["cook"] = len(nodes)
+                nodes.append(_Node(len(nodes), oi, "cook", DUR_SHORT, ing=it.ingredient, app=it.cook))
+                d["pickup"] = len(nodes)
+                nodes.append(_Node(len(nodes), oi, "pickup", DUR_SHORT, ing=it.ingredient, app=it.cook))
+            item_n[(oi, ji)] = d
+        pl = len(nodes)
+        nodes.append(_Node(pl, oi, "plate", DUR_LONG, rid=o.recipe_id))
+        sv = len(nodes)
+        nodes.append(_Node(sv, oi, "serve", DUR_SHORT, oid=o.order_id))
+        ord_n[oi] = {"plate": pl, "serve": sv}
+
+    n_nodes = len(nodes)
+    model = cp_model.CpModel()
+    start = [model.NewIntVar(0, horizon, f"s_{i}") for i in range(n_nodes)]
+    end = [model.NewIntVar(0, horizon, f"e_{i}") for i in range(n_nodes)]
+    served_b = [model.NewBoolVar(f"srv_{oi}") for oi in range(len(orders))]
+
+    chef_ivs = []
+    for i, nd in enumerate(nodes):
+        model.Add(end[i] == start[i] + nd.dur)
+        chef_ivs.append(model.NewOptionalFixedSizeIntervalVar(start[i], nd.dur, served_b[nd.oi], f"c_{i}"))
+    model.AddNoOverlap(chef_ivs)
+
+    cook_ivs: dict[str, list[Any]] = {app: [] for app in APPLIANCES}
+    hand_ivs: list[tuple[int, Any, bool]] = []
+    wip_ivs = []
+
+    for oi, o in enumerate(orders):
+        pl, sv = ord_n[oi]["plate"], ord_n[oi]["serve"]
+        pres = served_b[oi]
+        collect_starts = []
+        for ji, _ in enumerate(menu[o.recipe_id].ingredients):
+            c_idx = item_n[(oi, ji)]["collect"]
+            collect_starts.append(start[c_idx])
+            if not instance.allow_speculative_preparation and o.arrival_tick > 0:
+                model.Add(start[c_idx] >= o.arrival_tick).OnlyEnforceIf(pres)
+        if not instance.allow_speculative_preparation and o.arrival_tick > 0:
+            model.Add(start[pl] >= o.arrival_tick).OnlyEnforceIf(pres)
+        if o.arrival_tick > 0:
+            model.Add(start[sv] >= o.arrival_tick).OnlyEnforceIf(pres)
+
+        ft = model.NewIntVar(0, horizon, f"ft_{oi}")
+        model.AddMinEquality(ft, collect_starts)
+        wd = model.NewIntVar(1, horizon, f"wd_{oi}")
+        model.Add(wd == end[sv] - ft)
+        wip_ivs.append(model.NewOptionalIntervalVar(ft, wd, end[sv], pres, f"wip_{oi}"))
+
+        model.Add(start[sv] >= end[pl])
+        model.Add(end[sv] <= o.deadline_tick).OnlyEnforceIf(pres)
+        dd = model.NewIntVar(DUR_SHORT, horizon, f"dd_{oi}")
+        model.Add(dd == end[sv] - end[pl])
+        hand_ivs.append((oi, model.NewOptionalIntervalVar(end[pl], dd, end[sv], pres, f"div_{oi}"), False))
+
+        for ji, it in enumerate(menu[o.recipe_id].ingredients):
+            d = item_n[(oi, ji)]
+            c_idx = d["collect"]
+            last = c_idx
+            if "chop" in d:
+                model.Add(start[d["chop"]] >= end[c_idx])
+                last = d["chop"]
+            if "cook" in d:
+                ck, pk = d["cook"], d["pickup"]
+                model.Add(start[ck] >= end[last])
+                ct = rules[it.ingredient].cook_time
+                bw = rules[it.ingredient].burn_window
+                model.Add(start[pk] >= end[ck] + ct)
+                model.Add(start[pk] <= end[ck] + ct + bw - 1)
+                model.Add(start[pl] >= end[pk])
+
+                sd = model.NewIntVar(ct + DUR_SHORT, ct + DUR_SHORT + bw - 1, f"sd_{oi}_{ji}")
+                model.Add(sd == start[pk] - start[ck])
+                cook_ivs[it.cook].append(model.NewOptionalIntervalVar(start[ck], sd, start[pk], pres, f"siv_{oi}_{ji}"))
+
+                h1d = model.NewIntVar(DUR_SHORT, horizon, f"h1d_{oi}_{ji}")
+                model.Add(h1d == end[ck] - start[c_idx])
+                hand_ivs.append((oi, model.NewOptionalIntervalVar(start[c_idx], h1d, end[ck], pres, f"h1_{oi}_{ji}"), True))
+
+                h2d = model.NewIntVar(DUR_SHORT, horizon, f"h2d_{oi}_{ji}")
+                model.Add(h2d == end[pl] - start[pk])
+                hand_ivs.append((oi, model.NewOptionalIntervalVar(start[pk], h2d, end[pl], pres, f"h2_{oi}_{ji}"), True))
+            else:
+                model.Add(start[pl] >= end[last])
+                hd = model.NewIntVar(DUR_SHORT, horizon, f"hd_{oi}_{ji}")
+                model.Add(hd == end[pl] - start[c_idx])
+                hand_ivs.append((oi, model.NewOptionalIntervalVar(start[c_idx], hd, end[pl], pres, f"h_{oi}_{ji}"), True))
+
+    for app, ivs in cook_ivs.items():
+        if ivs:
+            cap = capacities[app]
+            if cap == 1:
+                model.AddNoOverlap(ivs)
+            else:
+                model.AddCumulative(ivs, [1] * len(ivs), cap)
+
+    model.AddCumulative([iv for _, iv, _ in hand_ivs], [1] * len(hand_ivs), MAX_HANDS)
+    model.AddCumulative(wip_ivs, [1] * len(wip_ivs), int(max_wip))
+
+    if len(orders) > 1:
+        for oi in range(len(orders)):
+            pl = ord_n[oi]["plate"]
+            for o_other, iv_other, is_unplated in hand_ivs:
+                if not is_unplated or o_other == oi:
+                    continue
+                b = model.NewBoolVar(f"pe_{oi}_{iv_other.Name()}")
+                both = [served_b[oi], served_b[o_other]]
+                model.Add(iv_other.EndExpr() <= start[pl]).OnlyEnforceIf(both + [b])
+                model.Add(iv_other.StartExpr() >= end[pl]).OnlyEnforceIf(both + [b.Not()])
+
+    model.Maximize(sum(served_b))
+
+    solver = cp_model.CpSolver()
+    solver.parameters.max_deterministic_time = time_limit_s
+    solver.parameters.max_time_in_seconds = max(30.0, 5.0 * time_limit_s)
+    solver.parameters.num_search_workers = 1
+    solver.parameters.random_seed = solver_seed
+    st = solver.Solve(model)
+    elapsed = time.perf_counter() - t0
+    status = solver.StatusName(st)
+
+    if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return {
+            "ok": False,
+            "status": status,
+            "max_wip": int(max_wip),
+            "served": 0,
+            "total": len(orders),
+            "order_completion": 0.0,
+            "served_order_ids": (),
+            "schedule": (),
+            "solve_s": round(elapsed, 4),
+        }
+
+    included = {oi for oi in range(len(orders)) if solver.Value(served_b[oi]) == 1}
+    s_vals = [int(solver.Value(v)) for v in start]
+    e_vals = [int(solver.Value(v)) for v in end]
+    sched = _extract_timestamped_schedule(nodes, s_vals, e_vals, included_orders=included)
+    served_ids = tuple(orders[oi].order_id for oi in sorted(included))
+    return {
+        "ok": True,
+        "status": status,
+        "max_wip": int(max_wip),
+        "served": len(included),
+        "total": len(orders),
+        "order_completion": len(included) / len(orders) if orders else 0.0,
+        "served_order_ids": served_ids,
+        "schedule": sched,
+        "solve_s": round(elapsed, 4),
+    }

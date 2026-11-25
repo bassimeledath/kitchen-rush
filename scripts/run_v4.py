@@ -27,7 +27,12 @@ from kitchenrush.v4.generator import (  # noqa: E402
     load_instance,
     save_instance,
 )
-from kitchenrush.v4.heuristics import OfflineWitnessPolicy, ReferencePolicy, make_online_policy  # noqa: E402
+from kitchenrush.v4.heuristics import (  # noqa: E402
+    BoundedWIPOraclePolicy,
+    OfflineWitnessPolicy,
+    ReferencePolicy,
+    make_online_policy,
+)
 from kitchenrush.v4.index import build_index  # noqa: E402
 from kitchenrush.v4.metrics import format_markdown_report, summarize_from_db  # noqa: E402
 from kitchenrush.v4.replay import export_v4_replay  # noqa: E402
@@ -54,6 +59,7 @@ MODELS: dict[str, ModelSpec] = {
     # --- Budget / Small ---
     "gpt-6-luna-low": _spec("gpt-6-luna-low", "openai/gpt-6-luna", "small", 0.10, 0.50, "low"),
     "claude-haiku-5.5-low": _spec("claude-haiku-5.5-low", "anthropic/claude-haiku-5.5", "small", 0.10, 0.50, "low"),
+    "claude-haiku-5.5-medium": _spec("claude-haiku-5.5-medium", "anthropic/claude-haiku-5.5", "small", 0.10, 0.50, "medium"),
     "gemini-3.5-flash-lite-low": _spec("gemini-3.5-flash-lite-low", "google/gemini-3.5-flash-lite", "small", 0.30, 2.50, "low"),
     "gemini-3.8-flash-low": _spec("gemini-3.8-flash-low", "google/gemini-3.8-flash", "small", 0.825, 4.125, "low"),
     "gemini-3.8-flash-medium": _spec("gemini-3.8-flash-medium", "google/gemini-3.8-flash", "medium", 0.825, 4.125, "medium"),
@@ -189,6 +195,39 @@ class _InstanceWitnessRouter(ReferencePolicy):
         return self._inner.choose(static_ctx, dyn)
 
 
+class _InstanceOracleWIPRouter(ReferencePolicy):
+    """Per-instance clairvoyant BoundedWIP CP-SAT oracle wrapper for multi-instance baseline campaigns."""
+
+    clairvoyant = True
+
+    def __init__(self, instances_by_sig: dict[str, Any], max_wip: int) -> None:
+        self.max_wip = int(max_wip)
+        self.name = f"policy:oracle_wip_{self.max_wip}"
+        self._by_sig = instances_by_sig
+        self._cache: dict[str, BoundedWIPOraclePolicy] = {}
+        self._inner: BoundedWIPOraclePolicy | None = None
+
+    def reset(self) -> None:
+        self._inner = None
+
+    def choose(self, static_ctx: dict[str, Any], dyn: dict[str, Any]) -> list[ToolCall]:
+        if self._inner is None:
+            t0_orders = [(o["order_id"], o["recipe_id"], int(o["deadline_tick"])) for o in dyn.get("orders", [])]
+            key = _witness_router_key(
+                static_ctx["menu"],
+                static_ctx["appliance_slots"],
+                static_ctx["ingredient_rules"],
+                t0_orders,
+            )
+            pol = self._cache.get(key)
+            if pol is None:
+                pol = BoundedWIPOraclePolicy(self._by_sig[key], max_wip=self.max_wip)
+                self._cache[key] = pol
+            pol.reset()
+            self._inner = pol
+        return self._inner.choose(static_ctx, dyn)
+
+
 def cmd_build_bank(args: argparse.Namespace) -> None:
     out = Path(args.bank)
     if out.exists() and not getattr(args, "force", False):
@@ -226,6 +265,8 @@ def cmd_build_bank(args: argparse.Namespace) -> None:
                 "n_orders": len(inst.orders),
                 "burn_window": bw,
                 "cooked_per_slot": diag.get("cooked_per_slot"),
+                "peak_active_orders": diag.get("peak_active_orders"),
+                "peak_inflight_orders": diag.get("peak_inflight_orders"),
                 "error_tolerance_s": diag.get("error_tolerance_s"),
                 "seed": seed,
             })
@@ -298,8 +339,24 @@ def cmd_run_baselines(args: argparse.Namespace) -> None:
 
     policy_names = [x.strip() for x in args.policies.split(",") if x.strip()]
     adapters: list[PolicyAdapter] = []
+    inst_by_sig: dict[str, Any] | None = None
+
+    def _get_inst_by_sig() -> dict[str, Any]:
+        nonlocal inst_by_sig
+        if inst_by_sig is None:
+            inst_by_sig = {}
+            for inst, _ in loaded:
+                ctx = KitchenEnv(inst).static_context()
+                t0_orders = [(o.order_id, o.recipe_id, o.deadline_tick) for o in inst.orders if o.arrival_tick == 0]
+                key = _witness_router_key(ctx["menu"], ctx["appliance_slots"], ctx["ingredient_rules"], t0_orders)
+                if key in inst_by_sig and inst_by_sig[key].full_sha256 != inst.full_sha256:
+                    raise ValueError(f"Oracle WIP router key collision for instance {inst.instance_id}")
+                inst_by_sig[key] = inst
+        return inst_by_sig
+
     for name in policy_names:
-        if name in ("offline_witness", "policy:offline_witness_clairvoyant"):
+        norm = name.replace("policy:", "")
+        if norm in ("offline_witness", "offline_witness_clairvoyant"):
             by_sig: dict[str, list[list[ToolCall]]] = {}
             for inst, val in loaded:
                 assert val is not None
@@ -315,6 +372,9 @@ def cmd_run_baselines(args: argparse.Namespace) -> None:
                     raise ValueError(f"Witness router key collision for instance {inst.instance_id}")
                 by_sig[key] = batches
             adapters.append(PolicyAdapter(_InstanceWitnessRouter(by_sig)))
+        elif norm.startswith("oracle_wip_") and norm[len("oracle_wip_") :].isdigit():
+            max_wip = int(norm[len("oracle_wip_") :])
+            adapters.append(PolicyAdapter(_InstanceOracleWIPRouter(_get_inst_by_sig(), max_wip=max_wip)))
         else:
             adapters.append(PolicyAdapter(make_online_policy(name)))
 
@@ -409,7 +469,7 @@ def main() -> None:
     pr.add_argument("--bank", default=str(ROOT / "runs/v4/bank_l1_l5.json"))
     pr.add_argument("--campaign-dir", default=str(ROOT / "runs/v4/baselines_l1_l5"))
     pr.add_argument("--campaign-id", default="baselines_l1_l5")
-    pr.add_argument("--policies", default="sequential,greedy_overlap,edd,min_slack,smart_online,offline_witness")
+    pr.add_argument("--policies", default="sequential,naive_greedy,edd,smart_online,smart_triage,oracle_wip_2,oracle_wip_3,offline_witness")
     pr.set_defaults(func=cmd_run_baselines)
 
     pv = sub.add_parser("verify")

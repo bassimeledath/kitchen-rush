@@ -23,11 +23,11 @@ from .adapters import (
     build_followup_delta,
     build_initial_delta,
 )
-from .calibrate import compute_abundant_peaks
+from .calibrate import compute_abundant_peaks, compute_two_wave_peaks
 from .env import KitchenEnv, apply_changes_to_flat_state
 from .exact_solver import replay_verify_witness
 from .generator import load_instance
-from .heuristics import OfflineWitnessPolicy, ReferencePolicy, make_online_policy
+from .heuristics import BoundedWIPOraclePolicy, OfflineWitnessPolicy, ReferencePolicy, make_online_policy
 from .recipes import UnsupportedK, recipe_diagnostics, recipe_targets
 from .record import build_logical_request_payload, build_wire_http_body
 from .schema import (
@@ -219,8 +219,7 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
         from dataclasses import replace as _dc_replace
 
         t0_orders = tuple(_dc_replace(o, arrival_tick=0) for o in instance.orders)
-        raw_peaks = compute_abundant_peaks(t0_orders, instance.menu, instance.ingredient_rules)
-        peaks = {a: min(NKPR_CAP_MAX, p) for a, p in raw_peaks.items()}
+        peaks = compute_two_wave_peaks(t0_orders, instance.menu, instance.ingredient_rules)
         C = sum(max(0, peaks.get(a, 0) - 1) for a in APPLIANCES)
         min_c = 1 if instance.K == 1 else 3
         r_tol = R_TOLERANCE + 0.06
@@ -668,6 +667,13 @@ def _verify_parsed_records(
                 ref_policy.reset()
             elif instances_root is not None:
                 errors.append("Cannot verify offline_witness_clairvoyant without validation_sidecar.witness_batches")
+        elif isinstance(p_name, str) and p_name.startswith("policy:oracle_wip_") and p_name[len("policy:oracle_wip_") :].isdigit():
+            max_wip = int(p_name[len("policy:oracle_wip_") :])
+            if max_wip < 1:
+                errors.append(f"Invalid policy_name in meta.model_meta: max_wip must be >= 1 in {p_name!r}")
+            else:
+                ref_policy = BoundedWIPOraclePolicy(instance, max_wip=max_wip)
+                ref_policy.reset()
         elif isinstance(p_name, str) and p_name:
             try:
                 ref_policy = make_online_policy(p_name)

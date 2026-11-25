@@ -52,12 +52,13 @@ SUPPORTED_K = (1, 2, 3, 4)
 # =============================================================================
 # Unbounded Pure (N, K, P, R) Physics & Closed-Form Level Mapping (L >= 1)
 # =============================================================================
-NKPR_COOK_MIN_TICKS = 30
-NKPR_COOK_MAX_TICKS = 60
+NKPR_COOK_MIN_TICKS = 45
+NKPR_COOK_MAX_TICKS = 75
 NKPR_ARRIVAL_MIN_TICKS = 12
 NKPR_ARRIVAL_MAX_TICKS = 48
 NKPR_SLACK_FLOW_CAP_TICKS = 60
 NKPR_CAP_MAX = 3
+NKPR_MAX_WAVE_SIZE = 7
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 6
 NKPR_PAD_MAX_TICKS = 28
@@ -67,7 +68,7 @@ NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
-NKPR_R_ASYMPTOTE = 0.75
+NKPR_R_ASYMPTOTE = 0.55
 NKPR_LEVEL_DECAY = 0.50
 
 _NAMED_LEVEL_LABELS: dict[int, str] = {
@@ -102,6 +103,23 @@ def parse_level_number(level: str | int) -> int:
 def max_actions_for_n(n_orders: int) -> int:
     """Scale action/turn budget linearly with workload N so L10/L20 never hit an artificial cap."""
     return max(MAX_ACTIONS, 30 * int(n_orders))
+
+
+def nkpr_wave_sizes(n_orders: int, *, max_wave_size: int = NKPR_MAX_WAVE_SIZE) -> tuple[int, ...]:
+    """Deterministic balanced wave partition of N orders (pure function of workload N).
+
+    For N = 2, 4, 6, 8, 10, 12, 14 (L1..L7) this produces 2 balanced waves of size N/2
+    (so required concurrency scales 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7). For larger N (L10, L20)
+    it partitions into balanced waves capped at max_wave_size (physical single-chef ceiling).
+    """
+    import math
+
+    n = int(n_orders)
+    if n < 2:
+        return (n,)
+    n_waves = max(2, math.ceil(n / int(max_wave_size)))
+    base, rem = divmod(n, n_waves)
+    return tuple(base + (1 if w < rem else 0) for w in range(n_waves))
 
 
 def n_initial_visible_for_n(n_orders: int) -> int:
@@ -158,8 +176,8 @@ def nkpr_for_level(level: str | int) -> dict[str, Any]:
 
     - N(L) = 2 * L  (unbounded workload: L1=2, L2=4, L3=6, L4=8, L5=10, L10=20, L20=40, ...)
     - K(L) = min(4, L)  (recipe complexity: 1->2->3->4, saturating at physical 4-hand cap)
-    - P(L) = 1 - 0.60^(L-1)  (asymptotic time pressure driving burn_window, deadline_pad, and arrival_lead)
-    - R(L) = 0.75 * (1 - 0.60^(L-1))  (asymptotic appliance scarcity preserving multi-slot parallelism)
+    - P(L) = 1 - 0.50^(L-1)  (asymptotic time pressure driving burn_window, deadline_pad, and arrival_lead)
+    - R(L) = 0.55 * (1 - 0.50^(L-1))  (asymptotic appliance scarcity preserving multi-wave concurrency)
     """
     lv = parse_level_number(level)
     return {

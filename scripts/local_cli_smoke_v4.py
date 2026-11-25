@@ -550,7 +550,7 @@ def make_cli_adapter(
     cli_spec: CLIBackendSpec,
     *,
     dry_run: bool = False,
-    timeout: int = 180,
+    timeout: int = 600,
     runner_fn: Callable[[list[str], str, int, Path], subprocess.CompletedProcess[str]] | None = None,
 ) -> OpenRouterToolAdapter:
     """Wrap a LocalCLITransport in OpenRouterToolAdapter with distinct mock vs live identity (Codex C4 fix)."""
@@ -609,7 +609,7 @@ def main() -> None:
     parser.add_argument("--campaign-dir", default=str(ROOT / "runs/v4_local_cli_smoke/campaign"))
     parser.add_argument("--campaign-id", default="v4_local_cli_smoke")
     parser.add_argument("--workers", type=int, default=1, help="Parallel episode workers (default: 1)")
-    parser.add_argument("--timeout", type=int, default=180, help="Per-turn CLI subprocess timeout in seconds")
+    parser.add_argument("--timeout", type=int, default=600, help="Per-turn CLI subprocess timeout in seconds")
     parser.add_argument("--claude-bin", default=None, help="Optional override path for claude binary")
     parser.add_argument("--codex-bin", default=None, help="Optional override path for codex binary")
     parser.add_argument("--gemini-bin", default=None, help="Optional override path for gemini binary")
