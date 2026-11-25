@@ -210,17 +210,16 @@ $$N(L) = 2L, \qquad K(L) = \min(4,\, L), \qquad P(L) = 1 - 0.45^{L - 1}, \qquad 
 - **`R` (Appliance Scarcity, `[0, 0.75]`):** fraction of spare appliance slots removed via Hamilton apportionment from a bounded physical kitchen (`peaks[a] = min(3, raw_peaks[a])` so slots stay `~5–7` rather than ballooning with `N`).
 - **Universal fixed physics across all `L >= 1`:** randomized cook time `[30 s, 60 s]`, 4 hand slots, `MAX_BATCH_CALLS = 8`. Prototype calibration & evaluation runs on a small prefix (`L1–L4` or `L1–L5`), while any `L >= 1` can be generated, verified, and benchmarked on demand.
 
-| Level | `(N, K, P, R)` | Derived `BW / pad / lead` | Slots | `avgWin` | `NaiveGreedy` | `EDD` | `SmartOnline` | `SmartTriage` | `FrontSlip` | Role |
-| :-: | :-: | :-: | :-: | :-: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **L1** | `(2, 1, 0.000, 0.00)` | `18 s / 28 s / 8 s` | `5.0` | `99.8 s` | `100.0%` | `100.0%` | `100.0%` | `90.0%` | `100.0%` | **Serial Warmup** |
-| **L2** | `(4, 2, 0.400, 0.30)` | `13 s / 6 s / 5 s` | `6.8` | `71.5 s` | `56.2%` | `78.8%` | `82.5%` | `57.5%` | `93.8%` | **Basic Overlap** |
-| **L3** | `(6, 3, 0.640, 0.48)` | `10 s / 3 s / 3 s` | `7.3` | `69.2 s` | `36.7%` | `59.2%` | `59.2%` | `49.2%` | `59.2%` | **Scarce Pipeline** |
-| **L4** | `(8, 4, 0.784, 0.59)` | `9 s / 2 s / 2 s` | `7.0` | `74.3 s` | `29.4%` | `40.0%` | `41.9%` | `38.8%` | `50.6%` | **Frontier Rush** |
-| **L5** | `(10, 4, 0.870, 0.65)` | `8 s / 1 s / 1 s` | `7.0` | `73.0 s` | `25.0%` | `37.0%` | `37.0%` | `33.0%` | `16.0%` | **Super-Frontier Marathon** |
-| **L10** | `(20, 4, 0.990, 0.74)` | `6 s / 1 s / 0 s` | `6.0` | `66.3 s` | `18.0%` | `34.0%` | `34.0%` | `30.0%` | `7.0%` | **Unbounded Tier 10** |
-| **L20** | `(40, 4, 1.000, 0.75)` | `6 s / 1 s / 0 s` | `6.0` | `69.8 s` | — | — | — | — | `0.8%` | **Unbounded Tier 20** |
+| Level | `(N, K, P, R)` | Derived `BW / pad / lead` | `NaiveGreedy` | `SmartOnline` | `SmartTriage` | `OfflineWitness` | Role |
+| :-: | :-: | :-: | ---: | ---: | ---: | ---: | :--- |
+| **L1** | `(2, 1, 0.000, 0.00)` | `18 s / 28 s / 6 s` | `100.0%` | `100.0%` | `90.0%` | `100.0%` | **Serial Warmup** |
+| **L2** | `(4, 2, 0.550, 0.41)` | `11 s / 2 s / 3 s` | — | `65.0%` | `53.8%` | `100.0%` | **Basic Overlap** |
+| **L3** | `(6, 3, 0.797, 0.60)` | `8 s / 1 s / 1 s` | `25.3%` | `44.7%` | `35.0%` | `100.0%` | **Scarce Pipeline** |
+| **L4** | `(8, 4, 0.909, 0.68)` | `7 s / 0 s / 1 s` | `23.5%` | `35.5%` | `36.2%` | `100.0%` | **Frontier Rush** |
+| **L5** | `(10, 4, 0.959, 0.72)` | `6 s / 0 s / 0 s` | — | `30.0%` | `30.0%` | `100.0%` | **Super-Frontier Marathon** |
+| **L10** | `(20, 4, 0.999, 0.75)` | `6 s / 0 s / 0 s` | — | `24.0%` | `16.0%` | `100.0%` | **Unbounded Tier 10** |
 
-*(Strict monotonicity across `L1–L5` on `N`, `P`, `R`, `burn_window(P)`, `deadline_pad(P)`, `NaiveGreedy`, `SmartOnline`, `SmartTriage`, and `FrontSlip`—plus 1D `P`-sweep control and unbounded `L10`/`L20` certification & replay—is enforced in CI by `test_v4_difficulty_ladder_monotonicity`.)*
+*(Strict monotonicity across `L1–L5` on `N`, `P`, `R`, `burn_window(P)`, `deadline_pad(P)`, `NaiveGreedy`, and `SmartOnline`—plus `SmartTriage <= SmartOnline`, 1D `P`-sweep control, and unbounded `L10`/`L20` certification & replay—is enforced in CI by `test_v4_difficulty_ladder_monotonicity`.)*
 
 ---
 

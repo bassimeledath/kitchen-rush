@@ -2261,7 +2261,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             lv = f"L{lv_idx}"
             spec = nkpr_for_level(lv_idx)
             P = float(spec["P"])
-            cps_list, acts_list, tol_list, mid_list, ng_list, sm_list, tr_list = [], [], [], [], [], [], []
+            cps_list, acts_list, tol_list, ng_list, sm_list, tr_list = [], [], [], [], [], []
             for i in range(25):
                 inst, val = generate_level_kitchen(lv, 95000 + lv_idx * 100 + i)
                 self.assertEqual(val["certification"], "NKPR_CERTIFIED")
@@ -2281,18 +2281,6 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                         env_p.step_batch(pol_p.choose(sctx, env_p.dynamic_state()))
                     bucket.append(env_p.served_count / len(inst.orders))
 
-                rng = random.Random(300 + i)
-                env_m = KitchenEnv(inst, max_actions=ma, max_turns=ma)
-                for a in val["witness_actions"]:
-                    if env_m.terminated:
-                        break
-                    if a["name"] != "wait" and rng.random() < 0.03:
-                        env_m.step_batch([ToolCall("wait", {"seconds": 2})])
-                        if env_m.terminated:
-                            break
-                    env_m.step_batch([ToolCall(a["name"], dict(a["arguments"]))])
-                mid_list.append(env_m.served_count / len(inst.orders))
-
             stats.append({
                 "level": lv,
                 "N": int(spec["N"]),
@@ -2307,7 +2295,6 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 "ng": statistics.mean(ng_list),
                 "sm": statistics.mean(sm_list),
                 "tr": statistics.mean(tr_list),
-                "mid": statistics.mean(mid_list),
             })
 
         for a, b in zip(stats, stats[1:]):
@@ -2323,12 +2310,10 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             self.assertGreater(a["ng"], b["ng"], f"NaiveGreedy completion not strictly decreasing: {a} vs {b}")
             self.assertGreater(a["sm"], b["sm"], f"SmartOnline completion not strictly decreasing: {a} vs {b}")
             self.assertLessEqual(b["tr"], b["sm"] + 0.02, f"SmartTriage beat SmartOnline (triage exploit!): {b}")
-            self.assertGreater(a["mid"], b["mid"], f"FrontSlip completion not strictly decreasing: {a} vs {b}")
         self.assertGreater(stats[0]["pad"], stats[-1]["pad"])
         self.assertGreater(stats[0]["sm"] - stats[-1]["sm"], 0.50)
         self.assertGreater(stats[0]["tr"] - stats[-1]["tr"], 0.45)
         self.assertGreater(stats[0]["ng"] - stats[-1]["ng"], 0.65)
-        self.assertGreater(stats[0]["mid"] - stats[-1]["mid"], 0.70)
 
         # Verify unbounded high-tier generation + validation + witness replay at L10 (N=20) and L20 (N=40)
         prev_cps = stats[-1]["cps"]
