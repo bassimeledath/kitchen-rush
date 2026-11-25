@@ -526,8 +526,8 @@ def run_online_pipelined_witness(
     instance: Any,
     *,
     max_actions: int | None = None,
-    clear_pad: int = 5,
-    burn_safety: int = 2,
+    clear_pad: int = 2,
+    burn_safety: int = 1,
     max_cohort_wait: int = 12,
 ) -> dict[str, Any]:
     """Unthrottled v3.2-style full-slot online pipelining witness with cohort burst-start

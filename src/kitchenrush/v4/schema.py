@@ -60,15 +60,15 @@ NKPR_SLACK_FLOW_CAP_TICKS = 60
 NKPR_CAP_MAX = 3
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 6
-NKPR_PAD_MAX_TICKS = 28
-NKPR_PAD_MIN_TICKS = 1
-NKPR_LEAD_MAX_TICKS = 8
+NKPR_PAD_MAX_TICKS = 20
+NKPR_PAD_MIN_TICKS = 0
+NKPR_LEAD_MAX_TICKS = 6
 NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
 NKPR_R_ASYMPTOTE = 0.75
-NKPR_LEVEL_DECAY = 0.60
+NKPR_LEVEL_DECAY = 0.45
 
 _NAMED_LEVEL_LABELS: dict[int, str] = {
     1: "Serial Warmup",
@@ -130,13 +130,15 @@ def burn_window_for_p(P: float) -> int:
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above witness serve_tick) as a pure exponential decay of P in [0, 1] (28s -> 1s)."""
+    """Per-order deadline pad (seconds above witness serve_tick) as a pure exponential decay of P in [0, 1] (28s -> 0s)."""
     p = float(P)
-    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * (0.025 ** p))))
+    if p <= 1e-9:
+        return 28
+    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * (0.012 ** p))))
 
 
 def arrival_lead_for_p(P: float) -> int:
-    """Lead time (seconds before witness first_touch) for anchored hidden-order arrivals (8s -> 0s)."""
+    """Lead time (seconds before witness first_touch) for anchored hidden-order arrivals (6s -> 0s)."""
     p = float(P)
     return max(0, int(round(NKPR_LEAD_MAX_TICKS * (1.0 - p))))
 
