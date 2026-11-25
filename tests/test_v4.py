@@ -2374,8 +2374,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
             self.assertIn("L1 (2, 1, 0.000, 0.00)", md)
-            self.assertIn("L4 (8, 4, 0.909, 0.68)", md)
-            self.assertIn("L10 (20, 4, 0.999, 0.75)", md)
+            self.assertIn("L4 (8, 4, 0.875, 0.66)", md)
+            self.assertIn("L10 (20, 4, 0.998, 0.75)", md)
 
             # Regression test for solo_L by_purpose.setdefault fix
             inst_kpr, val_kpr = generate_kitchen(4, 1.0, 0.75, 100002)
