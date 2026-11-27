@@ -52,24 +52,25 @@ SUPPORTED_K = (1, 2, 3, 4)
 # =============================================================================
 # Unbounded Pure (N, K, P, R) Physics & Closed-Form Level Mapping (L >= 1)
 # =============================================================================
-NKPR_COOK_MIN_TICKS = 45
-NKPR_COOK_MAX_TICKS = 75
+NKPR_COOK_MIN_TICKS = 38
+NKPR_COOK_MAX_TICKS = 60
 NKPR_ARRIVAL_MIN_TICKS = 12
 NKPR_ARRIVAL_MAX_TICKS = 48
 NKPR_SLACK_FLOW_CAP_TICKS = 60
 NKPR_CAP_MAX = 3
 NKPR_MAX_WAVE_SIZE = 7
 NKPR_BURN_MAX_TICKS = 18
-NKPR_BURN_MIN_TICKS = 6
-NKPR_PAD_MAX_TICKS = 28
+NKPR_BURN_MIN_TICKS = 3
+NKPR_PAD_MAX_TICKS = 90
 NKPR_PAD_MIN_TICKS = 0
 NKPR_LEAD_MAX_TICKS = 6
+NKPR_WAVE_OVERLAP_MAX_TICKS = 35
 NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
-NKPR_R_ASYMPTOTE = 0.55
-NKPR_LEVEL_DECAY = 0.50
+NKPR_R_ASYMPTOTE = 0.74
+NKPR_LEVEL_DECAY = 0.58
 
 _NAMED_LEVEL_LABELS: dict[int, str] = {
     1: "Serial Warmup",
@@ -142,15 +143,28 @@ def arrival_window_for_n(n_orders: int) -> tuple[int, int]:
 
 
 def burn_window_for_p(P: float) -> int:
-    """Burn window (seconds) as a pure linear function of Time Pressure P in [0, 1] (18s -> 6s)."""
+    """Burn window (seconds) as a smooth decay of Time Pressure P in [0, 1] (18s -> 3s)."""
     p = float(P)
-    return max(NKPR_BURN_MIN_TICKS, int(round(NKPR_BURN_MAX_TICKS - (NKPR_BURN_MAX_TICKS - NKPR_BURN_MIN_TICKS) * p)))
+    return max(
+        NKPR_BURN_MIN_TICKS,
+        int(round(NKPR_BURN_MIN_TICKS + (NKPR_BURN_MAX_TICKS - NKPR_BURN_MIN_TICKS) * ((1.0 - p) ** 1.15))),
+    )
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above witness serve_tick) as a smooth decay of P in [0, 1] (28s -> 7s -> 2s -> 0s)."""
+    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a smooth decay of P in [0, 1] (25s at P=0; 22s -> 6s -> 1s -> 0s)."""
     p = float(P)
-    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * ((1.0 - p) ** 2.1))))
+    if p <= 1e-9:
+        return 25
+    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * ((1.0 - p) ** 2.6))))
+
+
+def wave_overlap_for_p(P: float) -> int:
+    """Inter-wave arrival overlap (seconds before prior wave finishes) as a smooth function of P (0s -> 35s)."""
+    p = float(P)
+    if p <= 1e-9:
+        return 0
+    return max(0, int(round(NKPR_WAVE_OVERLAP_MAX_TICKS * (p ** 1.05))))
 
 
 def arrival_lead_for_p(P: float) -> int:

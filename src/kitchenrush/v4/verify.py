@@ -255,15 +255,8 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
                     if type(sts) is not int or sts < 0:
                         errs.append(f"NKPR invalid serial_serve_ticks[{o.order_id!r}]={sts!r}")
                         continue
-                    exp_dl = max(sts + 10, ts + pad_s)
+                    exp_dl = max(sts + 15, ts + pad_s)
                 else:
-                    ft = first_touch.get(o.order_id)
-                    if type(ft) is not int or ft < 0:
-                        errs.append(f"NKPR invalid first_touch_online[{o.order_id!r}]={ft!r}")
-                        continue
-                    exp_arr = max(0, ft - lead_s)
-                    if o.arrival_tick != exp_arr:
-                        errs.append(f"NKPR order {o.order_id} arrival_tick={o.arrival_tick} != anchored {exp_arr}")
                     exp_dl = ts + pad_s
                 if o.deadline_tick != exp_dl:
                     errs.append(f"NKPR order {o.order_id} deadline_tick={o.deadline_tick} != calibrated {exp_dl}")

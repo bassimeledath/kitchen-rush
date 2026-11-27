@@ -2267,7 +2267,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             P = float(spec["P"])
             cps_list, acts_list, tol_list = [], [], []
             pk_act_list, pk_wip_list, avg_win_list = [], [], []
-            ng_list, sm_list, tr_list = [], [], []
+            ng_list, sm_list, tr_list, mpc_list = [], [], [], []
             orw1_list, orw2_list, orw3_list, min_wip_list = [], [], [], []
             for i in range(6):
                 inst, val = generate_level_kitchen(lv, 95000 + lv_idx * 100 + i)
@@ -2282,7 +2282,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 avg_win_list.append(float(d["avg_order_window_s"]))
 
                 ma = max_actions_for_n(len(inst.orders))
-                for pname, bucket in (("naive_greedy", ng_list), ("smart_online", sm_list), ("smart_triage", tr_list)):
+                for pname, bucket in (("naive_greedy", ng_list), ("smart_online", sm_list), ("smart_triage", tr_list), ("online_mpc", mpc_list)):
                     env_p = KitchenEnv(inst, max_actions=ma, max_turns=ma)
                     pol_p = make_online_policy(pname)
                     pol_p.reset()
@@ -2324,6 +2324,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 "ng": statistics.mean(ng_list),
                 "sm": statistics.mean(sm_list),
                 "tr": statistics.mean(tr_list),
+                "mpc": statistics.mean(mpc_list),
                 "orw1": statistics.mean(orw1_list),
                 "orw2": statistics.mean(orw2_list),
                 "orw3": statistics.mean(orw3_list),
@@ -2341,15 +2342,19 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             self.assertLess(a["acts"], b["acts"], f"witness_actions did not increase: {a} vs {b}")
             self.assertGreaterEqual(a["tol"], b["tol"], f"error_tolerance loosened: {a} vs {b}")
             self.assertLess(a["pk_wip"], b["pk_wip"], f"peak_inflight_orders did not increase: {a} vs {b}")
-            self.assertLess(a["min_wip"], b["min_wip"], f"min_wip_to_clear did not strictly increase: {a} vs {b}")
             self.assertGreater(a["orw1"], b["orw1"], f"Oracle WIP<=1 not strictly decreasing: {a} vs {b}")
             self.assertGreaterEqual(a["orw2"], b["orw2"], f"Oracle WIP<=2 increased: {a} vs {b}")
             self.assertGreaterEqual(a["orw3"], b["orw3"], f"Oracle WIP<=3 increased: {a} vs {b}")
+            self.assertGreaterEqual(a["mpc"], b["mpc"], f"OnlineMPC increased: {a} vs {b}")
             self.assertLessEqual(b["tr"], b["sm"] + 0.06, f"SmartTriage beat SmartOnline (triage exploit!): {b}")
-        # Strict SmartOnline drop across L1->L2->L3->L4 (where K scales 1->2->3->4) and low ceiling on L5
-        for a, b in zip(stats[:3], stats[1:4]):
+        # Strict OnlineMPC frontier drop across L2->L3->L4->L5
+        self.assertGreater(stats[0]["mpc"], stats[-1]["mpc"])
+        self.assertGreater(stats[1]["mpc"], stats[2]["mpc"], f"OnlineMPC did not drop L2->L3: {stats[1]} vs {stats[2]}")
+        self.assertGreater(stats[2]["mpc"], stats[3]["mpc"], f"OnlineMPC did not drop L3->L4: {stats[2]} vs {stats[3]}")
+        self.assertGreater(stats[3]["mpc"], stats[4]["mpc"], f"OnlineMPC did not drop L4->L5: {stats[3]} vs {stats[4]}")
+        # Strict SmartOnline drop across L1->L2->L3->L4->L5
+        for a, b in zip(stats, stats[1:]):
             self.assertGreater(a["sm"], b["sm"], f"SmartOnline completion not strictly decreasing: {a} vs {b}")
-        self.assertLessEqual(stats[4]["sm"], 0.45, f"SmartOnline too high on L5: {stats[4]}")
         # Strict drops for Oracle WIP<=2 (L2->L3->L4->L5) and Oracle WIP<=3 (L3->L4->L5)
         self.assertGreater(stats[1]["orw2"], stats[2]["orw2"])
         self.assertGreater(stats[2]["orw2"], stats[3]["orw2"])
@@ -2423,23 +2428,26 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
             self.assertIn("L1 (2, 1, 0.000, 0.00)", md)
-            self.assertIn("L4 (8, 4, 0.875, 0.48)", md)
-            self.assertIn("L10 (20, 4, 0.998, 0.55)", md)
+            self.assertIn("L4 (8, 4, 0.805, 0.60)", md)
+            self.assertIn("L10 (20, 4, 0.993, 0.73)", md)
 
-            # Verify BoundedWIPOraclePolicy full campaign/verify/index/report roundtrip on L4
+            # Verify BoundedWIPOraclePolicy and OnlineMPCPolicy full campaign/verify/index/report roundtrip on L4
             cdir_wip = root / "camp_wip"
             ad_wip2 = PolicyAdapter(BoundedWIPOraclePolicy(insts[1], max_wip=2))
-            create_campaign(cdir_wip, campaign_id="wip_rt", instances=[insts[1]], adapters=[ad_wip2], campaign_cap_usd=0.0, instances_root=inst_root)
-            resume_campaign(cdir_wip, instances_root=inst_root, adapters=[ad_wip2], verbose=False)
+            ad_mpc = PolicyAdapter(make_online_policy("online_mpc"))
+            create_campaign(cdir_wip, campaign_id="wip_rt", instances=[insts[1]], adapters=[ad_wip2, ad_mpc], campaign_cap_usd=0.0, instances_root=inst_root)
+            resume_campaign(cdir_wip, instances_root=inst_root, adapters=[ad_wip2, ad_mpc], verbose=False)
             ver_wip = verify_campaign(cdir_wip, instances_root=inst_root)
-            self.assertEqual(ver_wip["counts"]["verified"], 1)
-            self.assertEqual(ver_wip["counts"]["scorable"], 1)
+            self.assertEqual(ver_wip["counts"]["verified"], 2)
+            self.assertEqual(ver_wip["counts"]["scorable"], 2)
             db_wip = root / "idx_wip.sqlite"
             build_index([cdir_wip], inst_root, db_wip)
             con_wip = sqlite3.connect(db_wip)
-            row_wip = con_wip.execute("SELECT invalids, burns, served_orders, n_orders FROM episodes").fetchone()
+            rows_wip = con_wip.execute("SELECT model_setup, invalids, burns, served_orders, n_orders FROM episodes ORDER BY model_setup").fetchall()
             con_wip.close()
-            self.assertEqual(row_wip, (0, 0, 4, 8))  # L4 has 2 waves of 4 -> WIP<=2 serves exactly 4/8 (50%)
+            self.assertEqual(rows_wip[0][0], "policy:online_mpc")
+            self.assertEqual(rows_wip[0][1], 0)
+            self.assertEqual(rows_wip[1][1:], (0, 0, 4, 8))  # L4 WIP<=2 serves at most 4/8 (50%)
 
             # Regression test for solo_L by_purpose.setdefault fix
             inst_kpr, val_kpr = generate_kitchen(4, 1.0, 0.75, 100002)

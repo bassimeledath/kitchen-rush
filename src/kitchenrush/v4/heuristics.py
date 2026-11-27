@@ -992,6 +992,295 @@ class BoundedWIPOraclePolicy(ReferencePolicy):
         return [next_call]
 
 
+class OnlineMPCPolicy(ReferencePolicy):
+    """Non-clairvoyant Receding-Horizon Online CP-SAT planner (frontier LLM proxy).
+
+    - Sees ONLY `static_ctx` and current `dyn` (zero lookahead on PENDING orders).
+    - Re-plans whenever `ACTIVE` orders change (new arrival or expiry) or current plan empties.
+    - Models exact in-flight slots, held ingredients, burn windows, PLATE_EXTRA, and MAX_HANDS.
+    """
+
+    name = "policy:online_mpc"
+    clairvoyant = False
+
+    def __init__(self, *, time_limit_s: float = 1.5, solver_seed: int = 42) -> None:
+        self._time_limit_s = float(time_limit_s)
+        self._solver_seed = int(solver_seed)
+        self._plan: list[tuple[int, ToolCall]] = []
+        self._last_active_ids: tuple[str, ...] = ()
+
+    def reset(self) -> None:
+        self._plan = []
+        self._last_active_ids = ()
+
+    def _solve_horizon(self, static_ctx: dict[str, Any], dyn: dict[str, Any]) -> list[tuple[int, ToolCall]]:
+        from ortools.sat.python import cp_model
+        from .schema import APPLIANCES, DUR_LONG, DUR_SHORT, MAX_HANDS
+
+        T0 = int(dyn["tick"])
+        rules = static_ctx["ingredient_rules"]
+        menu = static_ctx["menu"]
+        capacities = static_ctx["appliance_slots"]
+
+        active = sorted(
+            [o for o in dyn["orders"] if o["status"] == "ACTIVE"],
+            key=lambda o: (o["deadline_tick"], o["order_id"]),
+        )
+        if not active:
+            return []
+
+        horizon = max(int(o["deadline_tick"]) for o in active) + 2
+        if horizon <= T0:
+            return []
+
+        unp_held = [h for h in dyn["hands"] if h["kind"] == "ingredient"]
+        busy_slots = [sl for sl in dyn["slots"] if sl["status"] != "FREE" and int(sl["burn_tick"]) > T0]
+
+        model = cp_model.CpModel()
+        nodes: list[tuple[Any, Any, int, int, ToolCall, Any]] = []
+        chef_ivs = []
+        cook_ivs: dict[str, list[Any]] = {app: [] for app in APPLIANCES}
+        hand_ivs: list[tuple[int, Any, bool, Any]] = []
+
+        served_b = [model.NewBoolVar(f"srv_{oi}") for oi in range(len(active))]
+        ord_plate_node: dict[int, tuple[Any, Any]] = {}
+        ord_serve_node: dict[int, tuple[Any, Any]] = {}
+
+        slot_used_vars: dict[int, list[Any]] = {si: [] for si in range(len(busy_slots))}
+        held_used_vars: dict[int, list[Any]] = {hi: [] for hi in range(len(unp_held))}
+
+        def add_node(dur: int, oi: int, call: ToolCall, pres: Any, name_pfx: str) -> tuple[Any, Any]:
+            s = model.NewIntVar(T0, horizon, f"s_{name_pfx}")
+            e = model.NewIntVar(T0, horizon, f"e_{name_pfx}")
+            model.Add(e == s + dur)
+            iv = model.NewOptionalFixedSizeIntervalVar(s, dur, pres, f"c_{name_pfx}")
+            chef_ivs.append(iv)
+            nodes.append((s, e, dur, oi, call, pres))
+            return s, e
+
+        for oi, o in enumerate(active):
+            pres = served_b[oi]
+            rec = menu[o["recipe_id"]]
+            s_pl, e_pl = add_node(DUR_LONG, oi, ToolCall("plate", {"recipe_id": o["recipe_id"]}), pres, f"pl_{oi}")
+            s_sv, e_sv = add_node(DUR_SHORT, oi, ToolCall("serve", {"order_id": o["order_id"]}), pres, f"sv_{oi}")
+            ord_plate_node[oi] = (s_pl, e_pl)
+            ord_serve_node[oi] = (s_sv, e_sv)
+
+            model.Add(s_sv >= e_pl).OnlyEnforceIf(pres)
+            model.Add(e_sv <= int(o["deadline_tick"])).OnlyEnforceIf(pres)
+            dd = model.NewIntVar(DUR_SHORT, max(DUR_SHORT, horizon - T0), f"dd_{oi}")
+            model.Add(dd == e_sv - e_pl).OnlyEnforceIf(pres)
+            hand_ivs.append((oi, model.NewOptionalIntervalVar(e_pl, dd, e_sv, pres, f"div_{oi}"), False, pres))
+
+            for ji, it in enumerate(rec):
+                ing = it["ingredient"]
+                r = rules[ing]
+                is_cook = it["cook"] is not None
+                need_chop = bool(it["chop"])
+
+                s_matches: list[tuple[int, Any]] = []
+                if is_cook:
+                    for si, sl in enumerate(busy_slots):
+                        if sl.get("ingredient") == ing:
+                            b_sl = model.NewBoolVar(f"msl_{oi}_{ji}_{si}")
+                            model.AddImplication(b_sl, pres)
+                            s_matches.append((si, b_sl))
+                            slot_used_vars[si].append(b_sl)
+
+                h_matches: list[tuple[int, Any]] = []
+                for hi, h in enumerate(unp_held):
+                    if h["ingredient"] != ing:
+                        continue
+                    hst = h["state"]
+                    if hst == "COOKED" and not is_cook:
+                        continue
+                    if hst == "CHOPPED" and not is_cook and not need_chop:
+                        continue
+                    b_hd = model.NewBoolVar(f"mhd_{oi}_{ji}_{hi}")
+                    model.AddImplication(b_hd, pres)
+                    h_matches.append((hi, b_hd))
+                    held_used_vars[hi].append(b_hd)
+
+                b_fresh = model.NewBoolVar(f"fr_{oi}_{ji}")
+                model.AddImplication(b_fresh, pres)
+                src_vars = [b_fresh] + [b for _, b in s_matches] + [b for _, b in h_matches]
+                model.Add(sum(src_vars) == pres)
+
+                s_col, e_col = add_node(DUR_SHORT, oi, ToolCall("collect", {"ingredient": ing}), b_fresh, f"col_{oi}_{ji}")
+
+                if need_chop:
+                    need_chop_vars = [b_fresh] + [b for hi, b in h_matches if unp_held[hi]["state"] == "RAW"]
+                    b_chop = model.NewBoolVar(f"bch_{oi}_{ji}")
+                    model.Add(b_chop == sum(need_chop_vars))
+                    s_ch, e_ch = add_node(DUR_LONG, oi, ToolCall("chop", {"ingredient": ing}), b_chop, f"ch_{oi}_{ji}")
+                    model.Add(s_ch >= e_col).OnlyEnforceIf([b_fresh, b_chop])
+                else:
+                    b_chop = None
+                    s_ch = e_ch = None
+
+                if is_cook:
+                    app = it["cook"]
+                    need_cook_vars = [b_fresh] + [b for hi, b in h_matches if unp_held[hi]["state"] in ("RAW", "CHOPPED")]
+                    b_cook = model.NewBoolVar(f"bck_{oi}_{ji}")
+                    model.Add(b_cook == sum(need_cook_vars))
+                    s_ck, e_ck = add_node(DUR_SHORT, oi, ToolCall("cook", {"ingredient": ing}), b_cook, f"ck_{oi}_{ji}")
+                    if b_chop is not None:
+                        model.Add(s_ck >= e_ch).OnlyEnforceIf([b_chop, b_cook])
+                    model.Add(s_ck >= e_col).OnlyEnforceIf([b_fresh, b_cook])
+
+                    b_pick = model.NewBoolVar(f"bpk_{oi}_{ji}")
+                    model.Add(b_pick == b_cook + sum(b for _, b in s_matches))
+                    s_pk, e_pk = add_node(DUR_SHORT, oi, ToolCall("collect_cooked", {"ingredient": ing}), b_pick, f"pk_{oi}_{ji}")
+                    model.Add(s_pl >= e_pk).OnlyEnforceIf(b_pick)
+
+                    ct = int(r["cook_time_s"])
+                    bw = int(r["burn_window_s"])
+                    model.Add(s_pk >= e_ck + ct).OnlyEnforceIf(b_cook)
+                    model.Add(s_pk <= e_ck + ct + bw - 1).OnlyEnforceIf(b_cook)
+                    sd_new = model.NewIntVar(ct + DUR_SHORT, ct + DUR_SHORT + bw - 1, f"sdn_{oi}_{ji}")
+                    model.Add(sd_new == s_pk - s_ck).OnlyEnforceIf(b_cook)
+                    cook_ivs[app].append(model.NewOptionalIntervalVar(s_ck, sd_new, s_pk, b_cook, f"sivn_{oi}_{ji}"))
+
+                    for si, b_sl in s_matches:
+                        sl = busy_slots[si]
+                        rdy_t = max(T0, int(sl["ready_tick"]))
+                        brn_t = int(sl["burn_tick"])
+                        model.Add(s_pk >= rdy_t).OnlyEnforceIf(b_sl)
+                        model.Add(s_pk <= brn_t - 1).OnlyEnforceIf(b_sl)
+                        sd_sl = model.NewIntVar(0, max(0, brn_t - T0), f"sdsl_{oi}_{ji}_{si}")
+                        model.Add(sd_sl == s_pk - T0).OnlyEnforceIf(b_sl)
+                        cook_ivs[app].append(model.NewOptionalIntervalVar(T0, sd_sl, s_pk, b_sl, f"sivsl_{oi}_{ji}_{si}"))
+
+                    for hi, b_hd in h_matches:
+                        if unp_held[hi]["state"] == "COOKED":
+                            h_dur = model.NewIntVar(0, max(0, horizon - T0), f"hdck_{oi}_{ji}_{hi}")
+                            model.Add(h_dur == e_pl - T0).OnlyEnforceIf(b_hd)
+                            hand_ivs.append((oi, model.NewOptionalIntervalVar(T0, h_dur, e_pl, b_hd, f"hck_{oi}_{ji}_{hi}"), True, b_hd))
+                        else:
+                            h_dur = model.NewIntVar(0, max(0, horizon - T0), f"hdpre_{oi}_{ji}_{hi}")
+                            model.Add(h_dur == e_ck - T0).OnlyEnforceIf(b_hd)
+                            hand_ivs.append((oi, model.NewOptionalIntervalVar(T0, h_dur, e_ck, b_hd, f"hpre_{oi}_{ji}_{hi}"), True, b_hd))
+
+                    h1d = model.NewIntVar(DUR_SHORT, max(DUR_SHORT, horizon - T0), f"h1d_{oi}_{ji}")
+                    model.Add(h1d == e_ck - s_col).OnlyEnforceIf(b_fresh)
+                    hand_ivs.append((oi, model.NewOptionalIntervalVar(s_col, h1d, e_ck, b_fresh, f"h1_{oi}_{ji}"), True, b_fresh))
+
+                    h2d = model.NewIntVar(DUR_SHORT, max(DUR_SHORT, horizon - T0), f"h2d_{oi}_{ji}")
+                    model.Add(h2d == e_pl - s_pk).OnlyEnforceIf(b_pick)
+                    hand_ivs.append((oi, model.NewOptionalIntervalVar(s_pk, h2d, e_pl, b_pick, f"h2_{oi}_{ji}"), True, b_pick))
+                else:
+                    if b_chop is not None:
+                        model.Add(s_pl >= e_ch).OnlyEnforceIf(b_chop)
+                    model.Add(s_pl >= e_col).OnlyEnforceIf(b_fresh)
+                    hd = model.NewIntVar(DUR_SHORT, max(DUR_SHORT, horizon - T0), f"hd_{oi}_{ji}")
+                    model.Add(hd == e_pl - s_col).OnlyEnforceIf(b_fresh)
+                    hand_ivs.append((oi, model.NewOptionalIntervalVar(s_col, hd, e_pl, b_fresh, f"h_{oi}_{ji}"), True, b_fresh))
+                    for hi, b_hd in h_matches:
+                        hd_h = model.NewIntVar(0, max(0, horizon - T0), f"hdh_{oi}_{ji}_{hi}")
+                        model.Add(hd_h == e_pl - T0).OnlyEnforceIf(b_hd)
+                        hand_ivs.append((oi, model.NewOptionalIntervalVar(T0, hd_h, e_pl, b_hd, f"hh_{oi}_{ji}_{hi}"), True, b_hd))
+
+        for si, sl in enumerate(busy_slots):
+            b_used = model.NewBoolVar(f"sl_used_{si}")
+            model.Add(b_used == sum(slot_used_vars[si]))
+            b_unused = model.NewBoolVar(f"sl_un_{si}")
+            model.Add(b_unused + b_used == 1)
+            brn_dur = max(1, int(sl["burn_tick"]) - T0)
+            cook_ivs[sl["appliance"]].append(model.NewOptionalFixedSizeIntervalVar(T0, brn_dur, b_unused, f"slburn_{si}"))
+
+        for hi, h in enumerate(unp_held):
+            b_hused = model.NewBoolVar(f"h_used_{hi}")
+            model.Add(b_hused == sum(held_used_vars[hi]))
+            b_disc = model.NewBoolVar(f"h_disc_{hi}")
+            model.Add(b_disc + b_hused == 1)
+            s_dc, e_dc = add_node(DUR_SHORT, -1 - hi, ToolCall("discard", {"item": h["ingredient"], "state": h["state"]}), b_disc, f"dc_{hi}")
+            hd_dc = model.NewIntVar(0, max(0, horizon - T0), f"hddc_{hi}")
+            model.Add(hd_dc == e_dc - T0).OnlyEnforceIf(b_disc)
+            hand_ivs.append((-1 - hi, model.NewOptionalIntervalVar(T0, hd_dc, e_dc, b_disc, f"hdc_{hi}"), True, b_disc))
+
+        model.AddNoOverlap(chef_ivs)
+        for app, ivs in cook_ivs.items():
+            if ivs:
+                cap = capacities[app]
+                if cap == 1:
+                    model.AddNoOverlap(ivs)
+                else:
+                    model.AddCumulative(ivs, [1] * len(ivs), cap)
+        model.AddCumulative([iv for _, iv, _, _ in hand_ivs], [1] * len(hand_ivs), MAX_HANDS)
+
+        for oi in range(len(active)):
+            s_pl, e_pl = ord_plate_node[oi]
+            pres_oi = served_b[oi]
+            for o_other, iv_other, is_unplated, pres_other in hand_ivs:
+                if not is_unplated or o_other == oi:
+                    continue
+                b = model.NewBoolVar(f"pe_{oi}_{iv_other.Name()}")
+                both = [pres_oi, pres_other]
+                model.Add(iv_other.EndExpr() <= s_pl).OnlyEnforceIf(both + [b])
+                model.Add(iv_other.StartExpr() >= e_pl).OnlyEnforceIf(both + [b.Not()])
+
+        sum_sv = model.NewIntVar(0, len(active) * horizon, "sum_sv")
+        sv_terms = []
+        for oi in range(len(active)):
+            t_v = model.NewIntVar(0, horizon, f"svt_{oi}")
+            model.Add(t_v == ord_serve_node[oi][1]).OnlyEnforceIf(served_b[oi])
+            model.Add(t_v == 0).OnlyEnforceIf(served_b[oi].Not())
+            sv_terms.append(t_v)
+        model.Add(sum_sv == sum(sv_terms))
+        model.Maximize(sum(served_b) * (len(active) * horizon + 1) - sum_sv)
+
+        solver = cp_model.CpSolver()
+        solver.parameters.max_deterministic_time = self._time_limit_s
+        solver.parameters.max_time_in_seconds = max(10.0, 4.0 * self._time_limit_s)
+        solver.parameters.num_search_workers = 1
+        solver.parameters.random_seed = self._solver_seed
+        st = solver.Solve(model)
+        if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            return []
+
+        plan: list[tuple[int, ToolCall]] = []
+        for s_v, _, _, _, call, pres in nodes:
+            if solver.Value(pres) == 1:
+                plan.append((int(solver.Value(s_v)), call))
+        plan.sort(key=lambda x: x[0])
+        return plan
+
+    def choose(self, static_ctx: dict[str, Any], dyn: dict[str, Any]) -> list[ToolCall]:
+        tick = int(dyn["tick"])
+        active = sorted(
+            [o for o in dyn["orders"] if o["status"] == "ACTIVE"],
+            key=lambda o: (o["deadline_tick"], o["order_id"]),
+        )
+        for o in active:
+            if any(h["kind"] == "dish" and h["recipe_id"] == o["recipe_id"] for h in dyn["hands"]):
+                self._plan = []
+                return [ToolCall("serve", {"order_id": o["order_id"]})]
+        active_rids = {o["recipe_id"] for o in active}
+        for h in dyn["hands"]:
+            if h["kind"] == "dish" and h["recipe_id"] not in active_rids:
+                self._plan = []
+                return [ToolCall("discard", {"item": f"dish:{h['recipe_id']}"})]
+
+        if not active:
+            self._plan = []
+            self._last_active_ids = ()
+            return [ToolCall("wait", {"seconds": 10 if tick < 90 else 1})]
+
+        active_ids = tuple(o["order_id"] for o in active)
+        if active_ids != self._last_active_ids or not self._plan or self._plan[0][0] < tick:
+            self._last_active_ids = active_ids
+            self._plan = self._solve_horizon(static_ctx, dyn)
+
+        if not self._plan:
+            return [ToolCall("wait", {"seconds": 1})]
+
+        s_t, call = self._plan[0]
+        if tick < s_t:
+            return [ToolCall("wait", {"seconds": min(MAX_WAIT_SECONDS, s_t - tick)})]
+        self._plan.pop(0)
+        return [call]
+
+
 def measure_min_wip_required(
     instance: Any,
     *,
@@ -1030,6 +1319,7 @@ def make_online_policy(name: str) -> ReferencePolicy:
         "min_slack": MinSlackPolicy,
         "smart_online": SmartOnlinePolicy,
         "smart_triage": SmartTriagePolicy,
+        "online_mpc": OnlineMPCPolicy,
     }
     key = name.replace("policy:", "")
     if key not in mapping:

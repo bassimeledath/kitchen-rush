@@ -54,6 +54,7 @@ from .schema import (
     nkpr_for_level,
     nkpr_wave_sizes,
     parse_level_number,
+    wave_overlap_for_p,
 )
 
 
@@ -374,6 +375,7 @@ def generate_nkpr_kitchen(
     burn_window = burn_window_for_p(P_f)
     pad_s = deadline_pad_for_p(P_f)
     lead_s = arrival_lead_for_p(P_f)
+    overlap_s = wave_overlap_for_p(P_f)
     cook_min, cook_max = NKPR_COOK_MIN_TICKS, NKPR_COOK_MAX_TICKS
     act_cap = max_actions_for_n(N)
     wave_sizes = nkpr_wave_sizes(N)
@@ -431,44 +433,102 @@ def generate_nkpr_kitchen(
             horizon_tick=100_000,
         )
 
-        # Solve each balanced wave via deterministic single-worker CP-SAT and stitch seamlessly
+        # Solve balanced wave schedule via deterministic single-worker CP-SAT:
+        # - For P > 0 and 2 waves (L2..L7): Wave 1 arrives at t=0, Wave 2 arrives simultaneously
+        #   at w2_tick = max(15, w1_makespan - overlap(P)), then joint sum-of-flow CP-SAT solves
+        #   all N orders together (zero start-order leak, zero queue bloat, strict monotonicity).
+        # - For P=0 or >2 waves (L1, L10, L20): stitch deterministic wave CP-SAT solves.
         full_schedule: list[tuple[int, int, ToolCall]] = []
         first_touch: dict[str, int] = {}
         serve_ticks: dict[str, int] = {}
         wave_statuses: list[str] = []
-        offset = 0
-        wave_failed = False
-        order_cursor = 0
-        for wi, wsz in enumerate(wave_sizes):
-            wave_orders = list(draft_orders[order_cursor : order_cursor + wsz])
-            order_cursor += wsz
-            w_res = solve_compact_wave_cpsat(
-                wave_orders,
+        wave_arrivals: list[int] = []
+        paced_orders_list: list[Order] = []
+
+        if P_f > 1e-9 and len(wave_sizes) == 2:
+            w1_orders = list(draft_orders[: wave_sizes[0]])
+            w2_orders = list(draft_orders[wave_sizes[0] :])
+            w1_res = solve_compact_wave_cpsat(
+                w1_orders,
                 menu,
                 rules,
                 caps,
                 time_limit_s=2.0,
                 horizon=400,
-                solver_seed=42 + wi,
+                solver_seed=42,
             )
-            if not w_res.get("ok"):
+            if not w1_res.get("ok"):
                 rejections.append({
                     "candidate_id": cand_id,
-                    "stage": "WAVE_CPSAT",
-                    "reason": f"wave={wi} status={w_res.get('status')}",
+                    "stage": "WAVE1_CPSAT",
+                    "reason": f"status={w1_res.get('status')}",
                 })
-                wave_failed = True
-                break
-            wave_statuses.append(str(w_res["status"]))
-            for oid, ft_t in w_res["first_touch"].items():
-                first_touch[oid] = offset + int(ft_t)
-            for oid, sv_t in w_res["serve_ticks"].items():
-                serve_ticks[oid] = offset + int(sv_t)
-            for s_t, e_t, call in w_res["schedule"]:
-                full_schedule.append((offset + int(s_t), offset + int(e_t), call))
-            offset += int(w_res["makespan"])
-        if wave_failed:
-            continue
+                continue
+            w2_tick = max(15, int(w1_res["makespan"]) - overlap_s)
+            wave_arrivals = [0, w2_tick]
+            paced_orders_list = [
+                Order(o.order_id, o.recipe_id, 0, 100_000) for o in w1_orders
+            ] + [
+                Order(o.order_id, o.recipe_id, w2_tick, 100_000) for o in w2_orders
+            ]
+            joint_res = solve_compact_wave_cpsat(
+                paced_orders_list,
+                menu,
+                rules,
+                caps,
+                time_limit_s=4.0,
+                horizon=700,
+                solver_seed=42,
+            )
+            if not joint_res.get("ok"):
+                rejections.append({
+                    "candidate_id": cand_id,
+                    "stage": "JOINT_CPSAT",
+                    "reason": f"status={joint_res.get('status')}",
+                })
+                continue
+            wave_statuses.append(str(joint_res["status"]))
+            first_touch = {oid: int(t) for oid, t in joint_res["first_touch"].items()}
+            serve_ticks = {oid: int(t) for oid, t in joint_res["serve_ticks"].items()}
+            full_schedule = [(int(s_t), int(e_t), call) for s_t, e_t, call in joint_res["schedule"]]
+        else:
+            offset = 0
+            wave_failed = False
+            order_cursor = 0
+            for wi, wsz in enumerate(wave_sizes):
+                wave_orders = list(draft_orders[order_cursor : order_cursor + wsz])
+                order_cursor += wsz
+                w_arr = 0 if P_f <= 1e-9 else offset
+                wave_arrivals.append(w_arr)
+                for o in wave_orders:
+                    paced_orders_list.append(Order(o.order_id, o.recipe_id, w_arr, 100_000))
+                w_res = solve_compact_wave_cpsat(
+                    wave_orders,
+                    menu,
+                    rules,
+                    caps,
+                    time_limit_s=2.0,
+                    horizon=400,
+                    solver_seed=42 + wi,
+                )
+                if not w_res.get("ok"):
+                    rejections.append({
+                        "candidate_id": cand_id,
+                        "stage": "WAVE_CPSAT",
+                        "reason": f"wave={wi} status={w_res.get('status')}",
+                    })
+                    wave_failed = True
+                    break
+                wave_statuses.append(str(w_res["status"]))
+                for oid, ft_t in w_res["first_touch"].items():
+                    first_touch[oid] = offset + int(ft_t)
+                for oid, sv_t in w_res["serve_ticks"].items():
+                    serve_ticks[oid] = offset + int(sv_t)
+                for s_t, e_t, call in w_res["schedule"]:
+                    full_schedule.append((offset + int(s_t), offset + int(e_t), call))
+                offset += int(w_res["makespan"])
+            if wave_failed:
+                continue
 
         serial_serve_ticks: dict[str, int] | None = None
         if P_f <= 1e-9:
@@ -485,24 +545,24 @@ def generate_nkpr_kitchen(
                     order_id=o.order_id,
                     recipe_id=o.recipe_id,
                     arrival_tick=0,
-                    deadline_tick=max(serial_serve_ticks[o.order_id] + 10, serve_ticks[o.order_id] + pad_s),
+                    deadline_tick=max(serial_serve_ticks[o.order_id] + 15, serve_ticks[o.order_id] + pad_s),
                 )
-                for o in draft_orders
+                for o in paced_orders_list
             )
         else:
             final_orders = tuple(
                 Order(
                     order_id=o.order_id,
                     recipe_id=o.recipe_id,
-                    arrival_tick=max(0, int(first_touch[o.order_id]) - lead_s),
+                    arrival_tick=o.arrival_tick,
                     deadline_tick=int(serve_ticks[o.order_id]) + pad_s,
                 )
-                for o in draft_orders
+                for o in paced_orders_list
             )
         horizon_tick = max(o.deadline_tick for o in final_orders)
         inst = replace(draft_inst, orders=final_orders, horizon_tick=horizon_tick)
 
-        arrival_ints = tuple(o.arrival_tick for o in final_orders if o.arrival_tick > 0)
+        arrival_ints = tuple(sorted({o.arrival_tick for o in final_orders if o.arrival_tick > 0}))
         witness_actions = schedule_to_actions(full_schedule, interrupt_ticks=arrival_ints)
         rep = replay_verify_witness(inst, witness_actions)
         if not rep["ok"]:
@@ -550,8 +610,10 @@ def generate_nkpr_kitchen(
                 "arrival_lead": lead_s,
                 "max_wave_size": NKPR_MAX_WAVE_SIZE,
                 "wave_sizes": list(wave_sizes),
+                "wave_arrival_ticks": list(wave_arrivals),
+                "wave_overlap_s": overlap_s,
                 "max_actions": act_cap,
-                "arrival_profile": "v4_nkpr_wave_cpsat",
+                "arrival_profile": "v4_nkpr_2wave_overlap_cpsat",
                 "allow_speculative_preparation": allow_speculative_preparation,
             },
             "accepted_candidate_id": cand_id,

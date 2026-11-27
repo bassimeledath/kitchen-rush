@@ -671,9 +671,11 @@ def solve_compact_wave_cpsat(
     spans = []
     for oi in range(len(orders)):
         sp = model.NewIntVar(0, horizon, f"sp_{oi}")
-        model.Add(sp == sv_vars[oi] - ft_vars[oi])
+        model.Add(sp == sv_vars[oi] - orders[oi].arrival_tick)
         spans.append(sp)
-    model.Minimize(ms * 10000 + sum(spans))
+    # Minimize sum of per-order flow times (serve - arrival) directly so early orders never bloat,
+    # with makespan as secondary tie-breaker.
+    model.Minimize(sum(spans) * (horizon + 1) + ms)
 
     solver = cp_model.CpSolver()
     solver.parameters.max_deterministic_time = time_limit_s

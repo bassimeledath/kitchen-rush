@@ -469,7 +469,7 @@ def main() -> None:
     pr.add_argument("--bank", default=str(ROOT / "runs/v4/bank_l1_l5.json"))
     pr.add_argument("--campaign-dir", default=str(ROOT / "runs/v4/baselines_l1_l5"))
     pr.add_argument("--campaign-id", default="baselines_l1_l5")
-    pr.add_argument("--policies", default="sequential,naive_greedy,edd,smart_online,smart_triage,oracle_wip_2,oracle_wip_3,offline_witness")
+    pr.add_argument("--policies", default="sequential,naive_greedy,edd,smart_online,smart_triage,online_mpc,oracle_wip_1,oracle_wip_2,oracle_wip_3,offline_witness")
     pr.set_defaults(func=cmd_run_baselines)
 
     pv = sub.add_parser("verify")
