@@ -445,48 +445,44 @@ def generate_nkpr_kitchen(
         wave_arrivals: list[int] = []
         paced_orders_list: list[Order] = []
 
-        if P_f > 1e-9 and len(wave_sizes) == 2:
-            w1_orders = list(draft_orders[: wave_sizes[0]])
-            w2_orders = list(draft_orders[wave_sizes[0] :])
-            w1_res = solve_compact_wave_cpsat(
-                w1_orders,
-                menu,
-                rules,
-                caps,
-                time_limit_s=2.0,
-                horizon=400,
-                solver_seed=42,
-            )
-            if not w1_res.get("ok"):
-                rejections.append({
-                    "candidate_id": cand_id,
-                    "stage": "WAVE1_CPSAT",
-                    "reason": f"status={w1_res.get('status')}",
-                })
+        if P_f > 1e-9 and 2 <= len(wave_sizes) <= 4:
+            cur_orders: list[Order] = []
+            order_cursor = 0
+            prev_ms = 0
+            prev_t = 0
+            wave_failed = False
+            for wi, wsz in enumerate(wave_sizes):
+                w_raw = list(draft_orders[order_cursor : order_cursor + wsz])
+                order_cursor += wsz
+                if wi == 0:
+                    t_arr = 0
+                else:
+                    t_arr = max(prev_t + 15, prev_ms - overlap_s)
+                wave_arrivals.append(t_arr)
+                cur_orders.extend(Order(o.order_id, o.recipe_id, t_arr, 100_000) for o in w_raw)
+                res_w = solve_compact_wave_cpsat(
+                    cur_orders,
+                    menu,
+                    rules,
+                    caps,
+                    time_limit_s=2.0 if wi < len(wave_sizes) - 1 else 4.0,
+                    horizon=400 if wi == 0 else 700,
+                    solver_seed=42,
+                )
+                if not res_w.get("ok"):
+                    rejections.append({
+                        "candidate_id": cand_id,
+                        "stage": f"WAVE{wi + 1}_CPSAT",
+                        "reason": f"status={res_w.get('status')}",
+                    })
+                    wave_failed = True
+                    break
+                prev_ms = int(res_w["makespan"])
+                prev_t = t_arr
+                joint_res = res_w
+            if wave_failed:
                 continue
-            w2_tick = max(15, int(w1_res["makespan"]) - overlap_s)
-            wave_arrivals = [0, w2_tick]
-            paced_orders_list = [
-                Order(o.order_id, o.recipe_id, 0, 100_000) for o in w1_orders
-            ] + [
-                Order(o.order_id, o.recipe_id, w2_tick, 100_000) for o in w2_orders
-            ]
-            joint_res = solve_compact_wave_cpsat(
-                paced_orders_list,
-                menu,
-                rules,
-                caps,
-                time_limit_s=4.0,
-                horizon=700,
-                solver_seed=42,
-            )
-            if not joint_res.get("ok"):
-                rejections.append({
-                    "candidate_id": cand_id,
-                    "stage": "JOINT_CPSAT",
-                    "reason": f"status={joint_res.get('status')}",
-                })
-                continue
+            paced_orders_list = cur_orders
             wave_statuses.append(str(joint_res["status"]))
             first_touch = {oid: int(t) for oid, t in joint_res["first_touch"].items()}
             serve_ticks = {oid: int(t) for oid, t in joint_res["serve_ticks"].items()}

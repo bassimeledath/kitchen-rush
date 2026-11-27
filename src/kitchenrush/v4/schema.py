@@ -58,7 +58,7 @@ NKPR_ARRIVAL_MIN_TICKS = 12
 NKPR_ARRIVAL_MAX_TICKS = 48
 NKPR_SLACK_FLOW_CAP_TICKS = 60
 NKPR_CAP_MAX = 3
-NKPR_MAX_WAVE_SIZE = 7
+NKPR_MAX_WAVE_SIZE = 4
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 3
 NKPR_PAD_MAX_TICKS = 90
@@ -152,11 +152,11 @@ def burn_window_for_p(P: float) -> int:
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a smooth decay of P in [0, 1] (25s at P=0; 22s -> 6s -> 1s -> 0s)."""
+    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a smooth decay of P in [0, 1] (30s at P=0; 24s -> 7s -> 1s -> 0s)."""
     p = float(P)
     if p <= 1e-9:
-        return 25
-    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * ((1.0 - p) ** 2.6))))
+        return 30
+    return max(NKPR_PAD_MIN_TICKS, int(round(85 * ((1.0 - p) ** 2.2))) - 1)
 
 
 def wave_overlap_for_p(P: float) -> int:
@@ -164,7 +164,7 @@ def wave_overlap_for_p(P: float) -> int:
     p = float(P)
     if p <= 1e-9:
         return 0
-    return max(0, int(round(NKPR_WAVE_OVERLAP_MAX_TICKS * (p ** 1.05))))
+    return max(0, int(round(NKPR_WAVE_OVERLAP_MAX_TICKS * (p ** 1.3))))
 
 
 def arrival_lead_for_p(P: float) -> int:
