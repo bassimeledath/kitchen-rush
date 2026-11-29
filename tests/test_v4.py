@@ -2369,20 +2369,46 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertGreater(stats[0]["sm"] - stats[-1]["sm"], 0.50)
         self.assertGreater(stats[0]["ng"] - stats[-1]["ng"], 0.65)
 
-        # Verify unbounded high-tier generation + validation + witness replay at L10 (N=20) and L20 (N=40)
+        # Verify unbounded high-tier generation + validation + witness replay + OnlineMPC/SmartOnline drop at L10, L15, L20
         prev_cps = stats[-1]["cps"]
         prev_acts = stats[-1]["acts"]
-        for hi_lv in ("L10", "L20"):
-            inst_hi, val_hi = generate_level_kitchen(hi_lv, 90000 + int(hi_lv[1:]))
-            self.assertEqual(val_hi["certification"], "NKPR_CERTIFIED")
-            self.assertEqual(len(inst_hi.orders), 2 * int(hi_lv[1:]))
-            self.assertEqual(validate_certified_instance(inst_hi, val_hi), [], f"{hi_lv} failed validation")
-            cps_hi = float(val_hi["diagnostics"]["cooked_per_slot"])
-            acts_hi = len(val_hi["witness_actions"])
-            self.assertGreater(cps_hi, prev_cps)
-            self.assertGreater(acts_hi, prev_acts)
-            self.assertGreaterEqual(int(val_hi["diagnostics"]["peak_inflight_orders"]), 4)
-            prev_cps, prev_acts = cps_hi, acts_hi
+        hi_mpc: dict[str, float] = {}
+        hi_sm: dict[str, float] = {}
+        for hi_lv in ("L10", "L15", "L20"):
+            lv_num = int(hi_lv[1:])
+            n_hi = 5 if lv_num == 10 else (3 if lv_num == 15 else 1)
+            mpc_vals: list[float] = []
+            sm_vals: list[float] = []
+            for j in range(n_hi):
+                inst_hi, val_hi = generate_level_kitchen(hi_lv, 90000 + lv_num * 10 + j)
+                self.assertEqual(val_hi["certification"], "NKPR_CERTIFIED")
+                self.assertEqual(len(inst_hi.orders), 2 * lv_num)
+                self.assertEqual(validate_certified_instance(inst_hi, val_hi), [], f"{hi_lv} failed validation")
+                if j == 0:
+                    cps_hi = float(val_hi["diagnostics"]["cooked_per_slot"])
+                    acts_hi = len(val_hi["witness_actions"])
+                    self.assertGreater(cps_hi, prev_cps)
+                    self.assertGreater(acts_hi, prev_acts)
+                    self.assertGreaterEqual(int(val_hi["diagnostics"]["peak_inflight_orders"]), 4)
+                    prev_cps, prev_acts = cps_hi, acts_hi
+                ma_hi = max_actions_for_n(len(inst_hi.orders))
+                for pname, bucket in (("smart_online", sm_vals), ("online_mpc", mpc_vals)):
+                    if lv_num == 20 and pname == "online_mpc":
+                        continue
+                    pol = make_online_policy(pname)
+                    env_hi = KitchenEnv(inst_hi, early_stop=True, max_actions=ma_hi, max_turns=ma_hi)
+                    sctx_hi = env_hi.static_context()
+                    while not env_hi.terminated:
+                        env_hi.step_batch(pol.choose(sctx_hi, env_hi.dynamic_state()))
+                    bucket.append(env_hi.served_count / len(inst_hi.orders))
+            hi_sm[hi_lv] = statistics.mean(sm_vals)
+            if mpc_vals:
+                hi_mpc[hi_lv] = statistics.mean(mpc_vals)
+        self.assertGreater(stats[-1]["mpc"], hi_mpc["L10"], f"OnlineMPC did not drop L5->L10: {stats[-1]['mpc']} vs {hi_mpc}")
+        self.assertGreaterEqual(hi_mpc["L10"] + 0.05, hi_mpc["L15"], f"OnlineMPC jumped L10->L15: {hi_mpc}")
+        self.assertGreater(stats[2]["sm"], hi_sm["L10"])
+        self.assertGreaterEqual(hi_sm["L10"] + 0.03, hi_sm["L15"])
+        self.assertGreaterEqual(hi_sm["L15"] + 0.03, hi_sm["L20"])
 
         # Verify P genuinely drives burn_window & deadline tightness in a pure 1D P-sweep (holding N, K, R fixed)
         p_tols = []
@@ -2430,8 +2456,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
             self.assertIn("L1 (2, 1, 0.000, 0.00)", md)
-            self.assertIn("L4 (8, 4, 0.805, 0.60)", md)
-            self.assertIn("L10 (20, 4, 0.993, 0.73)", md)
+            self.assertIn("L4 (8, 4, 0.625, 0.52)", md)
+            self.assertIn("L10 (20, 4, 0.833, 0.69)", md)
 
             # Verify BoundedWIPOraclePolicy and OnlineMPCPolicy full campaign/verify/index/report roundtrip on L4
             cdir_wip = root / "camp_wip"

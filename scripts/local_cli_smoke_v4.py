@@ -274,18 +274,32 @@ class LocalCLITransport:
     def _run_subprocess(self, cmd: list[str], stdin_text: str, timeout: int, cwd: Path) -> subprocess.CompletedProcess[str]:
         if self._runner_fn is not None:
             return self._runner_fn(cmd, stdin_text, timeout, cwd)
+        import time
+
         env = dict(os.environ)
         env.pop("OPENROUTER_API_KEY", None)
-        return subprocess.run(
-            cmd,
-            input=stdin_text,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            cwd=str(cwd),
-            env=env,
-            check=False,
-        )
+        last_proc: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(3):
+            proc = subprocess.run(
+                cmd,
+                input=stdin_text,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                cwd=str(cwd),
+                env=env,
+                check=False,
+            )
+            last_proc = proc
+            if proc.returncode == 0:
+                return proc
+            combined_low = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+            if any(tok in combined_low for tok in ("usage limit", "quota", "upgrade to pro", "login")):
+                return proc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+        assert last_proc is not None
+        return last_proc
 
     def _invoke_claude(self, system_prompt: str, user_prompt: str, timeout: int, tmp_dir: Path) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
         binary = self.resolve_binary()

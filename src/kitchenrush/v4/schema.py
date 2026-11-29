@@ -60,17 +60,17 @@ NKPR_SLACK_FLOW_CAP_TICKS = 60
 NKPR_CAP_MAX = 3
 NKPR_MAX_WAVE_SIZE = 4
 NKPR_BURN_MAX_TICKS = 18
-NKPR_BURN_MIN_TICKS = 3
+NKPR_BURN_MIN_TICKS = 1
 NKPR_PAD_MAX_TICKS = 90
 NKPR_PAD_MIN_TICKS = 0
 NKPR_LEAD_MAX_TICKS = 6
-NKPR_WAVE_OVERLAP_MAX_TICKS = 35
+NKPR_WAVE_OVERLAP_MAX_TICKS = 36
 NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
-NKPR_R_ASYMPTOTE = 0.74
-NKPR_LEVEL_DECAY = 0.58
+NKPR_R_ASYMPTOTE = 0.83
+NKPR_LEVEL_HALF_LIFE = 0.8
 
 _NAMED_LEVEL_LABELS: dict[int, str] = {
     1: "Serial Warmup",
@@ -143,28 +143,30 @@ def arrival_window_for_n(n_orders: int) -> tuple[int, int]:
 
 
 def burn_window_for_p(P: float) -> int:
-    """Burn window (seconds) as a smooth decay of Time Pressure P in [0, 1] (18s -> 3s)."""
+    """Burn window (seconds) as a smooth decay of Time Pressure P in [0, 1] (18s -> 1s)."""
     p = float(P)
+    if p <= 1e-9:
+        return NKPR_BURN_MAX_TICKS
     return max(
         NKPR_BURN_MIN_TICKS,
-        int(round(NKPR_BURN_MIN_TICKS + (NKPR_BURN_MAX_TICKS - NKPR_BURN_MIN_TICKS) * ((1.0 - p) ** 1.15))),
+        int(round(float(NKPR_BURN_MAX_TICKS) * ((1.0 - p) ** 1.15))),
     )
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a smooth decay of P in [0, 1] (30s at P=0; 24s -> 7s -> 1s -> 0s)."""
+    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a smooth decay of P in [0, 1] (30s at P=0; 14s -> 4s -> 1s -> 0s)."""
     p = float(P)
     if p <= 1e-9:
         return 30
-    return max(NKPR_PAD_MIN_TICKS, int(round(85 * ((1.0 - p) ** 2.2))) - 1)
+    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * ((1.0 - p) ** 4.0))) - 1)
 
 
 def wave_overlap_for_p(P: float) -> int:
-    """Inter-wave arrival overlap (seconds before prior wave finishes) as a smooth function of P (0s -> 35s)."""
+    """Inter-wave arrival overlap (seconds before prior wave finishes) as a smooth function of P (0s -> 36s)."""
     p = float(P)
     if p <= 1e-9:
         return 0
-    return max(0, int(round(NKPR_WAVE_OVERLAP_MAX_TICKS * (p ** 1.3))))
+    return max(0, int(round(NKPR_WAVE_OVERLAP_MAX_TICKS * (p ** 1.15))))
 
 
 def arrival_lead_for_p(P: float) -> int:
@@ -188,17 +190,18 @@ def min_deadline_pad_for_p(P: float) -> int:
 def nkpr_for_level(level: str | int) -> dict[str, Any]:
     """Unbounded closed-form mapping L >= 1 -> pure 4-knob coordinates (N, K, P, R).
 
-    - N(L) = 2 * L  (unbounded workload: L1=2, L2=4, L3=6, L4=8, L5=10, L10=20, L20=40, ...)
+    - N(L) = 2 * L  (unbounded workload: L1=2, L2=4, ..., L10=20, L20=40, L50=100, ...)
     - K(L) = min(4, L)  (recipe complexity: 1->2->3->4, saturating at physical 4-hand cap)
-    - P(L) = 1 - 0.50^(L-1)  (asymptotic time pressure driving burn_window, deadline_pad, and arrival_lead)
-    - R(L) = 0.55 * (1 - 0.50^(L-1))  (asymptotic appliance scarcity preserving multi-wave concurrency)
+    - P(L) = (L - 1) / (L + 0.8)  (hyperbolic time pressure keeping headroom across L5->L10->L20->L50)
+    - R(L) = 0.83 * P(L)  (hyperbolic appliance scarcity tightening slots smoothly)
     """
     lv = parse_level_number(level)
+    p_val = 0.0 if lv <= 1 else (lv - 1.0) / (lv + NKPR_LEVEL_HALF_LIFE)
     return {
         "N": 2 * lv,
         "K": min(4, lv),
-        "P": round(1.0 - (NKPR_LEVEL_DECAY ** (lv - 1)), 6),
-        "R": round(NKPR_R_ASYMPTOTE * (1.0 - (NKPR_LEVEL_DECAY ** (lv - 1))), 6),
+        "P": round(p_val, 6),
+        "R": round(NKPR_R_ASYMPTOTE * p_val, 6),
         "label": _NAMED_LEVEL_LABELS.get(lv, f"Unbounded Tier {lv}"),
     }
 

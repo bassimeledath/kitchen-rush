@@ -26,10 +26,12 @@ from .exact_solver import (
     replay_verify_witness,
     schedule_to_actions,
     solve_compact_wave_cpsat,
+    solve_sliding_wave_cpsat,
 )
 from .heuristics import SequentialPolicy, run_online_pipelined_witness
 from .recipes import UnsupportedK, generate_ingredient_rules, generate_recipe_menu, recipe_diagnostics, recipe_targets
 from .schema import (
+    APPLIANCES,
     ARRIVAL_MAX_TICKS,
     ARRIVAL_MIN_TICKS,
     CONFIG_VERSION,
@@ -445,48 +447,92 @@ def generate_nkpr_kitchen(
         wave_arrivals: list[int] = []
         paced_orders_list: list[Order] = []
 
-        if P_f > 1e-9 and 2 <= len(wave_sizes) <= 4:
-            cur_orders: list[Order] = []
+        if P_f > 1e-9 and len(wave_sizes) >= 2:
+            waves: list[list[Order]] = []
             order_cursor = 0
-            prev_ms = 0
-            prev_t = 0
-            wave_failed = False
-            for wi, wsz in enumerate(wave_sizes):
-                w_raw = list(draft_orders[order_cursor : order_cursor + wsz])
+            for wsz in wave_sizes:
+                waves.append(list(draft_orders[order_cursor : order_cursor + wsz]))
                 order_cursor += wsz
-                if wi == 0:
-                    t_arr = 0
-                else:
-                    t_arr = max(prev_t + 15, prev_ms - overlap_s)
-                wave_arrivals.append(t_arr)
-                cur_orders.extend(Order(o.order_id, o.recipe_id, t_arr, 100_000) for o in w_raw)
-                res_w = solve_compact_wave_cpsat(
-                    cur_orders,
+
+            r0 = solve_sliding_wave_cpsat(
+                waves[0],
+                menu,
+                rules,
+                caps,
+                time_limit_s=1.5,
+                solver_seed=42,
+            )
+            if not r0.get("ok"):
+                rejections.append({
+                    "candidate_id": cand_id,
+                    "stage": "WAVE1_CPSAT",
+                    "reason": f"status={r0.get('status')}",
+                })
+                continue
+
+            obs: dict[str, Any] = {"chef": [], "cook": {a: [] for a in APPLIANCES}, "hand": [], "plate": []}
+            committed: list[dict[str, Any]] = []
+            t_cur = 0
+            t_next = max(15, int(r0["makespan"]) - overlap_s)
+            wave_arrivals = [0]
+            wave_failed = False
+
+            for wi in range(len(waves) - 1):
+                wave_arrivals.append(t_next)
+                w_a = [Order(o.order_id, o.recipe_id, t_cur, 100_000) for o in waves[wi]]
+                w_b = [Order(o.order_id, o.recipe_id, t_next, 100_000) for o in waves[wi + 1]]
+                res_w = solve_sliding_wave_cpsat(
+                    w_a + w_b,
                     menu,
                     rules,
                     caps,
-                    time_limit_s=2.0 if wi < len(wave_sizes) - 1 else 4.0,
-                    horizon=400 if wi == 0 else 700,
-                    solver_seed=42,
+                    obs,
+                    time_limit_s=2.0,
+                    solver_seed=42 + wi,
                 )
+                if not res_w.get("ok"):
+                    res_w = solve_sliding_wave_cpsat(
+                        w_a + w_b,
+                        menu,
+                        rules,
+                        caps,
+                        obs,
+                        time_limit_s=6.0,
+                        solver_seed=42 + wi,
+                    )
                 if not res_w.get("ok"):
                     rejections.append({
                         "candidate_id": cand_id,
-                        "stage": f"WAVE{wi + 1}_CPSAT",
+                        "stage": f"SLIDE_{wi + 1}_CPSAT",
                         "reason": f"status={res_w.get('status')}",
                     })
                     wave_failed = True
                     break
-                prev_ms = int(res_w["makespan"])
-                prev_t = t_arr
-                joint_res = res_w
+                wave_statuses.append(str(res_w["status"]))
+                commit_n = len(w_a) if wi < len(waves) - 2 else len(w_a) + len(w_b)
+                for po in res_w["per_order"][:commit_n]:
+                    committed.append(po)
+                    obs["chef"].extend(po["chef"])
+                    for app_name in APPLIANCES:
+                        obs["cook"][app_name].extend(po["cook"][app_name])
+                    obs["hand"].extend(po["hand"])
+                    obs["plate"].extend(po["plate"])
+                if wi < len(waves) - 2:
+                    wb_ms = max(int(po["sv"]) for po in res_w["per_order"][len(w_a) :])
+                    t_cur = t_next
+                    t_next = max(t_cur + 15, wb_ms - overlap_s)
+
             if wave_failed:
                 continue
-            paced_orders_list = cur_orders
-            wave_statuses.append(str(joint_res["status"]))
-            first_touch = {oid: int(t) for oid, t in joint_res["first_touch"].items()}
-            serve_ticks = {oid: int(t) for oid, t in joint_res["serve_ticks"].items()}
-            full_schedule = [(int(s_t), int(e_t), call) for s_t, e_t, call in joint_res["schedule"]]
+
+            paced_orders_list = [po["order"] for po in committed]
+            first_touch = {po["order"].order_id: int(po["ft"]) for po in committed}
+            serve_ticks = {po["order"].order_id: int(po["sv"]) for po in committed}
+            full_schedule = sorted(
+                (int(s_t), int(e_t), call)
+                for po in committed
+                for s_t, e_t, call in po["sched"]
+            )
         else:
             offset = 0
             wave_failed = False
