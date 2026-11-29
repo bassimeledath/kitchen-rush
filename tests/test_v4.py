@@ -2482,6 +2482,30 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             inst_kpr, val_kpr = generate_kitchen(4, 1.0, 0.75, 100002)
             self.assertEqual(validate_certified_instance(inst_kpr, val_kpr), [])
 
+    def test_empty_turn_nudge_and_more_orders_pending(self) -> None:
+        """Verify build_followup_delta injects a continuation nudge after an empty turn and dynamic_state exposes more_orders_pending safely."""
+        from kitchenrush.v4.adapters import build_followup_delta
+        from kitchenrush.v4.generator import generate_level_kitchen
+        from kitchenrush.v4.schema import RULES_TEXT
+
+        self.assertIn("more_orders_pending=true", RULES_TEXT)
+        self.assertIn("wait(seconds)", RULES_TEXT)
+
+        inst, _ = generate_level_kitchen("L2", 98500)
+        env = KitchenEnv(inst, early_stop=True)
+        obs0 = env.dynamic_state()
+        self.assertTrue(obs0["more_orders_pending"])
+
+        empty_msg = {"role": "assistant", "content": "I give up.", "tool_calls": []}
+        delta = build_followup_delta(empty_msg, [], obs0)
+        self.assertEqual(len(delta), 1)
+        self.assertIn("No tool calls were executed on the last turn", delta[0]["content"])
+        self.assertIn("STATE_JSON:", delta[0]["content"])
+
+        normal_msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "wait", "arguments": "{\"seconds\":1}"}}]}
+        normal_delta = build_followup_delta(normal_msg, [{"provider_call_id": "tc1", "status": "done", "reason_code": None, "note": "waited"}], obs0)
+        self.assertTrue(normal_delta[-1]["content"].startswith("STATE_JSON:\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

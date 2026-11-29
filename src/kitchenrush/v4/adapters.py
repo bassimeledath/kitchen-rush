@@ -462,7 +462,14 @@ def build_followup_delta(
         else:
             payload = {"status": "cancelled", "reason_code": None, "note": "cancelled"}
         delta.append({"role": "tool", "tool_call_id": tc_id, "content": canonical_json(payload)})
-    delta.append({"role": "user", "content": f"STATE_JSON:\n{canonical_json(dyn_state)}"})
+    if prev_asst_msg is not None and not raw_tcs:
+        nudge = (
+            "No tool calls were executed on the last turn. The episode is still active and more orders may still arrive. "
+            "You MUST call 1 to 8 tools every turn (use wait(seconds) to advance time until new orders arrive or cooking finishes).\n"
+        )
+        delta.append({"role": "user", "content": f"{nudge}STATE_JSON:\n{canonical_json(dyn_state)}"})
+    else:
+        delta.append({"role": "user", "content": f"STATE_JSON:\n{canonical_json(dyn_state)}"})
     return delta
 
 

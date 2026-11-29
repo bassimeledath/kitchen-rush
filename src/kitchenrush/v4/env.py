@@ -427,6 +427,7 @@ class KitchenEnv:
             "free_hands": MAX_HANDS - len(self.hands),
             "slots": slots_view,
             "orders": visible_orders,
+            "more_orders_pending": any(os_.status == "PENDING" for os_ in self.orders.values()),
         }
         if self.last_batch_feedback is not None:
             obs["last_turn"] = self.last_batch_feedback

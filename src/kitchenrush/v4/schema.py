@@ -463,7 +463,11 @@ RULES_TEXT = (
     "- `collect_cooked` requires the item to be READY (ready_tick <= tick < burn_tick) when called; lifting frees the slot immediately. "
     "Burned food disappears at burn_tick and frees its slot.\n"
     "- Read this kitchen's `ingredient_rules` and 8-recipe `menu` carefully; cook times, burn windows, and `cookable_from` (RAW vs CHOPPED) "
-    "are freshly randomized per kitchen. Later orders are hidden until arrival."
+    "are freshly randomized per kitchen. Later orders are hidden until arrival.\n"
+    "- Order completion rate (`served / total`) is scored: if one or more orders expire or become unreachable, do NOT stop — "
+    "continue serving remaining and future orders as long as the episode is active (`more_orders_pending=true` means more orders will arrive).\n"
+    "- You MUST emit 1 to 8 tool calls on every turn until the episode terminates. If no active order can be worked on right now, "
+    "call `wait(seconds)` to advance time (it interrupts automatically as soon as a new order arrives)."
 )
 
 RULES_TEXT_SPECULATIVE = RULES_TEXT.replace(
