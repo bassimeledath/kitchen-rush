@@ -62,10 +62,12 @@ NKPR_PEAK_CAP = 5
 NKPR_MAX_WAVE_SIZE = 4
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 1
-NKPR_PAD_MAX_TICKS = 93
+NKPR_PAD_MAX_TICKS = 30
 NKPR_PAD_MIN_TICKS = 0
+NKPR_PAD_CUTOFF_P = 0.73
+NKPR_PAD_EXPONENT = 1.35
 NKPR_LEAD_MAX_TICKS = 6
-NKPR_WAVE_OVERLAP_MAX_TICKS = 52
+NKPR_WAVE_OVERLAP_SCALE_TICKS = 36
 NKPR_WAVE_OVERLAP_CAP_TICKS = 22
 NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
@@ -110,16 +112,22 @@ def max_actions_for_n(n_orders: int) -> int:
 
 
 def nkpr_wave_sizes(n_orders: int, *, max_wave_size: int = NKPR_MAX_WAVE_SIZE) -> tuple[int, ...]:
-    """Deterministic balanced wave partition of N orders (pure function of workload N)."""
-    import math
+    """Deterministic wave partition of N orders without odd-level sawtooth shrinkage.
 
+    For N <= 2 * max_wave_size (L1..L4): 2 balanced waves ((1,1), (2,2), (3,3), (4,4))
+    driving strict min_wip scaling 1 -> 2 -> 3 -> 4.
+    For N > 2 * max_wave_size (L5+): full max_wave_size waves plus any remainder ((4,4,2),
+    (4,4,4), ...) so odd levels never shrink earlier waves to size 3.
+    """
     n = int(n_orders)
     m = int(max_wave_size)
     if n < 2:
         return (n,)
-    n_waves = max(2, math.ceil(n / m))
-    base, rem = divmod(n, n_waves)
-    return tuple(base + (1 if w < rem else 0) for w in range(n_waves))
+    if n <= 2 * m:
+        a = n // 2
+        return (n - a, a)
+    full, rem = divmod(n, m)
+    return (m,) * full + ((rem,) if rem else ())
 
 
 def n_initial_visible_for_n(n_orders: int) -> int:
@@ -153,19 +161,18 @@ def burn_window_for_p(P: float) -> int:
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a smooth decay of P in [0, 1] (30s at P=0; 22s -> 8s -> 3s -> 1s -> 0s)."""
+    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a continuous decay of P in [0, 1] (30s -> 13s -> 6s -> 3s -> 1s -> 0s)."""
     p = float(P)
-    if p <= 1e-9:
-        return 30
-    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * ((1.0 - p) ** 3.3))) - 1)
+    rem = max(0.0, 1.0 - p / NKPR_PAD_CUTOFF_P)
+    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * (rem ** NKPR_PAD_EXPONENT))))
 
 
 def wave_overlap_for_p(P: float) -> int:
-    """Inter-wave arrival overlap (seconds before prior wave finishes) as a smooth function of P, capped at 22s to avoid CP-SAT makespan bloat."""
+    """Inter-wave arrival overlap (seconds before prior wave finishes) as a smooth function of P (0s -> 4s -> 9s -> 13s -> 16s -> 18s -> 22s)."""
     p = float(P)
     if p <= 1e-9:
         return 0
-    return min(NKPR_WAVE_OVERLAP_CAP_TICKS, max(0, int(round(NKPR_WAVE_OVERLAP_MAX_TICKS * (p ** 2.85)))))
+    return min(NKPR_WAVE_OVERLAP_CAP_TICKS, max(0, int(round(NKPR_WAVE_OVERLAP_SCALE_TICKS * (p ** 2.0)))))
 
 
 def arrival_lead_for_p(P: float) -> int:
@@ -467,7 +474,8 @@ RULES_TEXT = (
     "- Order completion rate (`served / total`) is scored: if one or more orders expire or become unreachable, do NOT stop — "
     "continue serving remaining and future orders as long as the episode is active (`more_orders_pending=true` means more orders will arrive).\n"
     "- You MUST emit 1 to 8 tool calls on every turn until the episode terminates. If no active order can be worked on right now, "
-    "call `wait(seconds)` to advance time (it interrupts automatically as soon as a new order arrives)."
+    "call `wait(seconds)` with a bounded duration (or several short waits in one batch, since `wait(seconds)` runs for its full "
+    "duration and `order_arrived` cancels any remaining calls after it in the batch)."
 )
 
 RULES_TEXT_SPECULATIVE = RULES_TEXT.replace(

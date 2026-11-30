@@ -719,10 +719,29 @@ def solve_sliding_wave_cpsat(
     """Obstacle-aware CP-SAT solver for unbounded sliding-window overlapping wave pacing."""
     _require_ortools()
     t0 = time.perf_counter()
+    if not orders:
+        return {"ok": True, "status": "OPTIMAL", "solve_s": 0.0, "makespan": 0, "per_order": []}
     obs = obstacles or {"chef": [], "cook": {a: [] for a in APPLIANCES}, "hand": [], "plate": []}
     min_arr = min(o.arrival_tick for o in orders)
     max_arr = max(o.arrival_tick for o in orders)
-    hor = int(horizon) if horizon is not None else (max_arr + 340)
+    max_obs_end = max_arr
+    for s_o, e_o in obs.get("chef", ()):
+        if e_o > max_obs_end:
+            max_obs_end = int(e_o)
+    for app_obs in obs.get("cook", {}).values():
+        for s_o, e_o in app_obs:
+            if e_o > max_obs_end:
+                max_obs_end = int(e_o)
+    app_cook_sums: dict[str, int] = {a: 0 for a in APPLIANCES}
+    for o in orders:
+        for it in menu[o.recipe_id].ingredients:
+            if it.cook is not None:
+                app_cook_sums[it.cook] += int(rules[it.ingredient].cook_time) + DUR_SHORT
+    max_app_seq = max(
+        (app_cook_sums[a] // max(1, int(capacities[a])) for a in APPLIANCES),
+        default=0,
+    )
+    hor = int(horizon) if horizon is not None else (max(max_arr, max_obs_end) + max(340, max_app_seq + 120))
 
     nodes: list[_Node] = []
     item_n: dict[tuple[int, int], dict[str, int]] = {}
@@ -857,7 +876,7 @@ def solve_sliding_wave_cpsat(
 
     solver = cp_model.CpSolver()
     solver.parameters.max_deterministic_time = time_limit_s
-    solver.parameters.max_time_in_seconds = max(15.0, 5.0 * time_limit_s)
+    solver.parameters.max_time_in_seconds = max(30.0, 5.0 * time_limit_s)
     solver.parameters.num_search_workers = 1
     solver.parameters.random_seed = solver_seed
     st = solver.Solve(model)
@@ -868,8 +887,6 @@ def solve_sliding_wave_cpsat(
 
     s_vals = [int(solver.Value(v)) for v in start]
     e_vals = [int(solver.Value(v)) for v in end]
-    sched = _extract_timestamped_schedule(nodes, s_vals, e_vals)
-    sorted_node_idxs = sorted(range(len(nodes)), key=lambda i: (s_vals[i], i))
 
     per_order: list[dict[str, Any]] = []
     for oi, o in enumerate(orders):
@@ -888,7 +905,7 @@ def solve_sliding_wave_cpsat(
                 o_hand.append((s_vals[pk], e_vals[pl], True))
             else:
                 o_hand.append((s_vals[c_idx], e_vals[pl], True))
-        o_sched = [item for item, nd_i in zip(sched, sorted_node_idxs) if nodes[nd_i].oi == oi]
+        o_sched = list(_extract_timestamped_schedule(nodes, s_vals, e_vals, included_orders={oi}))
         per_order.append({
             "order": o,
             "ft": int(solver.Value(ft_vars[oi])),

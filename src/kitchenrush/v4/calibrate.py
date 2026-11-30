@@ -36,7 +36,6 @@ from .schema import (
     Order,
     Recipe,
     ToolCall,
-    nkpr_wave_sizes,
 )
 
 
@@ -102,9 +101,9 @@ def compute_two_wave_peaks(
     for i in range(n_win):
         wp = compute_abundant_peaks(orders[i : i + w], menu, rules)
         for app, val in wp.items():
-            acc[app] = acc.get(app, 0) + val
+            acc[app] = acc.get(app, 0) + min(NKPR_PEAK_CAP, val)
     return {
-        app: min(NKPR_PEAK_CAP, max(1, int(round(tot / n_win))))
+        app: min(NKPR_PEAK_CAP, max(1, int(math.floor(tot / n_win + 0.5))))
         for app, tot in acc.items()
     }
 

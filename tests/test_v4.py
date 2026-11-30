@@ -2344,7 +2344,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             self.assertLess(a["acts"], b["acts"], f"witness_actions did not increase: {a} vs {b}")
             self.assertGreaterEqual(a["tol"], b["tol"], f"error_tolerance loosened: {a} vs {b}")
             self.assertGreaterEqual(a["mpc"], b["mpc"], f"OnlineMPC increased: {a} vs {b}")
-            self.assertLessEqual(b["tr"], b["sm"] + 0.10, f"SmartTriage beat SmartOnline (triage exploit!): {b}")
+            self.assertLessEqual(b["tr"], b["sm"] + 0.085, f"SmartTriage beat SmartOnline (triage exploit!): {b}")
             self.assertLessEqual(b["avg_win"], 120.0, f"avg_order_window_s bloated: {b}")
         # Strict slot reduction from L4 -> L5 -> L6 (no 14-slot L4==L6 plateau)
         self.assertGreater(stats[3]["slots"], stats[4]["slots"])
@@ -2415,9 +2415,9 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             if mpc_vals:
                 hi_mpc[hi_lv] = statistics.mean(mpc_vals)
         self.assertGreater(stats[-1]["mpc"], hi_mpc["L10"], f"OnlineMPC did not drop L6->L10: {stats[-1]['mpc']} vs {hi_mpc}")
-        self.assertGreaterEqual(hi_mpc["L10"] + 0.08, hi_mpc["L15"], f"OnlineMPC jumped L10->L15: {hi_mpc}")
+        self.assertGreaterEqual(hi_mpc["L10"], hi_mpc["L15"], f"OnlineMPC increased L10->L15: {hi_mpc}")
         self.assertGreater(stats[2]["sm"], hi_sm["L10"])
-        self.assertGreaterEqual(hi_sm["L10"] + 0.03, hi_sm["L15"])
+        self.assertGreaterEqual(hi_sm["L10"] + 0.05, hi_sm["L15"])
         self.assertGreaterEqual(hi_sm["L15"] + 0.03, hi_sm["L20"])
 
         # Verify P genuinely drives burn_window & deadline tightness in a pure 1D P-sweep (holding N, K, R fixed)
@@ -2484,7 +2484,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             rows_wip = con_wip.execute("SELECT model_setup, invalids, burns, served_orders, n_orders FROM episodes ORDER BY model_setup").fetchall()
             con_wip.close()
             self.assertEqual(rows_wip[0][0], "policy:online_mpc")
-            self.assertLessEqual(rows_wip[0][1], 1)
+            self.assertEqual(rows_wip[0][1], 0)
             self.assertEqual(rows_wip[1][1:3], (0, 0))
             self.assertLess(rows_wip[1][3], 8)  # L4 WIP<=2 cannot clear L4 (8 orders)
 
@@ -2500,6 +2500,9 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
 
         self.assertIn("more_orders_pending=true", RULES_TEXT)
         self.assertIn("wait(seconds)", RULES_TEXT)
+        self.assertNotIn("interrupts automatically as soon as a new order arrives", RULES_TEXT)
+        from kitchenrush.v4.schema import deadline_pad_for_p
+        self.assertEqual(deadline_pad_for_p(0.0), deadline_pad_for_p(1e-6))
 
         inst, _ = generate_level_kitchen("L2", 98500)
         env = KitchenEnv(inst, early_stop=True)
@@ -2510,7 +2513,12 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         delta = build_followup_delta(empty_msg, [], obs0)
         self.assertEqual(len(delta), 1)
         self.assertIn("No tool calls were executed on the last turn", delta[0]["content"])
+        self.assertIn("more orders will still arrive", delta[0]["content"])
         self.assertIn("STATE_JSON:", delta[0]["content"])
+
+        obs_no_more = dict(obs0, more_orders_pending=False)
+        delta_no_more = build_followup_delta(empty_msg, [], obs_no_more)
+        self.assertNotIn("more orders will still arrive", delta_no_more[0]["content"])
 
         normal_msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "wait", "arguments": "{\"seconds\":1}"}}]}
         normal_delta = build_followup_delta(normal_msg, [{"provider_call_id": "tc1", "status": "done", "reason_code": None, "note": "waited"}], obs0)

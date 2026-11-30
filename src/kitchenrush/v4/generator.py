@@ -436,10 +436,9 @@ def generate_nkpr_kitchen(
         )
 
         # Solve balanced wave schedule via deterministic single-worker CP-SAT:
-        # - For P > 0 and 2 waves (L2..L7): Wave 1 arrives at t=0, Wave 2 arrives simultaneously
-        #   at w2_tick = max(15, w1_makespan - overlap(P)), then joint sum-of-flow CP-SAT solves
-        #   all N orders together (zero start-order leak, zero queue bloat, strict monotonicity).
-        # - For P=0 or >2 waves (L1, L10, L20): stitch deterministic wave CP-SAT solves.
+        # - For P > 0 and >=2 waves (L2..L50+): sliding-window overlapping wave CP-SAT
+        #   schedules consecutive wave pairs (w_a, w_b) against committed obstacle intervals.
+        # - For P = 0 or single wave (L1): stitch deterministic wave CP-SAT solves.
         full_schedule: list[tuple[int, int, ToolCall]] = []
         first_touch: dict[str, int] = {}
         serve_ticks: dict[str, int] = {}
@@ -473,7 +472,7 @@ def generate_nkpr_kitchen(
             obs: dict[str, Any] = {"chef": [], "cook": {a: [] for a in APPLIANCES}, "hand": [], "plate": []}
             committed: list[dict[str, Any]] = []
             t_cur = 0
-            t_next = max(15, int(r0["makespan"]) - overlap_s)
+            t_next = max(t_cur + 20, int(r0["makespan"]) - overlap_s)
             wave_arrivals = [0]
             wave_failed = False
 
@@ -498,7 +497,7 @@ def generate_nkpr_kitchen(
                         caps,
                         obs,
                         time_limit_s=8.0,
-                        solver_seed=42 + wi,
+                        solver_seed=1042 + wi,
                     )
                 if not res_w.get("ok"):
                     rejections.append({

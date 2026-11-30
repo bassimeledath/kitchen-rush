@@ -8,6 +8,17 @@ from typing import Any
 from .schema import MAX_BATCH_CALLS, MAX_WAIT_SECONDS, ToolCall
 
 
+def _idle_wait_batch(dyn: dict[str, Any]) -> list[ToolCall]:
+    """Bounded wait batch while waiting for pending arrivals or expirations without triggering stall suicide."""
+    if dyn.get("more_orders_pending"):
+        return [
+            ToolCall("wait", {"seconds": 3}),
+            ToolCall("wait", {"seconds": 3}),
+            ToolCall("wait", {"seconds": 3}),
+        ]
+    return [ToolCall("wait", {"seconds": 1})]
+
+
 def _capped_allows_from_obs(static_ctx: dict[str, Any], dyn: dict[str, Any], ing: str, op: str) -> bool:
     """Compute exact Rev-2 capped useful-supply demand check strictly from public observations."""
     if static_ctx.get("allow_speculative_preparation"):
@@ -98,7 +109,7 @@ class SequentialPolicy(ReferencePolicy):
         tick = dyn["tick"]
         active = sorted([o for o in dyn["orders"] if o["status"] == "ACTIVE"], key=lambda o: (o["deadline_tick"], o["order_id"]))
         if not active:
-            return [ToolCall("wait", {"seconds": 10 if tick < 90 else 1})]
+            return _idle_wait_batch(dyn)
 
         # Serve any held dish first
         for o in active:
@@ -207,7 +218,7 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
             key=lambda o: self._order_priority(static_ctx, dyn, o),
         )
         if not active:
-            return [ToolCall("wait", {"seconds": 10 if tick < 90 else 1})]
+            return _idle_wait_batch(dyn)
 
         # 1. Serve any held plated dish immediately
         for o in active:
@@ -370,15 +381,15 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
             if dyn["free_hands"] == 0 or (not has_cooking and not rdy_all):
                 return [ToolCall("discard", {"item": unp[0]["ingredient"], "state": unp[0]["state"]})]
 
-        # 9. Wait for next ready event (cap blind wait to 15s early in episode so hidden orders are noticed without stalling)
+        # 9. Wait for next ready event (cap blind wait while more_orders_pending so hidden arrivals are noticed without stalling)
         nxts = [sl["ready_tick"] for sl in dyn["slots"] if sl["status"] == "COOKING" and sl["ready_tick"] > tick]
         if rdy_all:
             nxts.append(max(tick + 1, rdy_all[0]["burn_tick"] - 2))
         if nxts:
             raw_wait = max(1, min(nxts) - tick)
-            cap = 15 if tick < 90 else MAX_WAIT_SECONDS
+            cap = 10 if dyn.get("more_orders_pending") else MAX_WAIT_SECONDS
             return [ToolCall("wait", {"seconds": min(cap, raw_wait)})]
-        return [ToolCall("wait", {"seconds": 1})]
+        return _idle_wait_batch(dyn)
 
 
 class GreedyOverlapPolicy(_PrioritizedOnlinePolicy):
@@ -470,7 +481,7 @@ class NaiveGreedyPolicy(ReferencePolicy):
             key=lambda o: (o["deadline_tick"], o["order_id"]),
         )
         if not active:
-            return [ToolCall("wait", {"seconds": 10 if tick < 90 else 1})]
+            return _idle_wait_batch(dyn)
         for o in active:
             if any(h["kind"] == "dish" and h["recipe_id"] == o["recipe_id"] for h in dyn["hands"]):
                 return [ToolCall("serve", {"order_id": o["order_id"]})]
@@ -1048,6 +1059,20 @@ class OnlineMPCPolicy(ReferencePolicy):
 
         slot_used_vars: dict[int, list[Any]] = {si: [] for si in range(len(busy_slots))}
         held_used_vars: dict[int, list[Any]] = {hi: [] for hi in range(len(unp_held))}
+        fresh_collects_by_ing: dict[str, list[tuple[Any, Any]]] = {}
+        active_demand_by_ing: dict[str, int] = {}
+        existing_supply_by_ing: dict[str, int] = {}
+        for o in active:
+            for it in menu[o["recipe_id"]]:
+                ing_k = it["ingredient"]
+                active_demand_by_ing[ing_k] = active_demand_by_ing.get(ing_k, 0) + 1
+        for h in unp_held:
+            ing_k = h["ingredient"]
+            existing_supply_by_ing[ing_k] = existing_supply_by_ing.get(ing_k, 0) + 1
+        for sl in busy_slots:
+            ing_k = sl.get("ingredient")
+            if ing_k:
+                existing_supply_by_ing[ing_k] = existing_supply_by_ing.get(ing_k, 0) + 1
 
         def add_node(dur: int, oi: int, call: ToolCall, pres: Any, name_pfx: str) -> tuple[Any, Any]:
             s = model.NewIntVar(T0, horizon, f"s_{name_pfx}")
@@ -1107,6 +1132,7 @@ class OnlineMPCPolicy(ReferencePolicy):
                 model.Add(sum(src_vars) == pres)
 
                 s_col, e_col = add_node(DUR_SHORT, oi, ToolCall("collect", {"ingredient": ing}), b_fresh, f"col_{oi}_{ji}")
+                fresh_collects_by_ing.setdefault(ing, []).append((b_fresh, s_col))
 
                 if need_chop:
                     need_chop_vars = [b_fresh] + [b for hi, b in h_matches if unp_held[hi]["state"] == "RAW"]
@@ -1180,14 +1206,19 @@ class OnlineMPCPolicy(ReferencePolicy):
                         model.Add(hd_h == e_pl - T0).OnlyEnforceIf(b_hd)
                         hand_ivs.append((oi, model.NewOptionalIntervalVar(T0, hd_h, e_pl, b_hd, f"hh_{oi}_{ji}_{hi}"), True, b_hd))
 
+        unused_slots_by_ing: dict[str, list[tuple[Any, int]]] = {}
         for si, sl in enumerate(busy_slots):
             b_used = model.NewBoolVar(f"sl_used_{si}")
             model.Add(b_used == sum(slot_used_vars[si]))
             b_unused = model.NewBoolVar(f"sl_un_{si}")
             model.Add(b_unused + b_used == 1)
-            brn_dur = max(1, int(sl["burn_tick"]) - T0)
+            brn_tick = int(sl["burn_tick"])
+            brn_dur = max(1, brn_tick - T0)
             cook_ivs[sl["appliance"]].append(model.NewOptionalFixedSizeIntervalVar(T0, brn_dur, b_unused, f"slburn_{si}"))
+            if sl.get("ingredient"):
+                unused_slots_by_ing.setdefault(str(sl["ingredient"]), []).append((b_unused, brn_tick))
 
+        disc_held_by_ing: dict[str, list[tuple[Any, Any]]] = {}
         for hi, h in enumerate(unp_held):
             b_hused = model.NewBoolVar(f"h_used_{hi}")
             model.Add(b_hused == sum(held_used_vars[hi]))
@@ -1197,6 +1228,19 @@ class OnlineMPCPolicy(ReferencePolicy):
             hd_dc = model.NewIntVar(0, max(0, horizon - T0), f"hddc_{hi}")
             model.Add(hd_dc == e_dc - T0).OnlyEnforceIf(b_disc)
             hand_ivs.append((-1 - hi, model.NewOptionalIntervalVar(T0, hd_dc, e_dc, b_disc, f"hdc_{hi}"), True, b_disc))
+            disc_held_by_ing.setdefault(str(h["ingredient"]), []).append((b_disc, e_dc))
+
+        # Non-speculative capped-supply parity: if existing supply + fresh collects can exceed active demand,
+        # any fresh collect must wait until abandoned cooking slots burn or discarded held items are discarded.
+        if not static_ctx.get("allow_speculative_preparation"):
+            for ing_k, fresh_list in fresh_collects_by_ing.items():
+                if len(fresh_list) + existing_supply_by_ing.get(ing_k, 0) <= active_demand_by_ing.get(ing_k, 0):
+                    continue
+                for b_fr, s_col in fresh_list:
+                    for b_un, brn_tick in unused_slots_by_ing.get(ing_k, ()):
+                        model.Add(s_col >= brn_tick).OnlyEnforceIf([b_fr, b_un])
+                    for b_dc, e_dc in disc_held_by_ing.get(ing_k, ()):
+                        model.Add(s_col >= e_dc).OnlyEnforceIf([b_fr, b_dc])
 
         model.AddNoOverlap(chef_ivs)
         for app, ivs in cook_ivs.items():
@@ -1264,7 +1308,7 @@ class OnlineMPCPolicy(ReferencePolicy):
         if not active:
             self._plan = []
             self._last_active_ids = ()
-            return [ToolCall("wait", {"seconds": 10 if tick < 90 else 1})]
+            return _idle_wait_batch(dyn)
 
         active_ids = tuple(o["order_id"] for o in active)
         if active_ids != self._last_active_ids or not self._plan or self._plan[0][0] < tick:
@@ -1272,11 +1316,28 @@ class OnlineMPCPolicy(ReferencePolicy):
             self._plan = self._solve_horizon(static_ctx, dyn)
 
         if not self._plan:
+            if dyn.get("more_orders_pending"):
+                return _idle_wait_batch(dyn)
+            nxt_exp = min(int(o["deadline_tick"]) for o in active)
+            if nxt_exp > tick:
+                return [ToolCall("wait", {"seconds": min(10, nxt_exp - tick)})]
             return [ToolCall("wait", {"seconds": 1})]
 
         s_t, call = self._plan[0]
         if tick < s_t:
-            return [ToolCall("wait", {"seconds": min(MAX_WAIT_SECONDS, s_t - tick)})]
+            dt = min(MAX_WAIT_SECONDS, s_t - tick)
+            if dyn.get("more_orders_pending") and dt > 10:
+                dt = 10
+            return [ToolCall("wait", {"seconds": dt})]
+        if call.name == "collect":
+            ing_arg = str(call.arguments.get("ingredient", ""))
+            if not _capped_allows_from_obs(static_ctx, dyn, ing_arg, "collect"):
+                self._plan = self._solve_horizon(static_ctx, dyn)
+                if not self._plan:
+                    return _idle_wait_batch(dyn)
+                s_t, call = self._plan[0]
+                if tick < s_t:
+                    return [ToolCall("wait", {"seconds": min(10, s_t - tick)})]
         self._plan.pop(0)
         return [call]
 

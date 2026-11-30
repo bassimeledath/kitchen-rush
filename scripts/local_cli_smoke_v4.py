@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -272,31 +273,44 @@ class LocalCLITransport:
         return found
 
     def _run_subprocess(self, cmd: list[str], stdin_text: str, timeout: int, cwd: Path) -> subprocess.CompletedProcess[str]:
-        if self._runner_fn is not None:
-            return self._runner_fn(cmd, stdin_text, timeout, cwd)
-        import time
-
         env = dict(os.environ)
         env.pop("OPENROUTER_API_KEY", None)
         last_proc: subprocess.CompletedProcess[str] | None = None
         for attempt in range(3):
-            proc = subprocess.run(
-                cmd,
-                input=stdin_text,
-                text=True,
-                capture_output=True,
-                timeout=timeout,
-                cwd=str(cwd),
-                env=env,
-                check=False,
-            )
+            if self._runner_fn is not None:
+                proc = self._runner_fn(cmd, stdin_text, timeout, cwd)
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    input=stdin_text,
+                    text=True,
+                    capture_output=True,
+                    timeout=timeout,
+                    cwd=str(cwd),
+                    env=env,
+                    check=False,
+                )
             last_proc = proc
             if proc.returncode == 0:
                 return proc
             combined_low = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
-            if any(tok in combined_low for tok in ("usage limit", "quota", "upgrade to pro", "login")):
+            if any(
+                tok in combined_low
+                for tok in (
+                    "usage limit",
+                    "quota",
+                    "upgrade to pro",
+                    "login",
+                    "unknown option",
+                    "unrecognized",
+                    "invalid option",
+                    "unauthorized",
+                    "authentication",
+                    "permission denied",
+                )
+            ):
                 return proc
-            if attempt < 2:
+            if attempt < 2 and self._runner_fn is None:
                 time.sleep(1.5 * (attempt + 1))
         assert last_proc is not None
         return last_proc
