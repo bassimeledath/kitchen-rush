@@ -722,7 +722,7 @@ def solve_sliding_wave_cpsat(
     obs = obstacles or {"chef": [], "cook": {a: [] for a in APPLIANCES}, "hand": [], "plate": []}
     min_arr = min(o.arrival_tick for o in orders)
     max_arr = max(o.arrival_tick for o in orders)
-    hor = int(horizon) if horizon is not None else (max_arr + 260)
+    hor = int(horizon) if horizon is not None else (max_arr + 340)
 
     nodes: list[_Node] = []
     item_n: dict[tuple[int, int], dict[str, int]] = {}

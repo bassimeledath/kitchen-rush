@@ -25,6 +25,8 @@ from .schema import (
     DUR_LONG,
     DUR_SHORT,
     MAX_ACTIONS,
+    NKPR_MAX_WAVE_SIZE,
+    NKPR_PEAK_CAP,
     PAD_GAP_MED_L_FRAC,
     PAD_GAP_MIN_TICKS,
     PROTOCOL,
@@ -84,27 +86,27 @@ def compute_two_wave_peaks(
     menu: dict[str, Recipe],
     rules: dict[str, IngredientRule],
 ) -> dict[str, int]:
-    """Max per-appliance earliest-feasible peak over any 2 consecutive balanced waves.
+    """Fixed-size sliding-window mean per-appliance peak, capped at NKPR_PEAK_CAP.
 
-    For N <= 2 * NKPR_MAX_WAVE_SIZE (L1..L7), this equals `compute_abundant_peaks(orders)`.
-    For unbounded large N (L10, L20), bounding peak estimation to 2 consecutive waves keeps
-    physical appliance slot counts realistic while letting cooked/slot scarcity grow with N.
+    Uses fixed-size windows w = min(n, 2 * NKPR_MAX_WAVE_SIZE) stepping by 1 for n > w,
+    averaged across windows and capped at NKPR_PEAK_CAP (5) so neither odd-N waves nor
+    larger wave counts inflate baseline slots against increasing R(L).
     """
-    sizes = nkpr_wave_sizes(len(orders))
-    if len(sizes) <= 2:
-        return compute_abundant_peaks(orders, menu, rules)
-    waves: list[tuple[Order, ...]] = []
-    idx = 0
-    for sz in sizes:
-        waves.append(orders[idx : idx + sz])
-        idx += sz
-    peaks: dict[str, int] = {}
-    for i in range(len(waves) - 1):
-        wp = compute_abundant_peaks(waves[i] + waves[i + 1], menu, rules)
+    n = len(orders)
+    w = min(n, 2 * NKPR_MAX_WAVE_SIZE)
+    if n <= w:
+        raw = compute_abundant_peaks(orders, menu, rules)
+        return {app: min(NKPR_PEAK_CAP, val) for app, val in raw.items()}
+    acc: dict[str, int] = {}
+    n_win = n - w + 1
+    for i in range(n_win):
+        wp = compute_abundant_peaks(orders[i : i + w], menu, rules)
         for app, val in wp.items():
-            if val > peaks.get(app, 0):
-                peaks[app] = val
-    return peaks
+            acc[app] = acc.get(app, 0) + val
+    return {
+        app: min(NKPR_PEAK_CAP, max(1, int(round(tot / n_win))))
+        for app, tot in acc.items()
+    }
 
 
 def allocate_capacities(

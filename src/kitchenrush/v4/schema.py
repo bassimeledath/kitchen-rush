@@ -58,19 +58,22 @@ NKPR_ARRIVAL_MIN_TICKS = 12
 NKPR_ARRIVAL_MAX_TICKS = 48
 NKPR_SLACK_FLOW_CAP_TICKS = 60
 NKPR_CAP_MAX = 3
+NKPR_PEAK_CAP = 5
 NKPR_MAX_WAVE_SIZE = 4
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 1
-NKPR_PAD_MAX_TICKS = 90
+NKPR_PAD_MAX_TICKS = 93
 NKPR_PAD_MIN_TICKS = 0
 NKPR_LEAD_MAX_TICKS = 6
-NKPR_WAVE_OVERLAP_MAX_TICKS = 36
+NKPR_WAVE_OVERLAP_MAX_TICKS = 52
+NKPR_WAVE_OVERLAP_CAP_TICKS = 22
 NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
-NKPR_R_ASYMPTOTE = 0.83
-NKPR_LEVEL_HALF_LIFE = 0.8
+NKPR_R_ASYMPTOTE = 0.85
+NKPR_LEVEL_HALF_LIFE = 1.0
+NKPR_R_HALF_LIFE = 0.7
 
 _NAMED_LEVEL_LABELS: dict[int, str] = {
     1: "Serial Warmup",
@@ -107,18 +110,14 @@ def max_actions_for_n(n_orders: int) -> int:
 
 
 def nkpr_wave_sizes(n_orders: int, *, max_wave_size: int = NKPR_MAX_WAVE_SIZE) -> tuple[int, ...]:
-    """Deterministic balanced wave partition of N orders (pure function of workload N).
-
-    For N = 2, 4, 6, 8, 10, 12, 14 (L1..L7) this produces 2 balanced waves of size N/2
-    (so required concurrency scales 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7). For larger N (L10, L20)
-    it partitions into balanced waves capped at max_wave_size (physical single-chef ceiling).
-    """
+    """Deterministic balanced wave partition of N orders (pure function of workload N)."""
     import math
 
     n = int(n_orders)
+    m = int(max_wave_size)
     if n < 2:
         return (n,)
-    n_waves = max(2, math.ceil(n / int(max_wave_size)))
+    n_waves = max(2, math.ceil(n / m))
     base, rem = divmod(n, n_waves)
     return tuple(base + (1 if w < rem else 0) for w in range(n_waves))
 
@@ -154,19 +153,19 @@ def burn_window_for_p(P: float) -> int:
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a smooth decay of P in [0, 1] (30s at P=0; 14s -> 4s -> 1s -> 0s)."""
+    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a smooth decay of P in [0, 1] (30s at P=0; 22s -> 8s -> 3s -> 1s -> 0s)."""
     p = float(P)
     if p <= 1e-9:
         return 30
-    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * ((1.0 - p) ** 4.0))) - 1)
+    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * ((1.0 - p) ** 3.3))) - 1)
 
 
 def wave_overlap_for_p(P: float) -> int:
-    """Inter-wave arrival overlap (seconds before prior wave finishes) as a smooth function of P (0s -> 36s)."""
+    """Inter-wave arrival overlap (seconds before prior wave finishes) as a smooth function of P, capped at 22s to avoid CP-SAT makespan bloat."""
     p = float(P)
     if p <= 1e-9:
         return 0
-    return max(0, int(round(NKPR_WAVE_OVERLAP_MAX_TICKS * (p ** 1.15))))
+    return min(NKPR_WAVE_OVERLAP_CAP_TICKS, max(0, int(round(NKPR_WAVE_OVERLAP_MAX_TICKS * (p ** 2.85)))))
 
 
 def arrival_lead_for_p(P: float) -> int:
@@ -192,16 +191,17 @@ def nkpr_for_level(level: str | int) -> dict[str, Any]:
 
     - N(L) = 2 * L  (unbounded workload: L1=2, L2=4, ..., L10=20, L20=40, L50=100, ...)
     - K(L) = min(4, L)  (recipe complexity: 1->2->3->4, saturating at physical 4-hand cap)
-    - P(L) = (L - 1) / (L + 0.8)  (hyperbolic time pressure keeping headroom across L5->L10->L20->L50)
-    - R(L) = 0.83 * P(L)  (hyperbolic appliance scarcity tightening slots smoothly)
+    - P(L) = (L - 1) / (L + 1.0)  (hyperbolic time pressure keeping headroom across L1..L50+)
+    - R(L) = 0.85 * (L - 1) / (L + 0.7)  (hyperbolic appliance scarcity tightening slots smoothly)
     """
     lv = parse_level_number(level)
     p_val = 0.0 if lv <= 1 else (lv - 1.0) / (lv + NKPR_LEVEL_HALF_LIFE)
+    r_val = 0.0 if lv <= 1 else NKPR_R_ASYMPTOTE * (lv - 1.0) / (lv + NKPR_R_HALF_LIFE)
     return {
         "N": 2 * lv,
         "K": min(4, lv),
         "P": round(p_val, 6),
-        "R": round(NKPR_R_ASYMPTOTE * p_val, 6),
+        "R": round(r_val, 6),
         "label": _NAMED_LEVEL_LABELS.get(lv, f"Unbounded Tier {lv}"),
     }
 

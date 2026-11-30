@@ -487,7 +487,7 @@ def generate_nkpr_kitchen(
                     rules,
                     caps,
                     obs,
-                    time_limit_s=2.0,
+                    time_limit_s=4.0,
                     solver_seed=42 + wi,
                 )
                 if not res_w.get("ok"):
@@ -497,7 +497,7 @@ def generate_nkpr_kitchen(
                         rules,
                         caps,
                         obs,
-                        time_limit_s=6.0,
+                        time_limit_s=8.0,
                         solver_seed=42 + wi,
                     )
                 if not res_w.get("ok"):
@@ -520,7 +520,7 @@ def generate_nkpr_kitchen(
                 if wi < len(waves) - 2:
                     wb_ms = max(int(po["sv"]) for po in res_w["per_order"][len(w_a) :])
                     t_cur = t_next
-                    t_next = max(t_cur + 15, wb_ms - overlap_s)
+                    t_next = max(t_cur + 20, wb_ms - overlap_s)
 
             if wave_failed:
                 continue
