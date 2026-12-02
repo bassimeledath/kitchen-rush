@@ -37,3 +37,7 @@ runs/
 # Locally exported replays (the bundled demo replays are already tracked; new exports are yours)
 ui/replays/*.json
 calibration/**/spend.jsonl
+
+# Private held-out benchmark seed banks & certified instance stores (PR #4 H5)
+data/v3/private_*.json
+data/v4/private_*
