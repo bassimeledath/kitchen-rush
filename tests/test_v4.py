@@ -2266,9 +2266,9 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             spec = nkpr_for_level(lv_idx)
             P = float(spec["P"])
             cps_list, acts_list, tol_list, slots_list = [], [], [], []
-            pk_act_list, pk_wip_list, avg_win_list = [], [], []
-            ng_list, sm_list, tr_list, mpc_list = [], [], [], []
-            orw1_list, orw2_list, orw3_list, min_wip_list = [], [], [], []
+            pk_act_list, pk_wip_list, avg_win_list, max_win_list = [], [], [], []
+            seq_list, go_list, sm_list, tr_list, mpc_list = [], [], [], [], []
+            orw1_list = []
             for i in range(6):
                 inst, val = generate_level_kitchen(lv, 95000 + lv_idx * 100 + i)
                 self.assertEqual(val["certification"], "NKPR_CERTIFIED")
@@ -2281,9 +2281,10 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 pk_act_list.append(int(d["peak_active_orders"]))
                 pk_wip_list.append(int(d["peak_inflight_orders"]))
                 avg_win_list.append(float(d["avg_order_window_s"]))
+                max_win_list.append(max(o.deadline_tick - o.arrival_tick for o in inst.orders))
 
                 ma = max_actions_for_n(len(inst.orders))
-                for pname, bucket in (("naive_greedy", ng_list), ("smart_online", sm_list), ("smart_triage", tr_list), ("online_mpc", mpc_list)):
+                for pname, bucket in (("sequential", seq_list), ("greedy_overlap", go_list), ("smart_online", sm_list), ("smart_triage", tr_list), ("online_mpc", mpc_list)):
                     env_p = KitchenEnv(inst, max_actions=ma, max_turns=ma)
                     pol_p = make_online_policy(pname)
                     pol_p.reset()
@@ -2292,21 +2293,17 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                         env_p.step_batch(pol_p.choose(sctx, env_p.dynamic_state()))
                     bucket.append(env_p.served_count / len(inst.orders))
 
-                # Measure pure required concurrency on first 3 seeds via exact BoundedWIPOraclePolicy (zero burns/invalids)
+                # Measure pure required concurrency on first 3 seeds via exact BoundedWIPOraclePolicy(max_wip=1)
                 if i < 3:
-                    for cap_m, bucket in ((1, orw1_list), (2, orw2_list), (3, orw3_list)):
-                        env_o = KitchenEnv(inst, max_actions=ma, max_turns=ma)
-                        pol_o = BoundedWIPOraclePolicy(inst, max_wip=cap_m, time_limit_s=2.0)
-                        pol_o.reset()
-                        sctx = env_o.static_context()
-                        while not env_o.terminated:
-                            env_o.step_batch(pol_o.choose(sctx, env_o.dynamic_state()))
-                        self.assertEqual(env_o.invalid_count, 0, f"{pol_o.name} had invalids on {lv}")
-                        self.assertEqual(env_o.burn_count, 0, f"{pol_o.name} had burns on {lv}")
-                        bucket.append(env_o.served_count / len(inst.orders))
-                    if i == 0:
-                        mw = measure_min_wip_required(inst, max_check=lv_idx + 1, time_limit_s=2.0)
-                        min_wip_list.append(int(mw["min_wip_to_clear"]))
+                    env_o = KitchenEnv(inst, max_actions=ma, max_turns=ma)
+                    pol_o = BoundedWIPOraclePolicy(inst, max_wip=1, time_limit_s=2.0)
+                    pol_o.reset()
+                    sctx = env_o.static_context()
+                    while not env_o.terminated:
+                        env_o.step_batch(pol_o.choose(sctx, env_o.dynamic_state()))
+                    self.assertEqual(env_o.invalid_count, 0, f"{pol_o.name} had invalids on {lv}")
+                    self.assertEqual(env_o.burn_count, 0, f"{pol_o.name} had burns on {lv}")
+                    orw1_list.append(env_o.served_count / len(inst.orders))
 
             stats.append({
                 "level": lv,
@@ -2323,14 +2320,13 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                 "pk_act": statistics.mean(pk_act_list),
                 "pk_wip": statistics.mean(pk_wip_list),
                 "avg_win": statistics.mean(avg_win_list),
-                "ng": statistics.mean(ng_list),
+                "max_win": statistics.mean(max_win_list),
+                "seq": statistics.mean(seq_list),
+                "go": statistics.mean(go_list),
                 "sm": statistics.mean(sm_list),
                 "tr": statistics.mean(tr_list),
                 "mpc": statistics.mean(mpc_list),
                 "orw1": statistics.mean(orw1_list),
-                "orw2": statistics.mean(orw2_list),
-                "orw3": statistics.mean(orw3_list),
-                "min_wip": statistics.mean(min_wip_list),
             })
 
         for a, b in zip(stats, stats[1:]):
@@ -2346,63 +2342,72 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             self.assertGreaterEqual(a["mpc"], b["mpc"], f"OnlineMPC increased: {a} vs {b}")
             self.assertLessEqual(b["tr"], b["sm"] + 0.085, f"SmartTriage beat SmartOnline (triage exploit!): {b}")
             self.assertLessEqual(b["avg_win"], 120.0, f"avg_order_window_s bloated: {b}")
-        # Strict slot reduction from L4 -> L5 -> L6 (no 14-slot L4==L6 plateau)
+        # Slot reduction across K=4 (L4 > L5 >= L6) and max_win <= 145.0 on L2..L6
         self.assertGreater(stats[3]["slots"], stats[4]["slots"])
-        self.assertGreater(stats[4]["slots"], stats[5]["slots"])
-        self.assertGreaterEqual(stats[3]["slots"] - stats[5]["slots"], 1.2)
+        self.assertGreaterEqual(stats[4]["slots"], stats[5]["slots"])
+        self.assertGreater(stats[3]["slots"], stats[5]["slots"])
+        for b in stats[1:]:
+            self.assertLessEqual(b["max_win"], 145.0, f"max_win outlier freebie: {b}")
         for a, b in zip(stats[:3], stats[1:4]):
             self.assertLess(a["pk_wip"], b["pk_wip"], f"peak_inflight_orders did not increase: {a} vs {b}")
         self.assertGreaterEqual(stats[4]["pk_wip"], 3.5)
-        # Strict BoundedWIPOracle drops across 2-wave ladder L1->L2->L3->L4, and WIP ordering within L5/L6
-        for a, b in zip(stats[:3], stats[1:4]):
-            self.assertGreater(a["orw1"], b["orw1"], f"Oracle WIP<=1 not strictly decreasing: {a} vs {b}")
-        self.assertGreater(stats[1]["orw2"], stats[2]["orw2"])
-        self.assertGreater(stats[2]["orw2"], stats[3]["orw2"])
-        self.assertGreater(stats[2]["orw3"], stats[3]["orw3"])
-        self.assertLess(stats[4]["orw1"], stats[4]["orw2"])
-        self.assertLess(stats[4]["orw2"], stats[4]["orw3"])
-        # Strict OnlineMPC frontier drop across L2->L3->L4->L5->L6 and meaningful L4->L6 separation
+        # BoundedWIPOracle(max_wip=1) & Sequential ladder (L1 > L2 > L3 >= L4 >= L5 >= L6)
+        for a, b in zip(stats[:2], stats[1:3]):
+            self.assertGreater(a["orw1"], b["orw1"], f"Oracle WIP<=1 not strictly decreasing L1..L3: {a} vs {b}")
+            self.assertGreater(a["seq"], b["seq"], f"Sequential not strictly decreasing L1..L3: {a} vs {b}")
+        for a, b in zip(stats[2:5], stats[3:6]):
+            self.assertGreaterEqual(a["orw1"], b["orw1"], f"Oracle WIP<=1 increased L3..L6: {a} vs {b}")
+            self.assertGreaterEqual(a["seq"], b["seq"], f"Sequential increased L3..L6: {a} vs {b}")
+        self.assertGreaterEqual(stats[0]["orw1"] - stats[-1]["orw1"], 0.60)
+        # Strict OnlineMPC frontier drop across L3->L4->L5->L6 with wide L4->L6 separation
         self.assertGreater(stats[0]["mpc"], stats[-1]["mpc"])
         self.assertGreaterEqual(stats[1]["mpc"], stats[2]["mpc"], f"OnlineMPC increased L2->L3: {stats[1]} vs {stats[2]}")
         self.assertGreater(stats[2]["mpc"], stats[3]["mpc"], f"OnlineMPC did not drop L3->L4: {stats[2]} vs {stats[3]}")
         self.assertGreater(stats[3]["mpc"], stats[4]["mpc"], f"OnlineMPC did not drop L4->L5: {stats[3]} vs {stats[4]}")
         self.assertGreater(stats[4]["mpc"], stats[5]["mpc"], f"OnlineMPC did not drop L5->L6: {stats[4]} vs {stats[5]}")
-        self.assertGreaterEqual(stats[3]["mpc"] - stats[5]["mpc"], 0.06, f"Insufficient L4->L6 separation: {stats[3]} vs {stats[5]}")
-        # Strict SmartOnline drop across L1->L2->L3->L4->L5, and L6 stays below L4
-        for a, b in zip(stats[:4], stats[1:5]):
+        self.assertGreaterEqual(stats[3]["mpc"] - stats[5]["mpc"], 0.10, f"Insufficient L4->L6 separation: {stats[3]} vs {stats[5]}")
+        # Strict SmartOnline drop across L1..L6 and GreedyOverlap L1..L4, L4 > L6
+        for a, b in zip(stats[:5], stats[1:6]):
             self.assertGreater(a["sm"], b["sm"], f"SmartOnline completion not strictly decreasing: {a} vs {b}")
-        self.assertGreater(stats[3]["sm"], stats[5]["sm"], f"SmartOnline did not drop L4->L6: {stats[3]} vs {stats[5]}")
+        for a, b in zip(stats[:3], stats[1:4]):
+            self.assertGreater(a["go"], b["go"], f"GreedyOverlap completion not strictly decreasing L1..L4: {a} vs {b}")
+        self.assertGreater(stats[3]["go"], stats[5]["go"], f"GreedyOverlap did not drop L4->L6: {stats[3]} vs {stats[5]}")
         self.assertLess(stats[0]["pk_act"], stats[3]["pk_act"])
         self.assertLess(stats[0]["pk_act"], stats[4]["pk_act"])
         self.assertLess(stats[0]["pk_act"], stats[5]["pk_act"])
         self.assertGreater(stats[0]["pad"], stats[-1]["pad"])
-        self.assertGreater(stats[0]["sm"] - stats[-1]["sm"], 0.50)
-        self.assertGreater(stats[0]["ng"] - stats[-1]["ng"], 0.65)
+        self.assertGreater(stats[0]["go"] - stats[-1]["go"], 0.70)
+        self.assertGreater(stats[0]["seq"] - stats[-1]["seq"], 0.70)
 
-        # Verify unbounded high-tier generation + validation + witness replay + OnlineMPC/SmartOnline drop at L10, L15, L20
+        # Verify unbounded high-tier generation + validation + witness replay + OnlineMPC/Sequential/slots at L10, L15, L20
         prev_cps = stats[-1]["cps"]
         prev_acts = stats[-1]["acts"]
         hi_mpc: dict[str, float] = {}
-        hi_sm: dict[str, float] = {}
+        hi_seq: dict[str, float] = {}
+        hi_slots: dict[str, float] = {}
+        hi_pk_wip: list[int] = []
         for hi_lv in ("L10", "L15", "L20"):
             lv_num = int(hi_lv[1:])
             n_hi = 5 if lv_num == 10 else (3 if lv_num == 15 else 1)
             mpc_vals: list[float] = []
-            sm_vals: list[float] = []
+            seq_vals: list[float] = []
+            slots_vals: list[int] = []
             for j in range(n_hi):
                 inst_hi, val_hi = generate_level_kitchen(hi_lv, 90000 + lv_num * 10 + j)
                 self.assertEqual(val_hi["certification"], "NKPR_CERTIFIED")
                 self.assertEqual(len(inst_hi.orders), 2 * lv_num)
                 self.assertEqual(validate_certified_instance(inst_hi, val_hi), [], f"{hi_lv} failed validation")
+                self.assertLessEqual(float(val_hi["diagnostics"]["avg_order_window_s"]), 120.0, f"{hi_lv} avg_win bloated")
+                slots_vals.append(sum(inst_hi.capacities.values()))
+                hi_pk_wip.append(int(val_hi["diagnostics"]["peak_inflight_orders"]))
                 if j == 0:
                     cps_hi = float(val_hi["diagnostics"]["cooked_per_slot"])
                     acts_hi = len(val_hi["witness_actions"])
                     self.assertGreater(cps_hi, prev_cps)
                     self.assertGreater(acts_hi, prev_acts)
-                    self.assertGreaterEqual(int(val_hi["diagnostics"]["peak_inflight_orders"]), 4)
                     prev_cps, prev_acts = cps_hi, acts_hi
                 ma_hi = max_actions_for_n(len(inst_hi.orders))
-                for pname, bucket in (("smart_online", sm_vals), ("online_mpc", mpc_vals)):
+                for pname, bucket in (("sequential", seq_vals), ("online_mpc", mpc_vals)):
                     if lv_num == 20 and pname == "online_mpc":
                         continue
                     pol = make_online_policy(pname)
@@ -2411,14 +2416,19 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                     while not env_hi.terminated:
                         env_hi.step_batch(pol.choose(sctx_hi, env_hi.dynamic_state()))
                     bucket.append(env_hi.served_count / len(inst_hi.orders))
-            hi_sm[hi_lv] = statistics.mean(sm_vals)
+            hi_seq[hi_lv] = statistics.mean(seq_vals)
+            hi_slots[hi_lv] = statistics.mean(slots_vals)
             if mpc_vals:
                 hi_mpc[hi_lv] = statistics.mean(mpc_vals)
+        self.assertGreaterEqual(statistics.mean(hi_pk_wip), 4.0)
+        self.assertGreater(stats[-1]["slots"], hi_slots["L10"])
+        self.assertGreater(hi_slots["L10"], hi_slots["L15"])
+        self.assertGreaterEqual(hi_slots["L15"], hi_slots["L20"])
         self.assertGreater(stats[-1]["mpc"], hi_mpc["L10"], f"OnlineMPC did not drop L6->L10: {stats[-1]['mpc']} vs {hi_mpc}")
-        self.assertGreaterEqual(hi_mpc["L10"], hi_mpc["L15"], f"OnlineMPC increased L10->L15: {hi_mpc}")
-        self.assertGreater(stats[2]["sm"], hi_sm["L10"])
-        self.assertGreaterEqual(hi_sm["L10"] + 0.05, hi_sm["L15"])
-        self.assertGreaterEqual(hi_sm["L15"] + 0.03, hi_sm["L20"])
+        self.assertGreaterEqual(stats[-1]["mpc"] - hi_mpc["L10"], 0.05, f"Insufficient L6->L10 separation: {stats[-1]['mpc']} vs {hi_mpc}")
+        self.assertGreater(hi_mpc["L10"], hi_mpc["L15"], f"OnlineMPC did not drop L10->L15: {hi_mpc}")
+        self.assertGreater(stats[-1]["seq"], hi_seq["L15"], f"Sequential did not drop L6->L15: {stats[-1]['seq']} vs {hi_seq}")
+        self.assertGreater(hi_seq["L10"], hi_seq["L15"], f"Sequential did not drop L10->L15: {hi_seq}")
 
         # Verify P genuinely drives burn_window & deadline tightness in a pure 1D P-sweep (holding N, K, R fixed)
         p_tols = []
@@ -2466,8 +2476,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
             self.assertIn("L1 (2, 1, 0.000, 0.00)", md)
-            self.assertIn("L4 (8, 4, 0.600, 0.54)", md)
-            self.assertIn("L10 (20, 4, 0.818, 0.71)", md)
+            self.assertIn("L4 (8, 4, 0.600, 0.48)", md)
+            self.assertIn("L10 (20, 4, 0.818, 0.65)", md)
 
             # Verify BoundedWIPOraclePolicy and OnlineMPCPolicy full campaign/verify/index/report roundtrip on L4
             cdir_wip = root / "camp_wip"

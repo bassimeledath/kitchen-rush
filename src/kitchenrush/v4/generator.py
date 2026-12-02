@@ -56,7 +56,7 @@ from .schema import (
     nkpr_for_level,
     nkpr_wave_sizes,
     parse_level_number,
-    wave_overlap_for_p,
+    wave_cadence_for_p,
 )
 
 
@@ -377,7 +377,7 @@ def generate_nkpr_kitchen(
     burn_window = burn_window_for_p(P_f)
     pad_s = deadline_pad_for_p(P_f)
     lead_s = arrival_lead_for_p(P_f)
-    overlap_s = wave_overlap_for_p(P_f)
+    dt_target = wave_cadence_for_p(P_f)
     cook_min, cook_max = NKPR_COOK_MIN_TICKS, NKPR_COOK_MAX_TICKS
     act_cap = max_actions_for_n(N)
     wave_sizes = nkpr_wave_sizes(N)
@@ -460,6 +460,7 @@ def generate_nkpr_kitchen(
                 caps,
                 time_limit_s=1.5,
                 solver_seed=42,
+                max_sojourn=None,
             )
             if not r0.get("ok"):
                 rejections.append({
@@ -471,33 +472,47 @@ def generate_nkpr_kitchen(
 
             obs: dict[str, Any] = {"chef": [], "cook": {a: [] for a in APPLIANCES}, "hand": [], "plate": []}
             committed: list[dict[str, Any]] = []
-            t_cur = 0
-            t_next = max(t_cur + 20, int(r0["makespan"]) - overlap_s)
-            wave_arrivals = [0]
+            t1 = max(20, int(round(dt_target * min(1.35, 1.00 + 0.35 * (len(waves[0]) - 2)))))
+            wave_arrivals = [0, t1]
             wave_failed = False
 
             for wi in range(len(waves) - 1):
-                wave_arrivals.append(t_next)
-                w_a = [Order(o.order_id, o.recipe_id, t_cur, 100_000) for o in waves[wi]]
-                w_b = [Order(o.order_id, o.recipe_id, t_next, 100_000) for o in waves[wi + 1]]
+                t_cur = wave_arrivals[wi]
+                t_next = wave_arrivals[wi + 1]
+                dt_proj = max(18, t_next - t_cur)
+                win_orders: list[Order] = [
+                    Order(o.order_id, o.recipe_id, t_cur, 100_000) for o in waves[wi]
+                ] + [
+                    Order(o.order_id, o.recipe_id, t_next, 100_000) for o in waves[wi + 1]
+                ]
+                wj = wi + 2
+                while wj < len(waves) and len(win_orders) + len(waves[wj]) <= 8:
+                    t_proj = t_next + (wj - (wi + 1)) * dt_proj
+                    win_orders.extend(
+                        Order(o.order_id, o.recipe_id, t_proj, 100_000) for o in waves[wj]
+                    )
+                    wj += 1
+
                 res_w = solve_sliding_wave_cpsat(
-                    w_a + w_b,
+                    win_orders,
                     menu,
                     rules,
                     caps,
                     obs,
                     time_limit_s=4.0,
                     solver_seed=42 + wi,
+                    max_sojourn=None,
                 )
                 if not res_w.get("ok"):
                     res_w = solve_sliding_wave_cpsat(
-                        w_a + w_b,
+                        win_orders,
                         menu,
                         rules,
                         caps,
                         obs,
                         time_limit_s=8.0,
                         solver_seed=1042 + wi,
+                        max_sojourn=None,
                     )
                 if not res_w.get("ok"):
                     rejections.append({
@@ -508,7 +523,9 @@ def generate_nkpr_kitchen(
                     wave_failed = True
                     break
                 wave_statuses.append(str(res_w["status"]))
-                commit_n = len(w_a) if wi < len(waves) - 2 else len(w_a) + len(w_b)
+                n_wa = len(waves[wi])
+                n_wb = len(waves[wi + 1])
+                commit_n = n_wa if wi < len(waves) - 2 else n_wa + n_wb
                 for po in res_w["per_order"][:commit_n]:
                     committed.append(po)
                     obs["chef"].extend(po["chef"])
@@ -517,9 +534,11 @@ def generate_nkpr_kitchen(
                     obs["hand"].extend(po["hand"])
                     obs["plate"].extend(po["plate"])
                 if wi < len(waves) - 2:
-                    wb_ms = max(int(po["sv"]) for po in res_w["per_order"][len(w_a) :])
-                    t_cur = t_next
-                    t_next = max(t_cur + 20, wb_ms - overlap_s)
+                    wb_pos = res_w["per_order"][n_wa : n_wa + n_wb]
+                    mean_sojourn_b = sum(int(po["sv"]) - t_next for po in wb_pos) / len(wb_pos)
+                    excess = max(0.0, mean_sojourn_b - 90.0)
+                    step_b = max(18, int(round(dt_target + 0.65 * excess)))
+                    wave_arrivals.append(t_next + step_b)
 
             if wave_failed:
                 continue
@@ -595,7 +614,7 @@ def generate_nkpr_kitchen(
                 Order(
                     order_id=o.order_id,
                     recipe_id=o.recipe_id,
-                    arrival_tick=o.arrival_tick,
+                    arrival_tick=0 if o.arrival_tick == 0 else max(o.arrival_tick, int(first_touch[o.order_id]) - lead_s),
                     deadline_tick=int(serve_ticks[o.order_id]) + pad_s,
                 )
                 for o in paced_orders_list
@@ -652,7 +671,7 @@ def generate_nkpr_kitchen(
                 "max_wave_size": NKPR_MAX_WAVE_SIZE,
                 "wave_sizes": list(wave_sizes),
                 "wave_arrival_ticks": list(wave_arrivals),
-                "wave_overlap_s": overlap_s,
+                "wave_cadence_s": round(dt_target, 2),
                 "max_actions": act_cap,
                 "arrival_profile": "v4_nkpr_2wave_overlap_cpsat",
                 "allow_speculative_preparation": allow_speculative_preparation,

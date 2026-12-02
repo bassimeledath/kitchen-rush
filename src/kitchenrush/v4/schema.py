@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -58,24 +59,24 @@ NKPR_ARRIVAL_MIN_TICKS = 12
 NKPR_ARRIVAL_MAX_TICKS = 48
 NKPR_SLACK_FLOW_CAP_TICKS = 60
 NKPR_CAP_MAX = 3
-NKPR_PEAK_CAP = 5
+NKPR_PEAK_CAP = 6
 NKPR_MAX_WAVE_SIZE = 4
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 1
-NKPR_PAD_MAX_TICKS = 30
+NKPR_PAD_MAX_TICKS = 32
 NKPR_PAD_MIN_TICKS = 0
-NKPR_PAD_CUTOFF_P = 0.73
-NKPR_PAD_EXPONENT = 1.35
-NKPR_LEAD_MAX_TICKS = 6
+NKPR_PAD_CUTOFF_P = 0.74
+NKPR_PAD_EXPONENT = 0.90
+NKPR_LEAD_MAX_TICKS = 12
 NKPR_WAVE_OVERLAP_SCALE_TICKS = 36
 NKPR_WAVE_OVERLAP_CAP_TICKS = 22
 NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
-NKPR_R_ASYMPTOTE = 0.85
+NKPR_R_ASYMPTOTE = 0.80
 NKPR_LEVEL_HALF_LIFE = 1.0
-NKPR_R_HALF_LIFE = 0.7
+NKPR_R_HALF_LIFE = 1.0
 
 _NAMED_LEVEL_LABELS: dict[int, str] = {
     1: "Serial Warmup",
@@ -112,22 +113,23 @@ def max_actions_for_n(n_orders: int) -> int:
 
 
 def nkpr_wave_sizes(n_orders: int, *, max_wave_size: int = NKPR_MAX_WAVE_SIZE) -> tuple[int, ...]:
-    """Deterministic wave partition of N orders without odd-level sawtooth shrinkage.
+    """Deterministic zero-freebie wave partition of N orders.
 
-    For N <= 2 * max_wave_size (L1..L4): 2 balanced waves ((1,1), (2,2), (3,3), (4,4))
-    driving strict min_wip scaling 1 -> 2 -> 3 -> 4.
-    For N > 2 * max_wave_size (L5+): full max_wave_size waves plus any remainder ((4,4,2),
-    (4,4,4), ...) so odd levels never shrink earlier waves to size 3.
+    For N <= 6 (L1..L3): 2 balanced waves ((1,1), (2,2), (3,3)) driving strict min_wip 1 -> 2 -> 3.
+    For N > 6 (L4+): initial max_wave_size (4) wave followed by uniform 2-order overlapping bursts
+    ((4,2,2), (4,2,2,2), ...) so every even N divides cleanly with zero remainder freebie.
     """
     n = int(n_orders)
     m = int(max_wave_size)
     if n < 2:
         return (n,)
-    if n <= 2 * m:
+    if n <= 6:
         a = n // 2
         return (n - a, a)
-    full, rem = divmod(n, m)
-    return (m,) * full + ((rem,) if rem else ())
+    head = min(m, n)
+    rem_n = n - head
+    pairs, tail = divmod(rem_n, 2)
+    return (head,) + (2,) * pairs + ((tail,) if tail else ())
 
 
 def n_initial_visible_for_n(n_orders: int) -> int:
@@ -161,7 +163,7 @@ def burn_window_for_p(P: float) -> int:
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a continuous decay of P in [0, 1] (30s -> 13s -> 6s -> 3s -> 1s -> 0s)."""
+    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a continuous decay of P in [0, 1] (32s -> 18s -> 10s -> 6s -> 3s -> 1s -> 0s)."""
     p = float(P)
     rem = max(0.0, 1.0 - p / NKPR_PAD_CUTOFF_P)
     return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * (rem ** NKPR_PAD_EXPONENT))))
@@ -175,10 +177,17 @@ def wave_overlap_for_p(P: float) -> int:
     return min(NKPR_WAVE_OVERLAP_CAP_TICKS, max(0, int(round(NKPR_WAVE_OVERLAP_SCALE_TICKS * (p ** 2.0)))))
 
 
-def arrival_lead_for_p(P: float) -> int:
-    """Lead time (seconds before witness first_touch) for anchored hidden-order arrivals (6s -> 0s)."""
+def wave_cadence_for_p(P: float) -> float:
+    """Target inter-burst arrival cadence (ticks) as a smooth strictly decreasing function of P."""
     p = float(P)
-    return max(0, int(round(NKPR_LEAD_MAX_TICKS * (1.0 - p))))
+    return 18.0 + 68.0 * (max(0.0, 1.0 - p) ** 1.40)
+
+
+def arrival_lead_for_p(P: float) -> int:
+    """Lead time (seconds before witness first_touch) for anchored hidden-order arrivals (12s -> 0s)."""
+    p = float(P)
+    rem = max(0.0, 1.0 - p / 0.88)
+    return max(0, int(round(NKPR_LEAD_MAX_TICKS * (rem ** 1.3))))
 
 
 def deadline_slack_for_p(P: float) -> float:
@@ -199,7 +208,7 @@ def nkpr_for_level(level: str | int) -> dict[str, Any]:
     - N(L) = 2 * L  (unbounded workload: L1=2, L2=4, ..., L10=20, L20=40, L50=100, ...)
     - K(L) = min(4, L)  (recipe complexity: 1->2->3->4, saturating at physical 4-hand cap)
     - P(L) = (L - 1) / (L + 1.0)  (hyperbolic time pressure keeping headroom across L1..L50+)
-    - R(L) = 0.85 * (L - 1) / (L + 0.7)  (hyperbolic appliance scarcity tightening slots smoothly)
+    - R(L) = 0.80 * (L - 1) / (L + 1.0)  (hyperbolic appliance scarcity tightening slots smoothly)
     """
     lv = parse_level_number(level)
     p_val = 0.0 if lv <= 1 else (lv - 1.0) / (lv + NKPR_LEVEL_HALF_LIFE)

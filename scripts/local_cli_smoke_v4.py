@@ -616,7 +616,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--include-baselines",
-        default="smart_online",
+        default="greedy_overlap,online_mpc",
         help="Optional comma-separated online baselines to run alongside CLI models (empty string to disable)",
     )
     parser.add_argument("--levels", default="L1", help="Comma-separated presets (e.g. L1 or L1,L2)")

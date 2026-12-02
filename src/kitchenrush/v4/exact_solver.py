@@ -715,6 +715,7 @@ def solve_sliding_wave_cpsat(
     time_limit_s: float = 1.5,
     horizon: int | None = None,
     solver_seed: int = 42,
+    max_sojourn: int | None = None,
 ) -> dict[str, Any]:
     """Obstacle-aware CP-SAT solver for unbounded sliding-window overlapping wave pacing."""
     _require_ortools()
@@ -790,7 +791,7 @@ def solve_sliding_wave_cpsat(
             fixed_hand_ivs.append((model.NewFixedSizeIntervalVar(fs, fe - fs, f"fh_{idx}"), is_unp, fs, fe))
     fixed_plates = [(fs, fe) for (fs, fe) in obs["plate"] if fe > min_arr]
 
-    sv_vars, spans, ft_vars = [], [], []
+    sv_vars, spans, active_spans, ft_vars = [], [], [], []
     for oi, o in enumerate(orders):
         pl, sv = ord_n[oi]["plate"], ord_n[oi]["serve"]
         c_starts = [start[item_n[(oi, ji)]["collect"]] for ji in range(len(menu[o.recipe_id].ingredients))]
@@ -800,7 +801,12 @@ def solve_sliding_wave_cpsat(
         sv_vars.append(end[sv])
         sp = model.NewIntVar(0, hor, f"sp_{oi}")
         model.Add(sp == end[sv] - o.arrival_tick)
+        if max_sojourn is not None:
+            model.Add(sp <= int(max_sojourn))
         spans.append(sp)
+        asp = model.NewIntVar(0, hor, f"asp_{oi}")
+        model.Add(asp == end[sv] - ft)
+        active_spans.append(asp)
 
         model.Add(start[sv] >= end[pl])
         dd = model.NewIntVar(DUR_SHORT, hor, f"dd_{oi}")
@@ -872,7 +878,9 @@ def solve_sliding_wave_cpsat(
 
     ms = model.NewIntVar(0, hor, "makespan")
     model.AddMaxEquality(ms, sv_vars)
-    model.Minimize(sum(spans) * (hor + 1) + ms)
+    max_sp = model.NewIntVar(0, hor, "max_sp")
+    model.AddMaxEquality(max_sp, spans)
+    model.Minimize(40 * max_sp + 10 * sum(spans) + 8 * sum(active_spans) + ms)
 
     solver = cp_model.CpSolver()
     solver.parameters.max_deterministic_time = time_limit_s
