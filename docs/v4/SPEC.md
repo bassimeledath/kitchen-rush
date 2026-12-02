@@ -194,32 +194,35 @@ Install `ortools>=9.10` (`[project.optional-dependencies] v4 = ["ortools>=9.10"]
    $$h(P) = \left\lceil (1 - P)\cdot h_{\text{serial}} + P\cdot (h_{\text{parallel}} + \delta_{\text{online}}) \right\rceil, \qquad d_i(P) = a_i + L_i + h(P)$$
 4. **Witness reuse & replay verification:** Translate the optimal `h_parallel` schedule directly into native tool batches and replay through `env.py`, requiring `full_clear`, `invalids == 0`, `burns == 0`, `chef_busy_share <= 0.40`, and `actions <= 160`.
 
-### 4.3 Unbounded Pure `(N, K, P, R)` Level Family (`L >= 1`, `v4.5` — Zero Hidden Knobs, Triage-Proof)
+### 4.3 Unbounded Pure `(N, K, P, R)` Level Family (`L >= 1` — Zero Hidden Knobs, Triage-Proof)
 
-While exact 4-order `(K, P, R)` CP-SAT certification (`generate_kitchen`) remains available for legacy matched-`P`/matched-`R` slices, the canonical leaderboard ladder (`generate_nkpr_kitchen(N, K, P, R, seed)` / `generate_level_kitchen(level, seed)`, `certification = "NKPR_CERTIFIED"`) is an **unbounded closed-form family for any integer `L >= 1`** (`L1, L2, ..., L5, ..., L10, ..., L20, ...`) **100% determined by 4 orthogonal OR-grounded coordinates `(N, K, P, R)` with zero hidden per-level knobs**:
+While exact 4-order `(K, P, R)` CP-SAT certification (`generate_kitchen`) remains available for legacy matched-`P`/matched-`R` slices, the canonical leaderboard ladder (`generate_nkpr_kitchen(N, K, P, R, seed)` / `generate_level_kitchen(level, seed)`, `certification = "NKPR_CERTIFIED"`) is an **unbounded closed-form family for any integer `L >= 1`** (`L1, L2, ..., L6, ..., L10, ..., L20, ...`) **100% determined by 4 orthogonal OR-grounded coordinates `(N, K, P, R)` with zero hidden per-level knobs** (see [`docs/v4/LEVEL_TUNING.md`](./LEVEL_TUNING.md) for full tuning rationale and [`docs/v4/BENCHMARK_RESULTS.md`](./BENCHMARK_RESULTS.md) for live OpenRouter results):
 
-$$N(L) = 2L, \qquad K(L) = \min(4,\, L), \qquad P(L) = 1 - 0.50^{L - 1}, \qquad R(L) = 0.75 \cdot \bigl(1 - 0.50^{L - 1}\bigr)$$
+$$N(L) = 2L, \qquad K(L) = \min(4,\, L), \qquad P(L) = \frac{L - 1}{L + 1.0}, \qquad R(L) = 0.80 \cdot \frac{L - 1}{L + 1.0}$$
 
-- **`N` (Workload, any integer `>= 2`):** total orders in the kitchen (`L1 = 2`, `L2 = 4`, `L3 = 6`, `L4 = 8`, `L5 = 10`, `L10 = 20`, `L20 = 40`, ...). The per-episode action/turn cap scales linearly as `max_actions_for_n(N) = max(160, 30 * N)` so `L10`/`L20` never hit an artificial action cap.
-- **`K` (Recipe Complexity, `1..4`):** prep operations and distinct station types per recipe (`N_prep = K + 1`), saturating at the physical 4-hand cap (`K = 4`).
-- **`P` (Time Pressure, `[0, 1]`):** directly determines burn window, per-order deadline pad, and arrival lead in closed form:
-  $$\text{burn\_window}(P) = \max\!\bigl(6,\; \operatorname{round}(18 - 12P)\bigr), \qquad \text{pad}(P) = \max\!\bigl(0,\; \operatorname{round}(28 \cdot (1 - P)^{2.1})\bigr), \qquad \text{lead}(P) = \max\!\bigl(0,\; \operatorname{round}(6(1 - P))\bigr)$$
-  Anchored to the tightened non-clairvoyant cohort burst-start full-slot witness `run_online_pipelined_witness` (`clear_pad = 2 s`, `burn_safety = 1 s`, `max_cohort_wait = 12 s`):
-  - For `P = 0` (`L1`): `arrival_tick = 0`, `deadline_tick = max(serial_serve_tick[i] + 10, serve_tick[i] + pad(0))` (`100%` serial-solvable warmup).
-  - For `P > 0`: `arrival_tick = max(0, first_touch[i] - lead(P))`, `deadline_tick = serve_tick[i] + pad(P)`. Exact first-touch anchoring eliminates queue-backlog window inflation (`avgWin ~ 66–74 s` for all `L >= 2`) so cherry-picking/triage cannot invert higher levels.
-- **`R` (Appliance Scarcity, `[0, 0.75]`):** fraction of spare appliance slots removed via Hamilton apportionment from a bounded physical kitchen (`peaks[a] = min(3, raw_peaks[a])` so slots stay `~5–7` rather than ballooning with `N`).
-- **Universal fixed physics across all `L >= 1`:** randomized cook time `[30 s, 60 s]`, 4 hand slots, `MAX_BATCH_CALLS = 8`. Prototype calibration & evaluation runs on a small prefix (`L1–L4` or `L1–L5`), while any `L >= 1` can be generated, verified, and benchmarked on demand.
+- **`N` (Workload, any integer `>= 2`):** total orders in the kitchen (`L1 = 2`, `L2 = 4`, `L3 = 6`, `L4 = 8`, `L5 = 10`, `L6 = 12`, `L10 = 20`, `L20 = 40`, ...). The per-episode action/turn cap scales linearly as `max_actions_for_n(N) = max(160, 30 * N)` so `L10`/`L20` never hit an artificial action cap.
+- **`K` (Recipe Complexity, `1..4`):** prep operations and distinct station types per recipe (`N_prep = K + 1`), saturating at the physical 4-hand cap (`K = 4` for `L4+`).
+- **`P` (Time Pressure, `[0, 1]`):** directly determines burn window, per-order deadline pad, arrival lead, and target wave cadence in closed form:
+  $$\text{burn\_window}(P) = \max\!\bigl(1,\; \operatorname{round}(18 \cdot (1 - P)^{1.15})\bigr), \qquad \text{pad}(P) = \max\!\bigl(0,\; \operatorname{round}(32 \cdot \max(0, 1 - P / 0.74)^{0.90})\bigr)$$
+  $$\text{lead}(P) = \max\!\bigl(0,\; \operatorname{round}(12 \cdot \max(0, 1 - P / 0.88)^{1.30})\bigr), \qquad \Delta t_{\text{target}}(P) = 18.0 + 68.0 \cdot (1 - P)^{1.40}$$
+  Scheduled via an 8-order deterministic sliding-window CP-SAT witness (`solve_sliding_wave_cpsat`, zero-freebie waves `(1,1), (2,2), (3,3), (4,2,2,...)`, objective `40 * max_sp + 10 * sum(spans) + 8 * sum(active_spans) + ms`):
+  - For `P = 0` (`L1`): `arrival_tick = 0`, `deadline_tick = max(serial_serve_tick[i] + 15, serve_tick[i] + pad(0))` (`100%` serial-solvable warmup).
+  - For `P > 0` (`L2+`): wave-0 orders arrive at `t = 0`; hidden orders are witness-anchored to `arrival_tick = max(o.arrival_tick, first_touch[i] - lead(P))` with `deadline_tick = serve_tick[i] + pad(P)`. First-touch anchoring eliminates queue-backlog window inflation (`avg_win ~ 71–86 s` across `L2..L20`) while preserving 100% causal witness replay.
+- **`R` (Appliance Scarcity, `[0, 0.80]`):** fraction of spare appliance slots removed via exact Hamilton apportionment from fixed 8-order sliding-window peaks (`NKPR_PEAK_CAP = 6`), ensuring slots decrease smoothly across `K=4` (`L4..L20`) without ballooning with `N`.
+- **Universal fixed physics across all `L >= 1`:** randomized cook time `[38 s, 60 s]`, 4 hand slots, `MAX_BATCH_CALLS = 8`. Prototype calibration & evaluation runs on `L1–L6`, while any `L >= 1` can be generated, verified, and benchmarked on demand.
 
-| Level | `(N, K, P, R)` | Derived `BW / pad / lead` | `NaiveGreedy` | `EDD` | `SmartOnline` | `SmartTriage` | `OfflineWitness` | Role |
+| Level | `(N, K, P, R)` | Derived `BW / pad / lead` | `Sequential` | `GreedyOverlap` | `SmartOnline` | `OnlineMPC` | `OfflineWitness` | Role |
 | :-: | :-: | :-: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **L1** | `(2, 1, 0.000, 0.00)` | `18 s / 28 s / 6 s` | `100.0%` | `100.0%` | `100.0%` | `90.0%` | `100.0%` | **Serial Warmup** |
-| **L2** | `(4, 2, 0.500, 0.38)` | `12 s / 7 s / 3 s` | `60.0%` | `83.0%` | `81.0%` | `62.0%` | `100.0%` | **Basic Overlap** |
-| **L3** | `(6, 3, 0.750, 0.56)` | `9 s / 2 s / 2 s` | `38.0%` | `54.7%` | `53.3%` | `42.0%` | `100.0%` | **Scarce Pipeline** |
-| **L4** | `(8, 4, 0.875, 0.66)` | `8 s / 0 s / 1 s` | `23.0%` | `36.5%` | `36.5%` | `33.5%` | `100.0%` | **Frontier Rush** |
-| **L5** | `(10, 4, 0.938, 0.70)` | `7 s / 0 s / 0 s` | `18.4%` | `28.0%` | `28.0%` | `25.2%` | `100.0%` | **Super-Frontier Marathon** |
-| **L10** | `(20, 4, 0.998, 0.75)` | `6 s / 0 s / 0 s` | `12.0%` | `23.0%` | `24.0%` | `16.0%` | `100.0%` | **Unbounded Tier 10** |
+| **L1** | `(2, 1, 0.000, 0.00)` | `18 s / 32 s / —` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | **Serial Warmup** |
+| **L2** | `(4, 2, 0.333, 0.27)` | `11 s / 19 s / 7 s` | `33.3%` | `79.2%` | `91.7%` | `100.0%` | `100.0%` | **Basic Overlap** |
+| **L3** | `(6, 3, 0.500, 0.40)` | `8 s / 12 s / 5 s` | `16.7%` | `41.7%` | `63.9%` | `100.0%` | `100.0%` | **Scarce Pipeline** |
+| **L4** | `(8, 4, 0.600, 0.48)` | `6 s / 7 s / 3 s` | `16.7%` | `18.8%` | `39.6%` | `91.7%` | `100.0%` | **Frontier Rush** |
+| **L5** | `(10, 4, 0.667, 0.53)` | `5 s / 4 s / 2 s` | `11.7%` | `21.7%` | `38.3%` | `81.7%` | `100.0%` | **Super-Frontier Marathon** |
+| **L6** | `(12, 4, 0.714, 0.57)` | `4 s / 2 s / 2 s` | `11.1%` | `15.3%` | `29.2%` | `79.2%` | `100.0%` | **Unbounded Tier 6** |
+| **L10** | `(20, 4, 0.818, 0.65)` | `3 s / 0 s / 1 s` | `12.0%` | `27.0%` | `37.0%` | `71.0%` | `100.0%` | **Unbounded Tier 10** |
+| **L15** | `(30, 4, 0.875, 0.70)` | `2 s / 0 s / 0 s` | `7.8%` | `24.4%` | `26.7%` | `70.0%` | `100.0%` | **Unbounded Tier 15** |
 
-*(Strict monotonicity across `L1–L5` on `N`, `P`, `R`, `burn_window(P)`, `deadline_pad(P)`, `NaiveGreedy`, and `SmartOnline`—plus `SmartTriage <= SmartOnline`, 1D `P`-sweep control, and unbounded `L10`/`L20` certification & replay—is enforced in CI by `test_v4_difficulty_ladder_monotonicity`.)*
+*(Strict monotonicity across `L1–L6` and high-tier `L10/L15/L20` on `N`, `P`, `R`, `burn_window(P)`, `deadline_pad(P)`, `OnlineMPC` (`L4 - L6 >= 0.10`, `L6 - L10 >= 0.05`, `L10 > L15`), `SmartOnline`, `K=4` slot reduction, `avg_win <= 120s`, `max_win` bounds, and `SmartTriage <= SmartOnline + 0.085` is enforced in CI by `test_v4_difficulty_ladder_monotonicity`.)*
 
 ---
 
