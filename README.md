@@ -126,5 +126,8 @@ The original `kitchenrush` CLI and v1 results are retained for historical reprod
 - [Engine and accounting review](docs/v2/CONTRACT_ADVERSARIAL_REVIEW.md)
 - [Related research and strongest objections](docs/v2/POSITIONING_REVIEW.md)
 - [Working name candidates](docs/v2/NAME_CANDIDATES.md)
+- [v4 Specification](docs/v4/SPEC.md) · [v4 Level Tuning Guide](docs/v4/LEVEL_TUNING.md) · [v4 Benchmark Results](docs/v4/BENCHMARK_RESULTS.md)
+
+> **Known v4 (`kpr-v1`) design bug to address in a follow-up (`kpr-v2`):** `plate(recipe_id)` currently requires holding *all* ingredients of a recipe simultaneously in the chef's 4 hands (`MAX_HANDS = 4`), which artificially caps every recipe at 4 ingredients and forces recipe complexity `K` to saturate at `4` from `L4` onward. This should be fixed in `kpr-v2` by supporting incremental counter plating (assembling ingredients onto a plate at the plating station) or scaling `max_hands` with `K`, then re-tuning the level ladder.
 
 Apache-2.0 · [License](LICENSE)

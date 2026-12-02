@@ -133,3 +133,11 @@ If you ever adjust constants in `schema.py`, `generator.py`, or `exact_solver.py
      tests.test_v4_local_cli
    ```
 5. **Confirm on a 2-seed live OpenRouter slice** (`L1–L6` low-effort + `L4–L6` medium-effort with `--workers 1`) before committing.
+
+---
+
+## 7. Known Design Bug / Follow-Up (`kpr-v2`)
+
+- **4-hand simultaneous-plating cap artificially saturates `K` at 4:** In `kpr-v1`, `plate(recipe_id)` requires holding *every* prepared ingredient of a recipe in the chef's hands at the exact same tick (`MAX_HANDS = 4`). That forces `recipes.py` to cap recipe size at `4` ingredients (`for size in (2, 3, 4)`), which in turn makes `K >= 5` (`n_prep = K + 1 >= 6`) combinatorially infeasible on many kitchens and prevents `K` from scaling past `L4`.
+- **Planned fix (`kpr-v2`):** Replace simultaneous all-in-hand plating with **incremental counter plating** (placing finished ingredients onto an active plate at the plating station one or more at a time) — or decouple `max_hands` as a function of `K` — then expand `SUPPORTED_K` beyond `4` and re-tune the ladder.
+
