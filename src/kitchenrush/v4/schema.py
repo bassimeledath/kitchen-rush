@@ -64,7 +64,7 @@ NKPR_MAX_WAVE_SIZE = 4
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 1
 NKPR_PAD_MAX_TICKS = 32
-NKPR_PAD_MIN_TICKS = 0
+NKPR_PAD_MIN_TICKS = 4
 NKPR_PAD_CUTOFF_P = 0.74
 NKPR_PAD_EXPONENT = 0.90
 NKPR_LEAD_MAX_TICKS = 12
@@ -354,7 +354,13 @@ ALL_REASON_CODES = frozenset({
 })
 
 
-def frozen_physics_dict(*, allow_speculative_preparation: bool = False) -> dict[str, Any]:
+def frozen_physics_dict(
+    *,
+    allow_speculative_preparation: bool = False,
+    cook_min_ticks: int = COOK_MIN_TICKS,
+    cook_max_ticks: int = COOK_MAX_TICKS,
+    burn_window_ticks: int = BURN_WINDOW_TICKS,
+) -> dict[str, Any]:
     return {
         "protocol": PROTOCOL,
         "config_version": CONFIG_VERSION,
@@ -366,9 +372,9 @@ def frozen_physics_dict(*, allow_speculative_preparation: bool = False) -> dict[
         "max_hands": MAX_HANDS,
         "dur_short": DUR_SHORT,
         "dur_long": DUR_LONG,
-        "cook_min_ticks": COOK_MIN_TICKS,
-        "cook_max_ticks": COOK_MAX_TICKS,
-        "burn_window_ticks": BURN_WINDOW_TICKS,
+        "cook_min_ticks": int(cook_min_ticks),
+        "cook_max_ticks": int(cook_max_ticks),
+        "burn_window_ticks": int(burn_window_ticks),
         "invalid_penalty_ticks": INVALID_PENALTY_TICKS,
         "max_wait_seconds": MAX_WAIT_SECONDS,
         "max_batch_calls": MAX_BATCH_CALLS,

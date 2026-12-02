@@ -530,11 +530,27 @@ def _verify_parsed_records(
         errors.append("meta rules_text_sha256 mismatch with canonical v4 rules text")
     if instance.protocol != PROTOCOL or instance.config_version != CONFIG_VERSION:
         errors.append("instance protocol/config_version mismatch with frozen v4 constants")
-    frozen_phys = frozen_physics_dict(allow_speculative_preparation=instance.allow_speculative_preparation)
-    if meta.get("physics") != frozen_phys:
-        errors.append("meta physics mismatch with frozen v4 physics")
-    if instance.physics != frozen_phys:
+    frozen_phys_v4 = frozen_physics_dict(allow_speculative_preparation=instance.allow_speculative_preparation)
+    frozen_phys_nkpr = frozen_physics_dict(
+        allow_speculative_preparation=instance.allow_speculative_preparation,
+        cook_min_ticks=NKPR_COOK_MIN_TICKS,
+        cook_max_ticks=NKPR_COOK_MAX_TICKS,
+        burn_window_ticks=burn_window_for_p(instance.P),
+    )
+    cookable_rules = [r for r in instance.ingredient_rules.values() if r.appliance is not None]
+    rules_match_nkpr = bool(cookable_rules) and all(
+        NKPR_COOK_MIN_TICKS <= r.cook_time <= NKPR_COOK_MAX_TICKS and r.burn_window == burn_window_for_p(instance.P)
+        for r in cookable_rules
+    )
+    rules_match_v4 = bool(cookable_rules) and all(
+        COOK_MIN_TICKS <= r.cook_time <= COOK_MAX_TICKS and r.burn_window == BURN_WINDOW_TICKS
+        for r in cookable_rules
+    )
+    expected_phys = frozen_phys_nkpr if (rules_match_nkpr and not rules_match_v4) else frozen_phys_v4
+    if instance.physics != expected_phys:
         errors.append("instance physics mismatch with frozen v4 physics")
+    if meta.get("physics") != expected_phys:
+        errors.append("meta physics mismatch with frozen v4 physics")
     if instance.full_sha256 != kref.get("instance_full_sha256") or instance.instance_id != kref.get("instance_id"):
         errors.append("Embedded kitchen_ref hash mismatch")
     if meta.get("instance_full_sha256") != instance.full_sha256 or meta.get("instance_id") != instance.instance_id:

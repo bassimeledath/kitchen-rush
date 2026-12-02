@@ -6,40 +6,45 @@ This document records the verified offline difficulty ladder (`L1..L20`) and liv
 
 - **Workload**: `N(L) = 2 * L` (unbounded: `L1=2 .. L6=12, L10=20, L15=30, L20=40, ...`)
 - **Recipe complexity**: `K(L) = min(4, L)` (`1 -> 2 -> 3 -> 4`, saturating at the 4-hand cap from `L4+`)
-- **Time pressure**: `P(L) = (L - 1) / (L + 1.0)` driving `burn_window_for_p(P)` (`18 > 11 > 8 > 6 > 5 > 4 > 3 > 2 > 1`s), `deadline_pad_for_p(P)` (`32 -> 19 -> 12 -> 7 -> 4 -> 2 -> 0`s), `arrival_lead_for_p(P)` (`12 -> 0`s), and `wave_cadence_for_p(P)` (`18.0 + 68.0 * (1 - P)^1.40`)
+- **Time pressure**: `P(L) = (L - 1) / (L + 1.0)` driving `burn_window_for_p(P)` (`18 > 11 > 8 > 6 > 5 > 4 > 3 > 2 > 1`s), `deadline_pad_for_p(P)` (`32 -> 19 -> 12 -> 7 -> 4`s floor via `NKPR_PAD_MIN_TICKS = 4`), and `wave_cadence_for_p(P)` (`18.0 + 68.0 * (1 - P)^1.40`)
 - **Appliance scarcity**: `R(L) = 0.80 * (L - 1) / (L + 1.0)` with `NKPR_PEAK_CAP = 6`
-- **Wave pacing & CP-SAT witness**:
-  - Zero-freebie waves: `(1,1)`, `(2,2)`, `(3,3)` for `L1..L3`; `(4, 2, 2, ...)` for `L4+`
-  - 8-order CP-SAT sliding-window lookahead (`solve_sliding_wave_cpsat`) minimizing `40 * max_sp + 10 * sum(spans) + 8 * sum(active_spans) + ms` to prevent outlier `t=0` freebie windows while keeping active spans compact
-  - Witness-anchored hidden arrivals (`max(o.arrival_tick, first_touch[oid] - lead_s)`), preserving 100% causal witness replay and eliminating queue-wait `avg_win` bloat across `L2..L20`
+- **Causal (partial-info) witness & solvability gate**:
+  - Zero-freebie waves: `(1,1)`, `(2,2)`, `(3,3)` for `L1..L3`; `(4, 2, 2, ...)` for `L4+`, released online via `wave_cadence_for_p(P)` with active-order release cap `5`
+  - Deadlines are anchored to non-clairvoyant `OnlineMPCPolicy` (`deadline_tick = causal_serve_tick + pad(P)`) with unshifted wave `arrival_tick`s and gated by `ONLINE_MPC_GATE` (requiring both witness replay and live tight-deadline `OnlineMPCPolicy` to clear `100%` with `0` burns / `0` invalids)
+  - True `NKPR` physics (`cook_min_ticks=38`, `cook_max_ticks=60`, `burn_window_ticks=burn_window(P)`) are stamped onto `instance.physics` and enforced by `verify.py`
 
-## 2. Offline Difficulty Ladder Verification (`L1..L20`)
+## 2. Offline Difficulty Ladder Verification (Post-Fix Causal Witness)
 
-Measured across `L1..L6` (`6` seeds/level: `95100..95605`), `L10` (`5` seeds), `L15` (`3` seeds), and `L20` (`1` seed). All instances pass `validate_certified_instance(inst, val) == []` with `0` invalids and `0` burns on the witness and `OnlineMPC`.
+Measured across `8` seeds/level on `L1..L6` (`55000..55007`, `48` kitchens total) plus `L8`/`L10` spot-checks. All instances pass `validate_certified_instance(inst, val) == []` and full `tests/test_v4.py` (`34/34` tests OK, `763s`, covering `L1..L6`, `L10`, `L15`, `L20`).
 
-| Lvl | N | K | P | R | slots | pk_act | pk_wip | avg_win | max_w (mean/worst) | pad | bw | `seq` | `orw1` | `go` | `sm` | `tr` | **`mpc`** | **`mpc_clr`** | inv |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| L1 | 2 | 1 | 0.000 | 0.000 | 5.0 | 2.00 | 1.00 | 118.2 | 148 / 162 | 32 | 18 | 1.000 | 1.000 | 1.000 | 1.000 | 0.917 | **1.000** | **1.000** | 0 |
-| L2 | 4 | 2 | 0.333 | 0.267 | 7.7 | 4.00 | 2.33 | 82.0 | 88 / 93 | 19 | 11 | 0.333 | 0.500 | 0.792 | 0.917 | 0.583 | **1.000** | **1.000** | 0 |
-| L3 | 6 | 3 | 0.500 | 0.400 | 9.7 | 4.83 | 3.33 | 77.9 | 97 / 118 | 12 | 8 | 0.167 | 0.333 | 0.417 | 0.639 | 0.500 | **1.000** | **1.000** | 0 |
-| L4 | 8 | 4 | 0.600 | 0.480 | 12.8 | 5.17 | 4.83 | 85.5 | 118 / 134 | 7 | 6 | 0.167 | 0.333 | 0.188 | 0.396 | 0.396 | **0.917** | **0.333** | 0 |
-| L5 | 10 | 4 | 0.667 | 0.533 | 11.7 | 4.83 | 4.00 | 81.0 | 136 / 184 | 4 | 5 | 0.117 | 0.300 | 0.217 | 0.383 | 0.233 | **0.817** | **0.167** | 0 |
-| L6 | 12 | 4 | 0.714 | 0.571 | 11.7 | 4.83 | 4.83 | 77.2 | 123 / 137 | 2 | 4 | 0.111 | 0.278 | 0.153 | 0.292 | 0.250 | **0.792** | **0.167** | 0 |
-| L10 | 20 | 4 | 0.818 | 0.655 | 10.2 | 4.80 | 4.60 | 78.9 | 157 / 209 | 0 | 3 | 0.120 | — | 0.270 | 0.370 | 0.230 | **0.710** | **0.000** | 0 |
-| L15 | 30 | 4 | 0.875 | 0.700 | 9.0 | 4.67 | 4.00 | 83.0 | 211 / 309 | 0 | 2 | 0.078 | — | 0.244 | 0.267 | 0.289 | **0.700** | **0.000** | 0 |
-| L20 | 40 | 4 | 0.905 | 0.724 | 9.0 | 6.00 | 5.00 | 70.8 | 149 / 149 | 0 | 1 | 0.100 | — | 0.175 | 0.175 | 0.225 | — | — | 0 |
+| Lvl | N | K | P | R | Gen (s) | Avg Win (s) | Peak Active | **`OnlineMPC` (ord / clr)** | `SmartOnline` (ord / clr) | `EDD` (ord / clr) | `Sequential` (ord / clr) |
+| :--- |---:|---:|---:|---:|---:|---:|---:| :---: | :---: | :---: | :---: |
+| **L1** | 2 | 1 | 0.000 | 0.000 | 0.02s | 102.9s | 2.0 | **100.0% / 100.0%** | 100.0% / 100.0% | 100.0% / 100.0% | 100.0% / 100.0% |
+| **L2** | 4 | 2 | 0.333 | 0.267 | 0.14s | 82.5s | 4.0 | **100.0% / 100.0%** | 93.8% / 75.0% | 90.6% / 62.5% | 28.1% / 0.0% |
+| **L3** | 6 | 3 | 0.500 | 0.400 | 1.60s | 87.2s | 6.0 | **100.0% / 100.0%** | 50.0% / 0.0% | 50.0% / 0.0% | 18.8% / 0.0% |
+| **L4** | 8 | 4 | 0.600 | 0.480 | 2.44s | 91.9s | 6.0 | **100.0% / 100.0%** | 31.2% / 0.0% | 31.2% / 0.0% | 17.2% / 0.0% |
+| **L5** | 10 | 4 | 0.667 | 0.533 | 5.62s | 86.7s | 6.0 | **100.0% / 100.0%** | 28.7% / 0.0% | 26.2% / 0.0% | 12.5% / 0.0% |
+| **L6** | 12 | 4 | 0.714 | 0.571 | 11.93s | 88.0s | 6.0 | **100.0% / 100.0%** | 30.2% / 0.0% | 28.1% / 0.0% | 10.4% / 0.0% |
+| **L8** *(1 seed)* | 16 | 4 | 0.778 | 0.622 | 4.5s | — | — | **100.0% / 100.0%** | 25.0% / 0.0% | — | 6.2% / 0.0% |
+| **L10** *(1 seed)* | 20 | 4 | 0.818 | 0.655 | 50.1s | — | — | **100.0% / 100.0%** | 30.0% / 0.0% | — | 5.0% / 0.0% |
 
-Key invariants verified in `tests/test_v4.py`:
-- **`OnlineMPC`**: strictly decreasing `L3 > L4 > L5 > L6 > L10 > L15` (`1.000 -> 0.917 -> 0.817 -> 0.792 -> 0.710 -> 0.700`; `L4 - L6 = 0.125`, `L6 - L10 = 0.082`).
-- **`SmartOnline`**: strictly decreasing `L1..L6` (`1.000 -> 0.917 -> 0.639 -> 0.396 -> 0.383 -> 0.292`), with anti-triage check `tr <= sm + 0.085` passing on all `L1..L20`.
-- **Slots (`K=4`)**: strictly non-increasing `L4 (12.8) > L5 (11.7) >= L6 (11.7) > L10 (10.2) > L15 (9.0) >= L20 (9.0)`.
-- **Targeted tests**: `test_v4_difficulty_ladder_monotonicity`, `test_level_ladder_verify_roundtrip_and_solo_l_setdefault_fix`, `test_empty_turn_nudge_and_more_orders_pending`, and `test_v4_local_cli` — **`Ran 6 tests in 773.817s — OK`**.
+## 3. Live OpenRouter Verification
 
-## 3. Live OpenRouter Verification (`L1–L6`, Frozen 2-Seed Bank)
+### 3a. Post-Fix Causal Bank — Frontier Medium-Effort (`L4–L6`, `--workers 1`, `--start-seed 55000`)
 
-All live runs used the exact same frozen 12-instance bank (`--levels L1,L2,L3,L4,L5,L6 --seeds-per-level 2 --start-seed 55000`). Every episode was independently verified (`verified=100%`) with `0` empty turns.
+`18/18` planned, `18/18` verified, `14` scorable (`0` burns across all 14 scorable LLM episodes, total spend `\$14.92`; OpenRouter credits exhausted on `L5` seed 2 `gemini-4-neon-medium`, so all 9/9 of seed 1 `L4–L6` plus `L4` seed 2 all models and `L5` seed 2 Opus/Sol completed cleanly):
 
-### 3a. Full `L1–L6` Low-Effort + Offline Baselines
+| Model / Policy | **L4** `(8,4,0.60,0.48)` | **L5** `(10,4,0.67,0.53)` | **L6** `(12,4,0.71,0.57)` | Burns / Invalids | Spend |
+| :--- | :---: | :---: | :---: | :---: | ---: |
+| `policy:online_mpc` | **100.0%** (2/2 clr) | **100.0%** (2/2 clr) | **100.0%** (2/2 clr) | `0b / 0i` | n/a |
+| `claude-opus-5.5-medium` | **100.0%** (2/2 clr) | **90.0%** (0/2 clr) | **83.3%** (0/1 clr) | `0b / 2i` | \$5.32 |
+| `gpt-6.2-sol-medium` | **93.8%** (1/2 clr) | **85.0%** (0/2 clr) | **83.3%** (0/1 clr) | `0b / 1i` | \$5.78 |
+| `gemini-4-neon-medium` | **93.8%** (1/2 clr) | **80.0%** (0/1 clr) | **83.3%** (0/1 clr) | `0b / 0i` | \$3.49 |
+| `policy:sequential` | 12.5% (0/2 clr) | 10.0% (0/2 clr) | 12.5% (0/2 clr) | — | n/a |
+
+### 3b. Pre-Fix Clairvoyant Bank (Historical Reference, `L1–L6` Low-Effort)
+
+Run prior to replacing the clairvoyant sliding-window witness with the causal `OnlineMPCPolicy` witness (`--levels L1,L2,L3,L4,L5,L6 --seeds-per-level 2 --start-seed 55000`; `L1–L3` are unchanged by the fix, while `L4–L6` previously suffered from clairvoyance oven-slot traps and `OnlineMPC`'s `wait(10)` bug):
 
 | Model / Policy | **L1** `(2,1,0.00,0.00)` | **L2** `(4,2,0.33,0.27)` | **L3** `(6,3,0.50,0.40)` | **L4** `(8,4,0.60,0.48)` | **L5** `(10,4,0.67,0.53)` | **L6** `(12,4,0.71,0.57)` | Scorable / Planned | Spend |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
@@ -51,7 +56,7 @@ All live runs used the exact same frozen 12-instance bank (`--levels L1,L2,L3,L4
 | `policy:greedy_overlap` | **100.0%** (2/2 clr) | **87.5%** (1/2 clr) | **50.0%** | **18.8%** | **15.0%** | **4.2%** | 12/12 | n/a |
 | `gpt-6-luna-low` | **75.0%** (1/2 clr) | **25.0%** | **8.3%** | **12.5%** | **0.0%** | **0.0%** | 12/12 | \$0.10 |
 
-### 3b. Frontier Medium-Effort (`L4–L6`, Same 2 Seeds, `--workers 1`)
+### 3c. Pre-Fix Clairvoyant Bank — Frontier Medium-Effort (`L4–L6`, Historical Reference)
 
 `18/18` planned, `18/18` verified, `18/18` scorable (`0` errors, `0` empty turns, `2` truncated turns total across 18 episodes, total spend `\$17.41`):
 

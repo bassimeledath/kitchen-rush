@@ -9,13 +9,9 @@ from .schema import MAX_BATCH_CALLS, MAX_WAIT_SECONDS, ToolCall
 
 
 def _idle_wait_batch(dyn: dict[str, Any]) -> list[ToolCall]:
-    """Bounded wait batch while waiting for pending arrivals or expirations without triggering stall suicide."""
+    """Bounded 1s-wait batch while waiting for pending arrivals so order_arrived interrupts immediately."""
     if dyn.get("more_orders_pending"):
-        return [
-            ToolCall("wait", {"seconds": 3}),
-            ToolCall("wait", {"seconds": 3}),
-            ToolCall("wait", {"seconds": 3}),
-        ]
+        return [ToolCall("wait", {"seconds": 1}) for _ in range(MAX_BATCH_CALLS)]
     return [ToolCall("wait", {"seconds": 1})]
 
 
@@ -1014,7 +1010,7 @@ class OnlineMPCPolicy(ReferencePolicy):
     name = "policy:online_mpc"
     clairvoyant = False
 
-    def __init__(self, *, time_limit_s: float = 1.5, solver_seed: int = 42) -> None:
+    def __init__(self, *, time_limit_s: float = 1.0, solver_seed: int = 42) -> None:
         self._time_limit_s = float(time_limit_s)
         self._solver_seed = int(solver_seed)
         self._plan: list[tuple[int, ToolCall]] = []
@@ -1035,14 +1031,28 @@ class OnlineMPCPolicy(ReferencePolicy):
 
         active = sorted(
             [o for o in dyn["orders"] if o["status"] == "ACTIVE"],
-            key=lambda o: (o["deadline_tick"], o["order_id"]),
+            key=lambda o: o["order_id"],
         )
         if not active:
             return []
 
-        horizon = max(int(o["deadline_tick"]) for o in active) + 2
-        if horizon <= T0:
+        raw_horizon = max(int(o["deadline_tick"]) for o in active) + 2
+        if raw_horizon <= T0:
             return []
+        est_max_dur = (
+            sum(
+                sum(
+                    int(rules[it["ingredient"]]["cook_time_s"])
+                    + int(rules[it["ingredient"]]["burn_window_s"])
+                    + 20
+                    for it in menu[o["recipe_id"]]
+                )
+                + 20
+                for o in active
+            )
+            + 60
+        )
+        horizon = T0 + max(180, est_max_dur)
 
         unp_held = [h for h in dyn["hands"] if h["kind"] == "ingredient"]
         busy_slots = [sl for sl in dyn["slots"] if sl["status"] != "FREE" and int(sl["burn_tick"]) > T0]
@@ -1207,11 +1217,13 @@ class OnlineMPCPolicy(ReferencePolicy):
                         hand_ivs.append((oi, model.NewOptionalIntervalVar(T0, hd_h, e_pl, b_hd, f"hh_{oi}_{ji}_{hi}"), True, b_hd))
 
         unused_slots_by_ing: dict[str, list[tuple[Any, int]]] = {}
+        unused_slot_bools: list[Any] = []
         for si, sl in enumerate(busy_slots):
             b_used = model.NewBoolVar(f"sl_used_{si}")
             model.Add(b_used == sum(slot_used_vars[si]))
             b_unused = model.NewBoolVar(f"sl_un_{si}")
             model.Add(b_unused + b_used == 1)
+            unused_slot_bools.append(b_unused)
             brn_tick = int(sl["burn_tick"])
             brn_dur = max(1, brn_tick - T0)
             cook_ivs[sl["appliance"]].append(model.NewOptionalFixedSizeIntervalVar(T0, brn_dur, b_unused, f"slburn_{si}"))
@@ -1264,14 +1276,21 @@ class OnlineMPCPolicy(ReferencePolicy):
                 model.Add(iv_other.StartExpr() >= e_pl).OnlyEnforceIf(both + [b.Not()])
 
         sum_sv = model.NewIntVar(0, len(active) * horizon, "sum_sv")
+        max_sp = model.NewIntVar(0, horizon, "max_sp")
         sv_terms = []
-        for oi in range(len(active)):
+        for oi, o in enumerate(active):
             t_v = model.NewIntVar(0, horizon, f"svt_{oi}")
             model.Add(t_v == ord_serve_node[oi][1]).OnlyEnforceIf(served_b[oi])
             model.Add(t_v == 0).OnlyEnforceIf(served_b[oi].Not())
             sv_terms.append(t_v)
+            sp_v = model.NewIntVar(0, horizon, f"sp_{oi}")
+            model.Add(sp_v == ord_serve_node[oi][1] - int(o["arrival_tick"])).OnlyEnforceIf(served_b[oi])
+            model.Add(sp_v == 0).OnlyEnforceIf(served_b[oi].Not())
+            model.Add(max_sp >= sp_v)
         model.Add(sum_sv == sum(sv_terms))
-        model.Maximize(sum(served_b) * (len(active) * horizon + 1) - sum_sv)
+        w_burn = (len(active) + 10) * horizon + 1
+        w_serve = (len(unused_slot_bools) + 1) * w_burn
+        model.Maximize(sum(served_b) * w_serve - sum(unused_slot_bools) * w_burn - (10 * max_sp + sum_sv))
 
         solver = cp_model.CpSolver()
         solver.parameters.max_deterministic_time = self._time_limit_s
@@ -1297,7 +1316,15 @@ class OnlineMPCPolicy(ReferencePolicy):
         )
         for o in active:
             if any(h["kind"] == "dish" and h["recipe_id"] == o["recipe_id"] for h in dyn["hands"]):
-                self._plan = []
+                if (
+                    self._plan
+                    and self._plan[0][0] <= tick
+                    and self._plan[0][1].name == "serve"
+                    and self._plan[0][1].arguments.get("order_id") == o["order_id"]
+                ):
+                    self._plan.pop(0)
+                else:
+                    self._plan = []
                 return [ToolCall("serve", {"order_id": o["order_id"]})]
         active_rids = {o["recipe_id"] for o in active}
         for h in dyn["hands"]:
@@ -1311,9 +1338,12 @@ class OnlineMPCPolicy(ReferencePolicy):
             return _idle_wait_batch(dyn)
 
         active_ids = tuple(o["order_id"] for o in active)
-        if active_ids != self._last_active_ids or not self._plan or self._plan[0][0] < tick:
+        new_arrival = not set(active_ids).issubset(self._last_active_ids)
+        if new_arrival or not self._plan or self._plan[0][0] < tick:
             self._last_active_ids = active_ids
             self._plan = self._solve_horizon(static_ctx, dyn)
+        elif active_ids != self._last_active_ids:
+            self._last_active_ids = active_ids
 
         if not self._plan:
             if dyn.get("more_orders_pending"):
@@ -1326,8 +1356,8 @@ class OnlineMPCPolicy(ReferencePolicy):
         s_t, call = self._plan[0]
         if tick < s_t:
             dt = min(MAX_WAIT_SECONDS, s_t - tick)
-            if dyn.get("more_orders_pending") and dt > 10:
-                dt = 10
+            if dyn.get("more_orders_pending"):
+                return [ToolCall("wait", {"seconds": 1}) for _ in range(min(MAX_BATCH_CALLS, dt))]
             return [ToolCall("wait", {"seconds": dt})]
         if call.name == "collect":
             ing_arg = str(call.arguments.get("ingredient", ""))
@@ -1337,7 +1367,10 @@ class OnlineMPCPolicy(ReferencePolicy):
                     return _idle_wait_batch(dyn)
                 s_t, call = self._plan[0]
                 if tick < s_t:
-                    return [ToolCall("wait", {"seconds": min(10, s_t - tick)})]
+                    dt = min(MAX_WAIT_SECONDS, s_t - tick)
+                    if dyn.get("more_orders_pending"):
+                        return [ToolCall("wait", {"seconds": 1}) for _ in range(min(MAX_BATCH_CALLS, dt))]
+                    return [ToolCall("wait", {"seconds": dt})]
         self._plan.pop(0)
         return [call]
 

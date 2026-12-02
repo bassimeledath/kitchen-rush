@@ -28,7 +28,7 @@ from .exact_solver import (
     solve_compact_wave_cpsat,
     solve_sliding_wave_cpsat,
 )
-from .heuristics import SequentialPolicy, run_online_pipelined_witness
+from .heuristics import OnlineMPCPolicy, SequentialPolicy, run_online_pipelined_witness
 from .recipes import UnsupportedK, generate_ingredient_rules, generate_recipe_menu, recipe_diagnostics, recipe_targets
 from .schema import (
     APPLIANCES,
@@ -38,11 +38,13 @@ from .schema import (
     LEVEL_PRESETS,
     LOG_SCHEMA,
     MAX_ACTIONS,
+    MAX_WAIT_SECONDS,
     N_INITIAL_VISIBLE,
     N_ORDERS_DEFAULT,
     NKPR_COOK_MAX_TICKS,
     NKPR_COOK_MIN_TICKS,
     NKPR_MAX_WAVE_SIZE,
+    NKPR_PEAK_CAP,
     PROTOCOL,
     R_TOLERANCE,
     KitchenInstance,
@@ -52,6 +54,7 @@ from .schema import (
     burn_window_for_p,
     canonical_json,
     deadline_pad_for_p,
+    frozen_physics_dict,
     max_actions_for_n,
     nkpr_for_level,
     nkpr_wave_sizes,
@@ -341,6 +344,119 @@ def _run_serial_serve_ticks(draft_inst: KitchenInstance, act_cap: int) -> dict[s
     return serve_ticks
 
 
+def _run_causal_online_witness(
+    draft_inst: KitchenInstance,
+    wave_sizes: tuple[int, ...],
+    dt_target: float,
+    act_cap: int,
+    *,
+    P_f: float,
+    solver_seed: int = 42,
+) -> dict[str, Any]:
+    """Run non-clairvoyant OnlineMPCPolicy with online wave pacing to produce a 100% causal witness."""
+    from .env import KitchenEnv
+
+    waves: list[list[Order]] = []
+    cursor = 0
+    for wsz in wave_sizes:
+        waves.append(list(draft_inst.orders[cursor : cursor + wsz]))
+        cursor += wsz
+
+    all_t0 = P_f <= 1e-9 or len(waves) <= 1
+    if all_t0:
+        wave_arrivals = [0 for _ in waves]
+        next_unscheduled = len(waves)
+        init_orders = tuple(Order(o.order_id, o.recipe_id, 0, 100_000) for o in draft_inst.orders)
+    else:
+        t1 = max(20, int(round(dt_target * min(1.35, 1.00 + 0.35 * (len(waves[0]) - 2)))))
+        wave_arrivals = [0, t1]
+        next_unscheduled = 2
+        init_list: list[Order] = []
+        for wi, w in enumerate(waves):
+            arr = 0 if wi == 0 else (t1 if wi == 1 else 90_000)
+            for o in w:
+                init_list.append(Order(o.order_id, o.recipe_id, arr, 100_000))
+        init_orders = tuple(init_list)
+
+    env = KitchenEnv(
+        replace(draft_inst, orders=init_orders, horizon_tick=100_000),
+        early_stop=False,
+        max_actions=act_cap,
+        max_turns=act_cap,
+    )
+    pol = OnlineMPCPolicy(time_limit_s=1.0, solver_seed=solver_seed)
+    pol.reset()
+    sctx = env.static_context()
+
+    witness_actions_raw: list[tuple[int, int, ToolCall]] = []
+    serve_ticks: dict[str, int] = {}
+    dt_step = max(18, int(round(dt_target)))
+    release_cap = min(NKPR_PEAK_CAP, 5)
+
+    while not env.terminated:
+        if next_unscheduled < len(waves) and env.tick >= wave_arrivals[-1]:
+            active_cnt = sum(1 for os_ in env.orders.values() if os_.status == "ACTIVE")
+            if active_cnt + len(waves[next_unscheduled]) <= release_cap:
+                t_rel = max(env.tick + 1, wave_arrivals[-1] + dt_step)
+                wave_arrivals.append(t_rel)
+                for wo in waves[next_unscheduled]:
+                    env.orders[wo.order_id].order = replace(env.orders[wo.order_id].order, arrival_tick=t_rel)
+                next_unscheduled += 1
+
+        batch = pol.choose(sctx, env.dynamic_state())
+        out = env.step_batch(batch)
+        for a in out.actions:
+            if a.status == "done":
+                witness_actions_raw.append((int(a.start_tick), int(a.end_tick), ToolCall(a.name, dict(a.arguments))))
+                if a.name == "serve":
+                    serve_ticks[a.arguments["order_id"]] = a.end_tick
+            elif a.status == "invalid":
+                return {"ok": False, "reason": f"invalid_action:{a.name}:{a.reason_code}"}
+
+    if next_unscheduled < len(waves):
+        return {"ok": False, "reason": f"unscheduled_waves:{next_unscheduled}/{len(waves)}"}
+    if len(serve_ticks) != len(draft_inst.orders):
+        return {"ok": False, "reason": f"served={len(serve_ticks)}/{len(draft_inst.orders)}"}
+    if env.burn_count > 0 or env.invalid_count > 0:
+        return {"ok": False, "reason": f"burns={env.burn_count},invalids={env.invalid_count}"}
+
+    # Coalesce consecutive wait() calls in the stored witness trace (splitting at wave arrivals)
+    # so one-call-per-turn replay_verify_witness never triggers STALL_TURNS on 1s wait runs.
+    arrival_set = {t for t in wave_arrivals if t > 0}
+    witness_actions: list[ToolCall] = []
+    pending_wait = 0
+    for s_t, e_t, call in witness_actions_raw:
+        if call.name == "wait":
+            secs = int(call.arguments["seconds"])
+            if pending_wait > 0 and (s_t in arrival_set or pending_wait + secs > MAX_WAIT_SECONDS):
+                witness_actions.append(ToolCall("wait", {"seconds": pending_wait}))
+                pending_wait = 0
+            pending_wait += secs
+            if e_t in arrival_set:
+                witness_actions.append(ToolCall("wait", {"seconds": pending_wait}))
+                pending_wait = 0
+        else:
+            if pending_wait > 0:
+                witness_actions.append(ToolCall("wait", {"seconds": pending_wait}))
+                pending_wait = 0
+            witness_actions.append(call)
+    if pending_wait > 0:
+        witness_actions.append(ToolCall("wait", {"seconds": pending_wait}))
+
+    paced_orders: list[Order] = []
+    for wi, w in enumerate(waves):
+        arr = wave_arrivals[wi]
+        for o in w:
+            paced_orders.append(Order(o.order_id, o.recipe_id, arr, 100_000))
+    return {
+        "ok": True,
+        "wave_arrivals": wave_arrivals,
+        "paced_orders": paced_orders,
+        "serve_ticks": serve_ticks,
+        "witness_actions": witness_actions,
+    }
+
+
 def generate_nkpr_kitchen(
     N: int,
     K: int,
@@ -433,162 +549,38 @@ def generate_nkpr_kitchen(
             orders=draft_orders,
             capacities=caps,
             horizon_tick=100_000,
+            physics=frozen_physics_dict(
+                allow_speculative_preparation=allow_speculative_preparation,
+                cook_min_ticks=cook_min,
+                cook_max_ticks=cook_max,
+                burn_window_ticks=burn_window,
+            ),
         )
 
-        # Solve balanced wave schedule via deterministic single-worker CP-SAT:
-        # - For P > 0 and >=2 waves (L2..L50+): sliding-window overlapping wave CP-SAT
-        #   schedules consecutive wave pairs (w_a, w_b) against committed obstacle intervals.
-        # - For P = 0 or single wave (L1): stitch deterministic wave CP-SAT solves.
-        full_schedule: list[tuple[int, int, ToolCall]] = []
-        first_touch: dict[str, int] = {}
-        serve_ticks: dict[str, int] = {}
-        wave_statuses: list[str] = []
-        wave_arrivals: list[int] = []
-        paced_orders_list: list[Order] = []
+        # Solve a 100% causal (non-clairvoyant) schedule via rolling-horizon OnlineMPCPolicy
+        # so every generated kitchen is guaranteed partial-info solvable by construction.
+        causal_res = _run_causal_online_witness(
+            draft_inst,
+            wave_sizes,
+            dt_target,
+            act_cap,
+            P_f=P_f,
+            solver_seed=42,
+        )
+        if not causal_res.get("ok"):
+            rejections.append({
+                "candidate_id": cand_id,
+                "stage": "CAUSAL_ONLINE_MPC",
+                "reason": str(causal_res.get("reason")),
+            })
+            continue
 
-        if P_f > 1e-9 and len(wave_sizes) >= 2:
-            waves: list[list[Order]] = []
-            order_cursor = 0
-            for wsz in wave_sizes:
-                waves.append(list(draft_orders[order_cursor : order_cursor + wsz]))
-                order_cursor += wsz
-
-            r0 = solve_sliding_wave_cpsat(
-                waves[0],
-                menu,
-                rules,
-                caps,
-                time_limit_s=1.5,
-                solver_seed=42,
-                max_sojourn=None,
-            )
-            if not r0.get("ok"):
-                rejections.append({
-                    "candidate_id": cand_id,
-                    "stage": "WAVE1_CPSAT",
-                    "reason": f"status={r0.get('status')}",
-                })
-                continue
-
-            obs: dict[str, Any] = {"chef": [], "cook": {a: [] for a in APPLIANCES}, "hand": [], "plate": []}
-            committed: list[dict[str, Any]] = []
-            t1 = max(20, int(round(dt_target * min(1.35, 1.00 + 0.35 * (len(waves[0]) - 2)))))
-            wave_arrivals = [0, t1]
-            wave_failed = False
-
-            for wi in range(len(waves) - 1):
-                t_cur = wave_arrivals[wi]
-                t_next = wave_arrivals[wi + 1]
-                dt_proj = max(18, t_next - t_cur)
-                win_orders: list[Order] = [
-                    Order(o.order_id, o.recipe_id, t_cur, 100_000) for o in waves[wi]
-                ] + [
-                    Order(o.order_id, o.recipe_id, t_next, 100_000) for o in waves[wi + 1]
-                ]
-                wj = wi + 2
-                while wj < len(waves) and len(win_orders) + len(waves[wj]) <= 8:
-                    t_proj = t_next + (wj - (wi + 1)) * dt_proj
-                    win_orders.extend(
-                        Order(o.order_id, o.recipe_id, t_proj, 100_000) for o in waves[wj]
-                    )
-                    wj += 1
-
-                res_w = solve_sliding_wave_cpsat(
-                    win_orders,
-                    menu,
-                    rules,
-                    caps,
-                    obs,
-                    time_limit_s=4.0,
-                    solver_seed=42 + wi,
-                    max_sojourn=None,
-                )
-                if not res_w.get("ok"):
-                    res_w = solve_sliding_wave_cpsat(
-                        win_orders,
-                        menu,
-                        rules,
-                        caps,
-                        obs,
-                        time_limit_s=8.0,
-                        solver_seed=1042 + wi,
-                        max_sojourn=None,
-                    )
-                if not res_w.get("ok"):
-                    rejections.append({
-                        "candidate_id": cand_id,
-                        "stage": f"SLIDE_{wi + 1}_CPSAT",
-                        "reason": f"status={res_w.get('status')}",
-                    })
-                    wave_failed = True
-                    break
-                wave_statuses.append(str(res_w["status"]))
-                n_wa = len(waves[wi])
-                n_wb = len(waves[wi + 1])
-                commit_n = n_wa if wi < len(waves) - 2 else n_wa + n_wb
-                for po in res_w["per_order"][:commit_n]:
-                    committed.append(po)
-                    obs["chef"].extend(po["chef"])
-                    for app_name in APPLIANCES:
-                        obs["cook"][app_name].extend(po["cook"][app_name])
-                    obs["hand"].extend(po["hand"])
-                    obs["plate"].extend(po["plate"])
-                if wi < len(waves) - 2:
-                    wb_pos = res_w["per_order"][n_wa : n_wa + n_wb]
-                    mean_sojourn_b = sum(int(po["sv"]) - t_next for po in wb_pos) / len(wb_pos)
-                    excess = max(0.0, mean_sojourn_b - 90.0)
-                    step_b = max(18, int(round(dt_target + 0.65 * excess)))
-                    wave_arrivals.append(t_next + step_b)
-
-            if wave_failed:
-                continue
-
-            paced_orders_list = [po["order"] for po in committed]
-            first_touch = {po["order"].order_id: int(po["ft"]) for po in committed}
-            serve_ticks = {po["order"].order_id: int(po["sv"]) for po in committed}
-            full_schedule = sorted(
-                (int(s_t), int(e_t), call)
-                for po in committed
-                for s_t, e_t, call in po["sched"]
-            )
-        else:
-            offset = 0
-            wave_failed = False
-            order_cursor = 0
-            for wi, wsz in enumerate(wave_sizes):
-                wave_orders = list(draft_orders[order_cursor : order_cursor + wsz])
-                order_cursor += wsz
-                w_arr = 0 if P_f <= 1e-9 else offset
-                wave_arrivals.append(w_arr)
-                for o in wave_orders:
-                    paced_orders_list.append(Order(o.order_id, o.recipe_id, w_arr, 100_000))
-                w_res = solve_compact_wave_cpsat(
-                    wave_orders,
-                    menu,
-                    rules,
-                    caps,
-                    time_limit_s=2.0,
-                    horizon=400,
-                    solver_seed=42 + wi,
-                )
-                if not w_res.get("ok"):
-                    rejections.append({
-                        "candidate_id": cand_id,
-                        "stage": "WAVE_CPSAT",
-                        "reason": f"wave={wi} status={w_res.get('status')}",
-                    })
-                    wave_failed = True
-                    break
-                wave_statuses.append(str(w_res["status"]))
-                for oid, ft_t in w_res["first_touch"].items():
-                    first_touch[oid] = offset + int(ft_t)
-                for oid, sv_t in w_res["serve_ticks"].items():
-                    serve_ticks[oid] = offset + int(sv_t)
-                for s_t, e_t, call in w_res["schedule"]:
-                    full_schedule.append((offset + int(s_t), offset + int(e_t), call))
-                offset += int(w_res["makespan"])
-            if wave_failed:
-                continue
+        wave_arrivals = list(causal_res["wave_arrivals"])
+        paced_orders_list = list(causal_res["paced_orders"])
+        serve_ticks = dict(causal_res["serve_ticks"])
+        first_touch = {o.order_id: int(o.arrival_tick) for o in paced_orders_list}
+        witness_actions = list(causal_res["witness_actions"])
+        wave_statuses = ["CAUSAL_ONLINE_MPC"]
 
         serial_serve_ticks: dict[str, int] | None = None
         if P_f <= 1e-9:
@@ -614,7 +606,7 @@ def generate_nkpr_kitchen(
                 Order(
                     order_id=o.order_id,
                     recipe_id=o.recipe_id,
-                    arrival_tick=0 if o.arrival_tick == 0 else max(o.arrival_tick, int(first_touch[o.order_id]) - lead_s),
+                    arrival_tick=o.arrival_tick,
                     deadline_tick=int(serve_ticks[o.order_id]) + pad_s,
                 )
                 for o in paced_orders_list
@@ -622,12 +614,29 @@ def generate_nkpr_kitchen(
         horizon_tick = max(o.deadline_tick for o in final_orders)
         inst = replace(draft_inst, orders=final_orders, horizon_tick=horizon_tick)
 
-        arrival_ints = tuple(sorted({o.arrival_tick for o in final_orders if o.arrival_tick > 0}))
-        witness_actions = schedule_to_actions(full_schedule, interrupt_ticks=arrival_ints)
         rep = replay_verify_witness(inst, witness_actions)
         if not rep["ok"]:
             rejections.append({"candidate_id": cand_id, "stage": "WITNESS_REPLAY", "reason": str(rep.get("reason"))})
             continue
+
+        # Certify that live non-clairvoyant OnlineMPCPolicy clears 100% on the final tight-deadline instance
+        # (prevents fragile tie-break / oven-slot traps between loose-deadline generation and tight-deadline play).
+        if P_f > 1e-9:
+            from .env import KitchenEnv
+
+            env_chk = KitchenEnv(inst, early_stop=False, max_actions=act_cap, max_turns=act_cap)
+            pol_chk = OnlineMPCPolicy(time_limit_s=1.0, solver_seed=42)
+            pol_chk.reset()
+            sctx_chk = env_chk.static_context()
+            while not env_chk.terminated:
+                env_chk.step_batch(pol_chk.choose(sctx_chk, env_chk.dynamic_state()))
+            if not (env_chk.full_clear and env_chk.burn_count == 0 and env_chk.invalid_count == 0):
+                rejections.append({
+                    "candidate_id": cand_id,
+                    "stage": "ONLINE_MPC_GATE",
+                    "reason": f"served={env_chk.served_count}/{N},burns={env_chk.burn_count},inv={env_chk.invalid_count}",
+                })
+                continue
 
         cooked_cnt = sum(sum(1 for it in menu[o.recipe_id].ingredients if it.cook is not None) for o in final_orders)
         total_slots = sum(caps.values())
@@ -673,7 +682,7 @@ def generate_nkpr_kitchen(
                 "wave_arrival_ticks": list(wave_arrivals),
                 "wave_cadence_s": round(dt_target, 2),
                 "max_actions": act_cap,
-                "arrival_profile": "v4_nkpr_2wave_overlap_cpsat",
+                "arrival_profile": "v4_nkpr_causal_online_mpc",
                 "allow_speculative_preparation": allow_speculative_preparation,
             },
             "accepted_candidate_id": cand_id,
@@ -681,7 +690,7 @@ def generate_nkpr_kitchen(
             "rejection_counts": rejection_counts,
             "rejections_sample": rejections[:25],
             "solver_environment": {
-                "witness": "deterministic_wave_cpsat",
+                "witness": "causal_online_mpc",
                 "wave_statuses": wave_statuses,
                 "ortools_version": ORTOOLS_VERSION,
             },
