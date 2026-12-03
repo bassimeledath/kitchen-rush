@@ -474,7 +474,12 @@ class NaiveGreedyPolicy(ReferencePolicy):
         menu = static_ctx["menu"]
         active = sorted(
             [o for o in dyn["orders"] if o["status"] == "ACTIVE"],
-            key=lambda o: (o["deadline_tick"], o["order_id"]),
+            key=lambda o: (
+                int(o["deadline_tick"]),
+                int(o["arrival_tick"]),
+                int(o["order_id"][1:]) if o["order_id"][1:].isdigit() else 0,
+                o["order_id"],
+            ),
         )
         if not active:
             return _idle_wait_batch(dyn)
@@ -1031,7 +1036,7 @@ class OnlineMPCPolicy(ReferencePolicy):
 
         active = sorted(
             [o for o in dyn["orders"] if o["status"] == "ACTIVE"],
-            key=lambda o: o["order_id"],
+            key=lambda o: (int(o["arrival_tick"]), int(o["order_id"][1:]) if o["order_id"][1:].isdigit() else 0, o["order_id"]),
         )
         if not active:
             return []
@@ -1312,7 +1317,12 @@ class OnlineMPCPolicy(ReferencePolicy):
         tick = int(dyn["tick"])
         active = sorted(
             [o for o in dyn["orders"] if o["status"] == "ACTIVE"],
-            key=lambda o: (o["deadline_tick"], o["order_id"]),
+            key=lambda o: (
+                int(o["deadline_tick"]),
+                int(o["arrival_tick"]),
+                int(o["order_id"][1:]) if o["order_id"][1:].isdigit() else 0,
+                o["order_id"],
+            ),
         )
         for o in active:
             if any(h["kind"] == "dish" and h["recipe_id"] == o["recipe_id"] for h in dyn["hands"]):

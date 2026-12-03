@@ -65,8 +65,8 @@ NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 1
 NKPR_PAD_MAX_TICKS = 32
 NKPR_PAD_MIN_TICKS = 4
-NKPR_PAD_CUTOFF_P = 0.74
-NKPR_PAD_EXPONENT = 0.90
+NKPR_PAD_CUTOFF_P = 0.78
+NKPR_PAD_EXPONENT = 2.00
 NKPR_LEAD_MAX_TICKS = 12
 NKPR_WAVE_OVERLAP_SCALE_TICKS = 36
 NKPR_WAVE_OVERLAP_CAP_TICKS = 22
@@ -163,10 +163,11 @@ def burn_window_for_p(P: float) -> int:
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above CP-SAT serve_tick) as a continuous decay of P in [0, 1] (32s -> 18s -> 10s -> 6s -> 3s -> 1s -> 0s)."""
+    """Per-order deadline pad (seconds above causal serve_tick) as a smooth concave decay of P in [0, 1] (32 -> 26 -> 19 -> 13 -> 9 -> 5 -> 4s)."""
     p = float(P)
-    rem = max(0.0, 1.0 - p / NKPR_PAD_CUTOFF_P)
-    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * (rem ** NKPR_PAD_EXPONENT))))
+    frac = min(1.0, max(0.0, p / NKPR_PAD_CUTOFF_P))
+    rem = max(0.0, 1.0 - (frac ** NKPR_PAD_EXPONENT))
+    return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * rem)))
 
 
 def wave_overlap_for_p(P: float) -> int:
