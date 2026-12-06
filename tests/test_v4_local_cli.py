@@ -1,4 +1,4 @@
-"""Offline tests for scripts/local_cli_smoke_v4.py (claude, codex, gemini local CLI transports)."""
+"""Offline tests for scripts/local_cli_smoke_v4.py."""
 
 from __future__ import annotations
 
@@ -29,10 +29,12 @@ class TestV4LocalCLISmoke(unittest.TestCase):
         self.assertEqual((g.backend, g.model, g.effort), ("gemini", "gemini-2.5-pro", None))
         x = cli_smoke.parse_cli_model_spec("codex:gpt-6.2-sol:medium")
         self.assertEqual((x.backend, x.model, x.effort), ("codex", "gpt-6.2-sol", "medium"))
+        p = cli_smoke.parse_cli_model_spec("copilot")
+        self.assertEqual((p.model, p.effort), ("gpt-6.2-sol", None))
         with self.assertRaises(ValueError):
             cli_smoke.parse_cli_model_spec("unknown:foo")
 
-    def test_subprocess_command_shapes_and_parsing_for_all_three_clis(self) -> None:
+    def test_subprocess_command_shapes_and_parsing_for_existing_clis(self) -> None:
         seen_cmds: dict[str, list[str]] = {}
 
         def _fake_runner(backend: str):
@@ -109,6 +111,69 @@ class TestV4LocalCLISmoke(unittest.TestCase):
         with self.assertRaises(OSError):
             cli_smoke.LocalCLITransport(cs_g, dry_run=False, runner_fn=_nonzero_runner)(http_body, 10)
 
+    def test_copilot_subprocess_parses_tool_calls_and_records_usage(self) -> None:
+        spec = cli_smoke.parse_cli_model_spec(
+            "copilot:gemini-4-neon:low", bin_overrides={"copilot": "/fake/copilot"},
+        )
+        self.assertEqual(spec.setup_key, "cli:copilot:gemini-4-neon:low")
+
+        def fake_runner(
+            cmd: list[str], stdin: str, timeout: int, cwd: Path,
+        ) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(cmd[0], "/fake/copilot")
+            self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-4-neon")
+            self.assertEqual(cmd[cmd.index("--reasoning-effort") + 1], "low")
+            self.assertEqual(cmd[cmd.index("-p") + 1], "")
+            self.assertIn("--available-tools=__kitchenrush_no_tools__", cmd)
+            self.assertIn("You are a chef.", stdin)
+            self.assertIn('{"tick":0}', stdin)
+            self.assertIn("Available tool schemas", stdin)
+            usage_path = Path(cmd[cmd.index("--usage-output-file") + 1])
+            self.assertEqual(usage_path.parent, cwd)
+            usage_path.write_text(json.dumps({
+                "modelMetrics": {"gemini-4-neon": {"usage": {
+                    "inputTokens": 135,
+                    "outputTokens": 28,
+                    "cacheReadTokens": 10,
+                    "cacheWriteTokens": 20,
+                    "reasoningTokens": 7,
+                }}},
+                "aiCreditsStatus": "partial",
+                "totalNanoAiu": 2100000000,
+            }), encoding="utf-8")
+            payload = {"tool_calls": [{"name": "wait", "arguments_json": '{"seconds":5}'}]}
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"```json\n{json.dumps(payload)}\n```", stderr="",
+            )
+
+        request = {"messages": [
+            {"role": "system", "content": "You are a chef."},
+            {"role": "user", "content": '{"tick":0}'},
+        ]}
+        _, response = cli_smoke.LocalCLITransport(spec, runner_fn=fake_runner)(request, 30)
+        self.assertEqual(response["provider"], "local-cli:copilot")
+        calls = response["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"], {"name": "wait", "arguments": '{"seconds":5}'})
+        usage = response["usage"]
+        self.assertEqual((usage["prompt_tokens"], usage["completion_tokens"]), (135, 28))
+        self.assertEqual(
+            usage["prompt_tokens_details"], {"cached_tokens": 10, "cache_write_tokens": 20},
+        )
+        self.assertEqual(usage["completion_tokens_details"], {"reasoning_tokens": 7})
+        self.assertEqual(usage["copilot_total_nano_aiu"], 2100000000)
+        self.assertEqual(usage["copilot_ai_credits_status"], "partial")
+        self.assertNotIn("cost", usage)
+
+        def no_usage(
+            cmd: list[str], stdin: str, timeout: int, cwd: Path,
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"tool_calls":[]}', stderr="")
+
+        _, response = cli_smoke.LocalCLITransport(spec, runner_fn=no_usage)(request, 30)
+        self.assertIsNone(response["usage"]["prompt_tokens"])
+        self.assertIsNone(response["usage"]["copilot_total_nano_aiu"])
+
     def test_end_to_end_dry_run_campaign_verifies_and_reports(self) -> None:
         inst, val = generate_kitchen(2, 0.4, 0.5, seed=41000, max_candidates=40, time_limit_s=5.0)
         with tempfile.TemporaryDirectory() as td:
@@ -116,25 +181,28 @@ class TestV4LocalCLISmoke(unittest.TestCase):
             inst_root = root / "instances"
             save_instance(inst_root, inst, val)
             cdir = root / "camp_cli"
+            copilot = cli_smoke.parse_cli_model_spec("copilot:gemini-4-neon:low")
             adapters = [
                 cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("claude:sonnet:medium"), dry_run=True),
                 cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("codex:gpt-6.2-sol:medium"), dry_run=True),
                 cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("gemini:gemini-2.5-pro"), dry_run=True),
+                cli_smoke.make_cli_adapter(copilot, dry_run=True),
             ]
             # Codex C4: dry-run adapters have distinct setup_key + execution_mode and cannot resume as live adapters
             live_adapters = [
                 cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("claude:sonnet:medium"), dry_run=False),
                 cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("codex:gpt-6.2-sol:medium"), dry_run=False),
                 cli_smoke.make_cli_adapter(cli_smoke.parse_cli_model_spec("gemini:gemini-2.5-pro"), dry_run=False),
+                cli_smoke.make_cli_adapter(copilot, dry_run=False),
             ]
             manifest = create_campaign(cdir, campaign_id="smoke_cli", instances=[inst], adapters=adapters, campaign_cap_usd=0.0, instances_root=inst_root)
             with self.assertRaises(ValueError):
                 resume_campaign(cdir, instances_root=inst_root, adapters=live_adapters, verbose=False)
             resume_campaign(cdir, instances_root=inst_root, adapters=adapters, verbose=False)
             ver = verify_campaign(cdir, instances_root=inst_root)
-            self.assertEqual(ver["counts"]["planned"], 3)
-            self.assertEqual(ver["counts"]["verified"], 3)
-            self.assertEqual(ver["counts"]["scorable"], 3)
+            self.assertEqual(ver["counts"]["planned"], 4)
+            self.assertEqual(ver["counts"]["verified"], 4)
+            self.assertEqual(ver["counts"]["scorable"], 4)
             for rep in ver["reports"]:
                 self.assertEqual(rep["terminal"], "full_clear", rep)
             db = cdir / "index.sqlite"
@@ -143,6 +211,7 @@ class TestV4LocalCLISmoke(unittest.TestCase):
             self.assertIn("cli-mock:claude:sonnet:medium", md)
             self.assertIn("cli-mock:codex:gpt-6.2-sol:medium", md)
             self.assertIn("cli-mock:gemini:gemini-2.5-pro", md)
+            self.assertIn("cli-mock:copilot:gemini-4-neon:low", md)
 
 
 if __name__ == "__main__":

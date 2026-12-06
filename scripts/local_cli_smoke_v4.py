@@ -3,7 +3,7 @@
 
 Drives real Kitchen Rush v4 episodes through the full frozen harness
 (KitchenEnv -> EpisodeRecorder -> verify_campaign -> SQLite index -> REPORT.md)
-using local subscription CLIs (`claude`, `codex`, `gemini`) instead of HTTP API
+using local subscription CLIs (`claude`, `codex`, `gemini`, `copilot`) instead of OpenRouter API
 calls. Intended strictly for local development & smoke testing (non-canonical
 compared to OpenRouter API campaigns).
 
@@ -15,6 +15,11 @@ Examples:
   python scripts/local_cli_smoke_v4.py \
       --models claude:sonnet:medium,codex:gpt-6.2-sol:medium,gemini:gemini-2.5-pro \
       --levels L1 --seeds-per-level 1
+
+  # Live run with three models billed through GitHub Copilot:
+  python scripts/local_cli_smoke_v4.py \
+      --models copilot:gpt-6.2-sol:low,copilot:claude-opus-5.5:low,copilot:gemini-4-neon:low \
+      --levels L1 --seeds-per-level 1 --include-baselines ""
 """
 
 from __future__ import annotations
@@ -36,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from kitchenrush.v4.adapters import ModelSpec, OpenRouterToolAdapter, PolicyAdapter  # noqa: E402
-from kitchenrush.v4.generator import generate_kitchen, generate_level_kitchen, load_instance, save_instance  # noqa: E402
+from kitchenrush.v4.generator import generate_level_kitchen, load_instance, save_instance  # noqa: E402
 from kitchenrush.v4.heuristics import make_online_policy  # noqa: E402
 from kitchenrush.v4.index import build_index  # noqa: E402
 from kitchenrush.v4.metrics import format_markdown_report, summarize_from_db  # noqa: E402
@@ -72,7 +77,7 @@ CLI_TOOL_CALL_SCHEMA: dict[str, Any] = {
 
 @dataclass(frozen=True)
 class CLIBackendSpec:
-    backend: str  # "claude" | "codex" | "gemini"
+    backend: str  # "claude" | "codex" | "gemini" | "copilot"
     model: str
     effort: str | None = None
     binary: str | None = None
@@ -97,6 +102,7 @@ def parse_cli_model_spec(raw: str, *, bin_overrides: dict[str, str] | None = Non
         "claude": ("sonnet", "medium"),
         "codex": ("gpt-6.2-sol", "medium"),
         "gemini": ("gemini-2.5-pro", None),
+        "copilot": ("gpt-6.2-sol", None),
     }
     if backend not in defaults:
         raise ValueError(f"Unsupported CLI backend {backend!r}; expected one of {sorted(defaults)}")
@@ -243,7 +249,7 @@ def _normalize_cli_tool_calls(payload: dict[str, Any] | None, turn_seq: int) -> 
 
 
 class LocalCLITransport:
-    """Pluggable OpenRouterToolAdapter transport backed by local `claude`, `codex`, or `gemini` CLIs."""
+    """Pluggable OpenRouterToolAdapter transport backed by local model CLIs."""
 
     def __init__(
         self,
@@ -266,6 +272,7 @@ class LocalCLITransport:
                 "claude": "Install Claude Code CLI and run `claude /login`.",
                 "codex": "Install Codex CLI (`brew install --cask codex`) and run `codex login`.",
                 "gemini": "Install Gemini CLI (`npm install -g @google/gemini-cli` or `brew install gemini-cli`) and sign in.",
+                "copilot": "Install GitHub Copilot CLI and run `copilot login`.",
             }
             raise FileNotFoundError(
                 f"Local CLI binary {self.cli_spec.backend!r} not found on PATH. {hints.get(self.cli_spec.backend, '')}"
@@ -483,6 +490,68 @@ class LocalCLITransport:
         }
         return parsed, usage, proc.stdout[:1000]
 
+    def _invoke_copilot(
+        self, system_prompt: str, user_prompt: str, timeout: int, tmp_dir: Path,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
+        usage_path = tmp_dir / "copilot_usage.json"
+        cmd = [
+            self.resolve_binary(),
+            "--model", self.cli_spec.model,
+            "--silent",
+            "--no-custom-instructions",
+            "--no-ask-user",
+            "--disable-builtin-mcps",
+            "--available-tools=__kitchenrush_no_tools__",
+            "--sync-session=off",
+            "--usage-output-file", str(usage_path),
+            "-p", "",
+        ]
+        if self.cli_spec.effort:
+            cmd.extend(["--reasoning-effort", self.cli_spec.effort])
+
+        # An empty -p makes Copilot read the prompt from stdin, including long transcripts.
+        combined_prompt = f"[SYSTEM]\n{system_prompt}\n\n[USER]\n{user_prompt}"
+        proc = self._run_subprocess(cmd, combined_prompt, timeout, tmp_dir)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:400]
+            raise RuntimeError(f"copilot CLI exited {proc.returncode}: {detail}")
+
+        report: dict[str, Any] = {}
+        if usage_path.exists():
+            try:
+                data = json.loads(usage_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Invalid Copilot CLI usage JSON: {exc}") from exc
+            if not isinstance(data, dict):
+                raise RuntimeError("Copilot CLI usage report must be a JSON object")
+            report = data
+
+        models = report.get("modelMetrics")
+        metrics = list(models.values()) if isinstance(models, dict) else []
+
+        def token_total(key: str) -> int | None:
+            total = 0
+            for entry in metrics:
+                tokens = entry.get("usage") if isinstance(entry, dict) else None
+                value = tokens.get(key) if isinstance(tokens, dict) else None
+                if type(value) is not int or value < 0:
+                    return None
+                total += value
+            return total if metrics else None
+
+        usage = {
+            "prompt_tokens": token_total("inputTokens"),
+            "completion_tokens": token_total("outputTokens"),
+            "prompt_tokens_details": {
+                "cached_tokens": token_total("cacheReadTokens"),
+                "cache_write_tokens": token_total("cacheWriteTokens"),
+            },
+            "completion_tokens_details": {"reasoning_tokens": token_total("reasoningTokens")},
+            "copilot_ai_credits_status": report.get("aiCreditsStatus"),
+            "copilot_total_nano_aiu": report.get("totalNanoAiu"),
+        }
+        return _extract_json_object(proc.stdout), usage, proc.stdout[:1000]
+
     def _dry_run_response(self, http_body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
         """Deterministic offline mock responder that drives SmartOnlinePolicy from the prompt JSON."""
         messages = http_body.get("messages") or []
@@ -545,6 +614,10 @@ class LocalCLITransport:
                         parsed, usage, raw_preview = self._invoke_codex(system_prompt, user_prompt, timeout, tmp_dir)
                     elif self.cli_spec.backend == "gemini":
                         parsed, usage, raw_preview = self._invoke_gemini(system_prompt, user_prompt, timeout, tmp_dir)
+                    elif self.cli_spec.backend == "copilot":
+                        parsed, usage, raw_preview = self._invoke_copilot(
+                            system_prompt, user_prompt, timeout, tmp_dir,
+                        )
                     else:
                         raise ValueError(f"Unsupported backend {self.cli_spec.backend!r}")
             except subprocess.TimeoutExpired as exc:
@@ -607,12 +680,12 @@ def make_cli_adapter(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Local CLI smoke-test runner for Kitchen Rush v4 (claude / codex / gemini CLIs, zero API keys)"
+        description="Kitchen Rush v4 local CLI smoke tests (claude / codex / gemini / copilot)"
     )
     parser.add_argument(
         "--models",
         default="claude:sonnet:medium,codex:gpt-6.2-sol:medium,gemini:gemini-2.5-pro",
-        help="Comma-separated list of <backend>[:<model>[:<effort>]] (backends: claude, codex, gemini)",
+        help="Comma-separated <backend>[:<model>[:<effort>]] (claude, codex, gemini, copilot)",
     )
     parser.add_argument(
         "--include-baselines",
@@ -641,6 +714,7 @@ def main() -> None:
     parser.add_argument("--claude-bin", default=None, help="Optional override path for claude binary")
     parser.add_argument("--codex-bin", default=None, help="Optional override path for codex binary")
     parser.add_argument("--gemini-bin", default=None, help="Optional override path for gemini binary")
+    parser.add_argument("--copilot-bin", help="Optional override path for copilot binary")
     parser.add_argument(
         "--skip-missing-cli",
         action="store_true",
@@ -655,7 +729,12 @@ def main() -> None:
 
     bin_overrides = {
         k: v
-        for k, v in (("claude", args.claude_bin), ("codex", args.codex_bin), ("gemini", args.gemini_bin))
+        for k, v in (
+            ("claude", args.claude_bin),
+            ("codex", args.codex_bin),
+            ("gemini", args.gemini_bin),
+            ("copilot", args.copilot_bin),
+        )
         if v
     }
 
