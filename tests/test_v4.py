@@ -143,14 +143,26 @@ class TestV4Engine(unittest.TestCase):
         self.assertEqual(env.step_batch([ToolCall("serve", {"order_id": "O1"})]).actions[0].reason_code, RC_NO_MATCHING_DISH)
         self.assertEqual(env.step_batch([ToolCall("discard", {"item": "beef"})]).actions[0].reason_code, RC_NOT_HOLDING)
 
-        # Fill 4 hands -> NO_FREE_HAND, NO_CHOP_NEEDED, NO_COOK_NEEDED, WRONG_INPUT_STATE, PLATE_EXTRA
+        # Default env has unlimited hands (max_hands=None -> no artificial 4-hand cap)
+        self.assertIsNone(env.static_context()["max_hands"])
+        self.assertIsNone(env.dynamic_state()["free_hands"])
         env.step_batch([
             ToolCall("collect", {"ingredient": "beef"}),
             ToolCall("collect", {"ingredient": "bun"}),
             ToolCall("collect", {"ingredient": "tomato"}),
             ToolCall("collect", {"ingredient": "cheese"}),
         ])
-        self.assertEqual(env.step_batch([ToolCall("collect", {"ingredient": "beef"})]).actions[0].reason_code, RC_NO_FREE_HAND)
+        self.assertEqual(len(env.hands), 4)
+        # Explicit max_hands=4 still raises NO_FREE_HAND when full
+        capped_env = KitchenEnv(inst, early_stop=False, max_hands=4)
+        capped_env.step_batch([
+            ToolCall("collect", {"ingredient": "beef"}),
+            ToolCall("collect", {"ingredient": "bun"}),
+            ToolCall("collect", {"ingredient": "tomato"}),
+            ToolCall("collect", {"ingredient": "cheese"}),
+        ])
+        self.assertEqual(capped_env.dynamic_state()["free_hands"], 0)
+        self.assertEqual(capped_env.step_batch([ToolCall("collect", {"ingredient": "beef"})]).actions[0].reason_code, RC_NO_FREE_HAND)
         self.assertEqual(env.step_batch([ToolCall("chop", {"ingredient": "bun"})]).actions[0].reason_code, RC_NO_CHOP_NEEDED)
         self.assertEqual(env.step_batch([ToolCall("cook", {"ingredient": "bun"})]).actions[0].reason_code, RC_NO_COOK_NEEDED)
         env.step_batch([ToolCall("chop", {"ingredient": "tomato"})])

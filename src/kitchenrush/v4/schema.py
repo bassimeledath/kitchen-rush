@@ -21,7 +21,7 @@ REASON_CODE_VERSION = "rc-v4.2"
 # Frozen Physics Constants (kpr-v1, Phase-0 Verified; 1 tick = 1 second)
 # =============================================================================
 TICK_SECONDS = 1.0
-MAX_HANDS = 4
+MAX_HANDS: int | None = None
 DUR_SHORT = 1        # collect, cook, collect_cooked, serve, discard
 DUR_LONG = 2         # chop, plate
 COOK_MIN_TICKS = 80  # 80s..120s unattended cooking (fits in single wait(120))
@@ -361,6 +361,7 @@ def frozen_physics_dict(
     cook_min_ticks: int = COOK_MIN_TICKS,
     cook_max_ticks: int = COOK_MAX_TICKS,
     burn_window_ticks: int = BURN_WINDOW_TICKS,
+    max_hands: int | None = MAX_HANDS,
 ) -> dict[str, Any]:
     return {
         "protocol": PROTOCOL,
@@ -370,7 +371,7 @@ def frozen_physics_dict(
         "tick_seconds": TICK_SECONDS,
         "grid_size": GRID_SIZE,
         "chef_start": list(CHEF_START),
-        "max_hands": MAX_HANDS,
+        "max_hands": max_hands,
         "dur_short": DUR_SHORT,
         "dur_long": DUR_LONG,
         "cook_min_ticks": int(cook_min_ticks),
@@ -413,7 +414,7 @@ def _tool(name: str, description: str, properties: dict[str, Any], required: lis
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     _tool(
         "collect",
-        "Collect 1 RAW unit of an ingredient into an empty hand slot (1s). Must be needed by an unmatched active order.",
+        "Collect 1 RAW unit of an ingredient into your hands (1s). Must be needed by an unmatched active order.",
         {"ingredient": {"type": "string", "enum": list(ALL_INGREDIENTS)}},
         ["ingredient"],
     ),
@@ -434,7 +435,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     ),
     _tool(
         "collect_cooked",
-        "Lift a READY, unburned cooked item off its appliance into an empty hand slot (1s; frees slot immediately).",
+        "Lift a READY, unburned cooked item off its appliance into your hands (1s; frees slot immediately).",
         {
             "ingredient": {"type": "string", "enum": list(ALL_INGREDIENTS)},
             "slot_id": {"type": "string", "description": "Optional stable slot ID such as 'pan:0'."},
@@ -480,7 +481,7 @@ RULES_TEXT = (
     "- You may emit 1 to 8 sequential tool calls per turn. A batch interrupts (canceling remaining unexecuted calls) "
     "ONLY on: invalid_action, order_arrived, burned, order_expired, or terminal. Normal cooking-ready events do NOT interrupt.\n"
     "- `wait(seconds)` runs atomically for the full requested integer seconds (1..120).\n"
-    "- You have 4 hand slots. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
+    "- Hands have no fixed slot cap. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
     "prepared ingredients for that recipe with NO extra unplated items (already-plated dishes in hand are allowed).\n"
     "- Certified non-speculative mode: you may only collect, chop, cook, or plate for currently ACTIVE unmatched orders.\n"
     "- `collect_cooked` requires the item to be READY (ready_tick <= tick < burn_tick) when called; lifting frees the slot immediately. "
@@ -495,10 +496,10 @@ RULES_TEXT = (
 )
 
 RULES_TEXT_SPECULATIVE = RULES_TEXT.replace(
-    "- You have 4 hand slots. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
+    "- Hands have no fixed slot cap. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
     "prepared ingredients for that recipe with NO extra unplated items (already-plated dishes in hand are allowed).\n"
     "- Certified non-speculative mode: you may only collect, chop, cook, or plate for currently ACTIVE unmatched orders.\n",
-    "- You have 4 hand slots. `plate(recipe_id)` requires holding the exact prepared ingredients for that recipe "
+    "- Hands have no fixed slot cap. `plate(recipe_id)` requires holding the exact prepared ingredients for that recipe "
     "with NO extra unplated items (already-plated dishes in hand are allowed).\n"
     "- Speculative preparation mode: you may collect, chop, cook, or plate ingredients in advance of future order arrivals; "
     "you may only serve currently ACTIVE orders.\n",

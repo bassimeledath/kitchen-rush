@@ -51,6 +51,7 @@ from .schema import (
 
 VALID_TOOLS = frozenset({"collect", "chop", "cook", "collect_cooked", "plate", "serve", "discard", "wait"})
 DISCARD_STATE_ORDER = {"RAW": 0, "CHOPPED": 1, "COOKED": 2}
+_UNSET: Any = object()
 
 
 @dataclass
@@ -211,12 +212,18 @@ class KitchenEnv:
         max_actions: int = MAX_ACTIONS,
         max_turns: int = MAX_TURNS,
         stall_turns: int = STALL_TURNS,
+        max_hands: int | None = _UNSET,
     ) -> None:
         self.instance = instance
         self.early_stop = early_stop
         self.max_actions = max_actions
         self.max_turns = max_turns
         self.stall_turns = stall_turns
+        if max_hands is _UNSET:
+            phys = instance.physics if isinstance(instance.physics, dict) else {}
+            self.max_hands: int | None = phys.get("max_hands", MAX_HANDS)
+        else:
+            self.max_hands = max_hands
 
         self.tick: int = 0
         self.chef_station: str = "center"
@@ -224,7 +231,7 @@ class KitchenEnv:
         self.chef_activity: str = "idle"
         self.chef_activity_call: str | None = None
 
-        self.hands: list[str] = []  # ordered list of item_id / dish_id (len <= 4)
+        self.hands: list[str] = []  # ordered list of item_id / dish_id
         self.items: dict[str, ItemRecord] = {}
         self.dishes: dict[str, DishRecord] = {}
         self.slots: dict[str, SlotRecord] = {}
@@ -362,7 +369,7 @@ class KitchenEnv:
                 "discard": DUR_SHORT,
                 "invalid_penalty": INVALID_PENALTY_TICKS,
             },
-            "max_hands": MAX_HANDS,
+            "max_hands": self.max_hands,
             "max_batch_calls": MAX_BATCH_CALLS,
             "allow_speculative_preparation": self.instance.allow_speculative_preparation,
             "appliance_slots": {app: self.instance.capacities[app] for app in APPLIANCES},
@@ -424,7 +431,7 @@ class KitchenEnv:
             "tick": self.tick,
             "chef": {"cell": list(self.chef_cell), "station": self.chef_station},
             "hands": hands_view,
-            "free_hands": MAX_HANDS - len(self.hands),
+            "free_hands": None if self.max_hands is None else (self.max_hands - len(self.hands)),
             "slots": slots_view,
             "orders": visible_orders,
             "more_orders_pending": any(os_.status == "PENDING" for os_ in self.orders.values()),
@@ -752,8 +759,8 @@ class KitchenEnv:
                 return self._fail_call(call_idx, call_id, call, RC_BAD_ARGUMENTS, "ingredient string required", events_out, changes_out)
             if ing not in self.instance.ingredient_rules:
                 return self._fail_call(call_idx, call_id, call, RC_UNKNOWN_INGREDIENT, f"unknown ingredient {ing!r}", events_out, changes_out)
-            if len(self.hands) >= MAX_HANDS:
-                return self._fail_call(call_idx, call_id, call, RC_NO_FREE_HAND, "hands full (4/4)", events_out, changes_out)
+            if self.max_hands is not None and len(self.hands) >= self.max_hands:
+                return self._fail_call(call_idx, call_id, call, RC_NO_FREE_HAND, f"hands full ({len(self.hands)}/{self.max_hands})", events_out, changes_out)
             if not self._capped_supply_allows(ing, "collect"):
                 return self._fail_call(call_idx, call_id, call, RC_NOT_NEEDED, f"{ing} not needed by unmatched active orders", events_out, changes_out)
 
@@ -897,8 +904,8 @@ class KitchenEnv:
             ]
             if not ready_slots:
                 return self._fail_call(call_idx, call_id, call, RC_NOT_READY, f"{ing} is still cooking", events_out, changes_out)
-            if len(self.hands) >= MAX_HANDS:
-                return self._fail_call(call_idx, call_id, call, RC_NO_FREE_HAND, "hands full (4/4)", events_out, changes_out)
+            if self.max_hands is not None and len(self.hands) >= self.max_hands:
+                return self._fail_call(call_idx, call_id, call, RC_NO_FREE_HAND, f"hands full ({len(self.hands)}/{self.max_hands})", events_out, changes_out)
 
             ready_slots.sort(key=lambda sl: (sl.burn_tick or 0, sl.slot_id.split(":", 1)[0], int(sl.slot_id.split(":", 1)[1])))
             sl = ready_slots[0]

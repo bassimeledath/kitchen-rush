@@ -15,6 +15,16 @@ def _idle_wait_batch(dyn: dict[str, Any]) -> list[ToolCall]:
     return [ToolCall("wait", {"seconds": 1})]
 
 
+def _has_free_hand(dyn: dict[str, Any]) -> bool:
+    fh = dyn.get("free_hands")
+    return fh is None or fh > 0
+
+
+def _hands_full(dyn: dict[str, Any]) -> bool:
+    fh = dyn.get("free_hands")
+    return fh is not None and fh <= 0
+
+
 def _capped_allows_from_obs(static_ctx: dict[str, Any], dyn: dict[str, Any], ing: str, op: str) -> bool:
     """Compute exact Rev-2 capped useful-supply demand check strictly from public observations."""
     if static_ctx.get("allow_speculative_preparation"):
@@ -166,7 +176,7 @@ class SequentialPolicy(ReferencePolicy):
             already = any(h["ingredient"] == ing and h["state"] == "COOKED" for h in unp) or any(
                 sl["status"] != "FREE" and sl.get("ingredient") == ing for sl in dyn["slots"]
             )
-            if not already and dyn["free_hands"] > 0 and _capped_allows_from_obs(static_ctx, dyn, ing, "collect"):
+            if not already and _has_free_hand(dyn) and _capped_allows_from_obs(static_ctx, dyn, ing, "collect"):
                 if any(sl["appliance"] == it["cook"] and sl["status"] == "FREE" for sl in dyn["slots"]):
                     return [ToolCall("collect", {"ingredient": ing})]
 
@@ -174,12 +184,12 @@ class SequentialPolicy(ReferencePolicy):
         for it in rec:
             if it["cook"] is None:
                 ing = it["ingredient"]
-                if not any(h["ingredient"] == ing for h in unp) and dyn["free_hands"] > 0 and _capped_allows_from_obs(static_ctx, dyn, ing, "collect"):
+                if not any(h["ingredient"] == ing for h in unp) and _has_free_hand(dyn) and _capped_allows_from_obs(static_ctx, dyn, ing, "collect"):
                     return [ToolCall("collect", {"ingredient": ing})]
 
         # Pick up READY items
         rdy = sorted([sl for sl in dyn["slots"] if sl["status"] == "READY"], key=lambda sl: (sl["burn_tick"], sl["slot_id"]))
-        if rdy and dyn["free_hands"] > 0:
+        if rdy and _has_free_hand(dyn):
             return [ToolCall("collect_cooked", {"ingredient": rdy[0]["ingredient"], "slot_id": rdy[0]["slot_id"]})]
 
         # Wait until next ready event (1s if nothing cooking)
@@ -259,7 +269,7 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
 
         # 5. Start unstarted cooks on free slots (unless imminent burn <= 4s)
         imminent_burn = bool(rdy_all and (rdy_all[0]["burn_tick"] - tick) <= 4)
-        if dyn["free_hands"] > 0 and not imminent_burn:
+        if _has_free_hand(dyn) and not imminent_burn:
             cands = []
             for o in active:
                 prio = self._order_priority(static_ctx, dyn, o)
@@ -274,7 +284,7 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
 
         # 6. Greedy mode: pick up any ready item urgently without smart hand reservation
         if self.mode == "greedy":
-            if rdy_all and dyn["free_hands"] > 0 and (rdy_all[0]["burn_tick"] - tick) <= 5:
+            if rdy_all and _has_free_hand(dyn) and (rdy_all[0]["burn_tick"] - tick) <= 5:
                 return [ToolCall("collect_cooked", {"ingredient": rdy_all[0]["ingredient"], "slot_id": rdy_all[0]["slot_id"]})]
 
         # 7. Select one compatible target assembly order (H2 fix: duplicate held ingredients cannot plate any recipe)
@@ -321,14 +331,14 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
             }
             target_rdy = [sl for sl in rdy_all if sl.get("ingredient") in missing_cooked]
             # Rescue urgent target cooked item before chopping (M5 fix)
-            if target_rdy and dyn["free_hands"] > 0 and (target_rdy[0]["burn_tick"] - tick) <= 5:
+            if target_rdy and _has_free_hand(dyn) and (target_rdy[0]["burn_tick"] - tick) <= 5:
                 return [ToolCall("collect_cooked", {"ingredient": target_rdy[0]["ingredient"], "slot_id": target_rdy[0]["slot_id"]})]
             # Chop any held RAW non-cookable item ONLY if target_o requires it chopped
             target_chop_noncook = {it["ingredient"] for it in rec if it["cook"] is None and it["chop"]}
             for h in unp:
                 if h["state"] == "RAW" and h["ingredient"] in target_chop_noncook and _capped_allows_from_obs(static_ctx, dyn, h["ingredient"], "chop"):
                     return [ToolCall("chop", {"ingredient": h["ingredient"]})]
-            if target_rdy and dyn["free_hands"] > 0:
+            if target_rdy and _has_free_hand(dyn):
                 return [ToolCall("collect_cooked", {"ingredient": target_rdy[0]["ingredient"], "slot_id": target_rdy[0]["slot_id"]})]
             # Collect non-cookables once all cooked items are within 8s of ready
             all_close = True
@@ -341,11 +351,11 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
             if all_close:
                 for it in rec:
                     if it["cook"] is None and not any(h["ingredient"] == it["ingredient"] for h in unp):
-                        if dyn["free_hands"] > 0 and _capped_allows_from_obs(static_ctx, dyn, it["ingredient"], "collect"):
+                        if _has_free_hand(dyn) and _capped_allows_from_obs(static_ctx, dyn, it["ingredient"], "collect"):
                             return [ToolCall("collect", {"ingredient": it["ingredient"]})]
 
         # 8. Rescue imminent burn if hand free
-        if rdy_all and dyn["free_hands"] > 0 and (rdy_all[0]["burn_tick"] - tick) <= 3:
+        if rdy_all and _has_free_hand(dyn) and (rdy_all[0]["burn_tick"] - tick) <= 3:
             return [ToolCall("collect_cooked", {"ingredient": rdy_all[0]["ingredient"], "slot_id": rdy_all[0]["slot_id"]})]
 
         # 8b. Discard deadweight/conflicting unplated items (H4 & L2 fixes)
@@ -374,7 +384,7 @@ class _PrioritizedOnlinePolicy(ReferencePolicy):
             has_cooking = any(sl["status"] == "COOKING" and sl["ready_tick"] > tick for sl in dyn["slots"])
             # Free a hand immediately if hands are full (including to rescue READY items),
             # or break cross-order hand deadlock when nothing is cooking/ready.
-            if dyn["free_hands"] == 0 or (not has_cooking and not rdy_all):
+            if _hands_full(dyn) or (not has_cooking and not rdy_all):
                 return [ToolCall("discard", {"item": unp[0]["ingredient"], "state": unp[0]["state"]})]
 
         # 9. Wait for next ready event (cap blind wait while more_orders_pending so hidden arrivals are noticed without stalling)
@@ -502,7 +512,7 @@ class NaiveGreedyPolicy(ReferencePolicy):
             r = rules[h["ingredient"]]
             if h["state"] == "RAW" and r["appliance"] and r["cookable_from"] == "CHOPPED" and _capped_allows_from_obs(static_ctx, dyn, h["ingredient"], "chop"):
                 return [ToolCall("chop", {"ingredient": h["ingredient"]})]
-        if dyn["free_hands"] > 0:
+        if _has_free_hand(dyn):
             for o in active:
                 for it in menu[o["recipe_id"]]:
                     ing = it["ingredient"]
@@ -516,7 +526,7 @@ class NaiveGreedyPolicy(ReferencePolicy):
                 if _capped_allows_from_obs(static_ctx, dyn, h["ingredient"], "chop"):
                     return [ToolCall("chop", {"ingredient": h["ingredient"]})]
         rdy = sorted([sl for sl in dyn["slots"] if sl["status"] == "READY"], key=lambda sl: (sl["burn_tick"], sl["slot_id"]))
-        if dyn["free_hands"] > 0:
+        if _has_free_hand(dyn):
             for sl in rdy:
                 if any(it["ingredient"] == sl["ingredient"] and it["cook"] for it in rec) and not any(
                     h["ingredient"] == sl["ingredient"] and h["state"] == "COOKED" for h in unp
@@ -526,7 +536,7 @@ class NaiveGreedyPolicy(ReferencePolicy):
                 if it["cook"] is None and not any(h["ingredient"] == it["ingredient"] for h in unp):
                     if _capped_allows_from_obs(static_ctx, dyn, it["ingredient"], "collect"):
                         return [ToolCall("collect", {"ingredient": it["ingredient"]})]
-        if dyn["free_hands"] == 0 and unp:
+        if _hands_full(dyn) and unp:
             return [ToolCall("discard", {"item": unp[0]["ingredient"], "state": unp[0]["state"]})]
         cooking = [sl["ready_tick"] for sl in dyn["slots"] if sl["status"] == "COOKING" and sl["ready_tick"] > tick]
         if cooking:
@@ -700,7 +710,7 @@ def run_online_pipelined_witness(
         it: dict[str, Any],
         ordered: list[dict[str, Any]],
     ) -> tuple[bool, int]:
-        if dyn["free_hands"] <= 0 or free_slot_for(dyn, it["cook"]) is None:
+        if _hands_full(dyn) or free_slot_for(dyn, it["cook"]) is None:
             return False, 10**9
         tick = dyn["tick"]
         ing = it["ingredient"]
@@ -802,7 +812,7 @@ def run_online_pipelined_witness(
             [sl for sl in dyn["slots"] if sl["status"] == "READY" and slot_owner.get(sl["slot_id"]) == focus["order_id"]],
             key=lambda sl: (sl["burn_tick"], sl["slot_id"]),
         )
-        if focus_rdy and dyn["free_hands"] > 0:
+        if focus_rdy and _has_free_hand(dyn):
             hand_owner = focus["order_id"]
             if not step(ToolCall("collect_cooked", {"ingredient": focus_rdy[0]["ingredient"], "slot_id": focus_rdy[0]["slot_id"]}), oid_hint=focus["order_id"]):
                 return _fail()
@@ -811,7 +821,7 @@ def run_online_pipelined_witness(
         # 5. Unthrottled full-slot packing across ordered active orders
         launched = False
         next_launch = 10**9
-        if dyn["free_hands"] > 0:
+        if _has_free_hand(dyn):
             for cand in ordered:
                 for it in order_cooked_needed(dyn, cand):
                     ok_now, lt = can_start_cook(dyn, cand, it, ordered)
@@ -844,7 +854,7 @@ def run_online_pipelined_witness(
             if chopped_now:
                 continue
             nc_need = order_noncook_needed(dyn, focus)
-            if nc_need and dyn["free_hands"] > 0:
+            if nc_need and _has_free_hand(dyn):
                 it = nc_need[0]
                 cost = DUR_SHORT + (DUR_LONG if it["chop"] else 0)
                 if tick + cost + 1 < min_burn:
@@ -1267,7 +1277,9 @@ class OnlineMPCPolicy(ReferencePolicy):
                     model.AddNoOverlap(ivs)
                 else:
                     model.AddCumulative(ivs, [1] * len(ivs), cap)
-        model.AddCumulative([iv for _, iv, _, _ in hand_ivs], [1] * len(hand_ivs), MAX_HANDS)
+        max_hands = static_ctx.get("max_hands", MAX_HANDS)
+        if max_hands is not None:
+            model.AddCumulative([iv for _, iv, _, _ in hand_ivs], [1] * len(hand_ivs), max_hands)
 
         for oi in range(len(active)):
             s_pl, e_pl = ord_plate_node[oi]

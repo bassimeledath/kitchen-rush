@@ -101,6 +101,7 @@ def solve_parallel_cpsat(
     solver_seed: int = 42,
     fungible: bool = True,
     allow_speculative: bool = False,
+    max_hands: int | None = MAX_HANDS,
 ) -> SolverRunRecord:
     """Exact CP-SAT formulation mirroring KitchenEnv (1 tick = 1 s) to the tick."""
     _require_ortools()
@@ -252,7 +253,8 @@ def solve_parallel_cpsat(
             else:
                 model.AddCumulative(ivs, [1] * len(ivs), cap)
 
-    model.AddCumulative([iv for _, iv, _ in hand_ivs], [1] * len(hand_ivs), MAX_HANDS)
+    if max_hands is not None:
+        model.AddCumulative([iv for _, iv, _ in hand_ivs], [1] * len(hand_ivs), max_hands)
 
     # PLATE_EXTRA: no unplated item of order oi' != oi may be held during plate(oi)
     if len(orders) > 1:
@@ -535,6 +537,7 @@ def solve_compact_wave_cpsat(
     horizon: int = 400,
     solver_seed: int = 42,
     max_wip: int | None = None,
+    max_hands: int | None = MAX_HANDS,
 ) -> dict[str, Any]:
     """Deterministic single-worker CP-SAT minimizing (makespan, sum of per-order spans).
 
@@ -652,7 +655,8 @@ def solve_compact_wave_cpsat(
             else:
                 model.AddCumulative(ivs, [1] * len(ivs), cap)
 
-    model.AddCumulative([iv for _, iv, _ in hand_ivs], [1] * len(hand_ivs), MAX_HANDS)
+    if max_hands is not None:
+        model.AddCumulative([iv for _, iv, _ in hand_ivs], [1] * len(hand_ivs), max_hands)
     if max_wip is not None and wip_ivs:
         model.AddCumulative(wip_ivs, [1] * len(wip_ivs), int(max_wip))
 
@@ -716,6 +720,7 @@ def solve_sliding_wave_cpsat(
     horizon: int | None = None,
     solver_seed: int = 42,
     max_sojourn: int | None = None,
+    max_hands: int | None = MAX_HANDS,
 ) -> dict[str, Any]:
     """Obstacle-aware CP-SAT solver for unbounded sliding-window overlapping wave pacing."""
     _require_ortools()
@@ -850,8 +855,9 @@ def solve_sliding_wave_cpsat(
             else:
                 model.AddCumulative(ivs, [1] * len(ivs), cap)
 
-    all_hand_ivs = [iv for _, iv, _, _, _ in hand_ivs] + [iv for iv, _, _, _ in fixed_hand_ivs]
-    model.AddCumulative(all_hand_ivs, [1] * len(all_hand_ivs), MAX_HANDS)
+    if max_hands is not None:
+        all_hand_ivs = [iv for _, iv, _, _, _ in hand_ivs] + [iv for iv, _, _, _ in fixed_hand_ivs]
+        model.AddCumulative(all_hand_ivs, [1] * len(all_hand_ivs), max_hands)
 
     for oi in range(len(orders)):
         pl = ord_n[oi]["plate"]
@@ -1064,7 +1070,10 @@ def solve_bounded_wip_oracle(
             else:
                 model.AddCumulative(ivs, [1] * len(ivs), cap)
 
-    model.AddCumulative([iv for _, iv, _ in hand_ivs], [1] * len(hand_ivs), MAX_HANDS)
+    phys = instance.physics if isinstance(instance.physics, dict) else {}
+    max_hands = phys.get("max_hands", MAX_HANDS)
+    if max_hands is not None:
+        model.AddCumulative([iv for _, iv, _ in hand_ivs], [1] * len(hand_ivs), max_hands)
     model.AddCumulative(wip_ivs, [1] * len(wip_ivs), int(max_wip))
 
     if len(orders) > 1:
