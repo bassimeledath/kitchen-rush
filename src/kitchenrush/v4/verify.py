@@ -76,6 +76,7 @@ from .schema import (
     rules_text_for,
     semantic_sha256,
     state_at_tick_sha256,
+    window_cap_for_pr,
 )
 
 EVALUABLE_TERMINALS = frozenset({
@@ -242,6 +243,7 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
             errs.append("NKPR P=0 sidecar missing diagnostics.serial_serve_ticks")
         else:
             pad_s = deadline_pad_for_p(instance.P)
+            win_cap = window_cap_for_pr(instance.P, instance.R)
             lead_s = arrival_lead_for_p(instance.P)
             for o in instance.orders:
                 ts = serve_ticks.get(o.order_id)
@@ -258,6 +260,10 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
                     exp_dl = max(sts + 15, ts + pad_s)
                 else:
                     exp_dl = ts + pad_s
+                    if o.deadline_tick - o.arrival_tick > win_cap:
+                        errs.append(
+                            f"NKPR order {o.order_id} window={o.deadline_tick - o.arrival_tick} > window_cap({win_cap})"
+                        )
                 if o.deadline_tick != exp_dl:
                     errs.append(f"NKPR order {o.order_id} deadline_tick={o.deadline_tick} != calibrated {exp_dl}")
         return errs

@@ -2289,7 +2289,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             seq_list, go_list, sm_list, tr_list, mpc_list = [], [], [], [], []
             orw1_list = []
             for i in range(6):
-                inst, val = generate_level_kitchen(lv, 95000 + lv_idx * 100 + i)
+                inst, val = generate_level_kitchen(lv, 95000 + i)
                 self.assertEqual(val["certification"], "NKPR_CERTIFIED")
                 self.assertEqual(validate_certified_instance(inst, val), [], f"{lv} seed {i} failed validation")
                 self.assertEqual(inst.physics["cook_min_ticks"], NKPR_COOK_MIN_TICKS)
@@ -2315,17 +2315,16 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
                         env_p.step_batch(pol_p.choose(sctx, env_p.dynamic_state()))
                     bucket.append(env_p.served_count / len(inst.orders))
 
-                # Measure pure required concurrency on first 3 seeds via exact BoundedWIPOraclePolicy(max_wip=1)
-                if i < 3:
-                    env_o = KitchenEnv(inst, max_actions=ma, max_turns=ma)
-                    pol_o = BoundedWIPOraclePolicy(inst, max_wip=1, time_limit_s=2.0)
-                    pol_o.reset()
-                    sctx = env_o.static_context()
-                    while not env_o.terminated:
-                        env_o.step_batch(pol_o.choose(sctx, env_o.dynamic_state()))
-                    self.assertEqual(env_o.invalid_count, 0, f"{pol_o.name} had invalids on {lv}")
-                    self.assertEqual(env_o.burn_count, 0, f"{pol_o.name} had burns on {lv}")
-                    orw1_list.append(env_o.served_count / len(inst.orders))
+                # Measure pure required concurrency via exact BoundedWIPOraclePolicy(max_wip=1) across all 6 paired seeds
+                env_o = KitchenEnv(inst, max_actions=ma, max_turns=ma)
+                pol_o = BoundedWIPOraclePolicy(inst, max_wip=1, time_limit_s=2.0)
+                pol_o.reset()
+                sctx = env_o.static_context()
+                while not env_o.terminated:
+                    env_o.step_batch(pol_o.choose(sctx, env_o.dynamic_state()))
+                self.assertEqual(env_o.invalid_count, 0, f"{pol_o.name} had invalids on {lv}")
+                self.assertEqual(env_o.burn_count, 0, f"{pol_o.name} had burns on {lv}")
+                orw1_list.append(env_o.served_count / len(inst.orders))
 
             stats.append({
                 "level": lv,
@@ -2413,7 +2412,7 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             seq_vals: list[float] = []
             slots_vals: list[int] = []
             for j in range(n_hi):
-                inst_hi, val_hi = generate_level_kitchen(hi_lv, 90000 + lv_num * 10 + j)
+                inst_hi, val_hi = generate_level_kitchen(hi_lv, 90000 + j)
                 self.assertEqual(val_hi["certification"], "NKPR_CERTIFIED")
                 self.assertEqual(len(inst_hi.orders), 2 * lv_num)
                 self.assertEqual(validate_certified_instance(inst_hi, val_hi), [], f"{hi_lv} failed validation")
@@ -2552,6 +2551,41 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         normal_msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "wait", "arguments": "{\"seconds\":1}"}}]}
         normal_delta = build_followup_delta(normal_msg, [{"provider_call_id": "tc1", "status": "done", "reason_code": None, "note": "waited"}], obs0)
         self.assertTrue(normal_delta[-1]["content"].startswith("STATE_JSON:\n"))
+
+    def test_narrow_strategy_2_pad_window_cap_and_paired_rng(self) -> None:
+        """Verify strictly decreasing L1..L10 deadline_pad(P), window_cap_for_pr enforcement, and K-paired RNG nesting."""
+        from dataclasses import replace
+        from kitchenrush.v4.generator import generate_level_kitchen
+        from kitchenrush.v4.schema import deadline_pad_for_p, nkpr_for_level, window_cap_for_pr
+        from kitchenrush.v4.verify import validate_certified_instance
+
+        pads = [deadline_pad_for_p(nkpr_for_level(lv)["P"]) for lv in range(1, 11)]
+        for a, b in zip(pads, pads[1:]):
+            self.assertGreater(a, b, f"deadline_pad_for_p must strictly decrease L1..L10: {pads}")
+        self.assertEqual(pads[0], 32)
+        self.assertEqual(pads[-1], 2)
+        self.assertGreater(window_cap_for_pr(0.0, 0.5), window_cap_for_pr(0.5, 0.5))
+        self.assertGreater(window_cap_for_pr(0.5, 0.5), window_cap_for_pr(1.0, 0.5))
+
+        # Paired RNG salt by K: L4 and L5 on same seed with matching candidate_id share menu and O1..O8 order prefix
+        inst4, val4 = generate_level_kitchen("L4", 96000)
+        inst5, val5 = generate_level_kitchen("L5", 96000)
+        self.assertEqual(validate_certified_instance(inst4, val4), [])
+        self.assertEqual(validate_certified_instance(inst5, val5), [])
+        self.assertEqual(val4["accepted_candidate_id"], val5["accepted_candidate_id"])
+        self.assertEqual(inst4.menu, inst5.menu)
+        self.assertEqual([o.recipe_id for o in inst4.orders], [o.recipe_id for o in inst5.orders[: len(inst4.orders)]])
+
+        # Verifier catches an order whose window exceeds window_cap_for_pr even when deadline == serve_tick + pad
+        win_cap = window_cap_for_pr(inst4.P, inst4.R)
+        pad_s = deadline_pad_for_p(inst4.P)
+        bad_ts = inst4.orders[0].arrival_tick + win_cap - pad_s + 5
+        bad_orders = (replace(inst4.orders[0], deadline_tick=bad_ts + pad_s),) + inst4.orders[1:]
+        bad_inst = replace(inst4, orders=bad_orders, horizon_tick=max(o.deadline_tick for o in bad_orders))
+        bad_diag = dict(val4["diagnostics"], serve_ticks_online={**val4["diagnostics"]["serve_ticks_online"], inst4.orders[0].order_id: bad_ts})
+        bad_val = dict(val4, instance_id=bad_inst.instance_id, instance_full_sha256=bad_inst.full_sha256, diagnostics=bad_diag)
+        errs = validate_certified_instance(bad_inst, bad_val)
+        self.assertTrue(any("window_cap" in e for e in errs), f"Expected window_cap verifier error, got: {errs}")
 
 
 if __name__ == "__main__":

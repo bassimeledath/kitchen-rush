@@ -64,9 +64,12 @@ NKPR_MAX_WAVE_SIZE = 4
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 1
 NKPR_PAD_MAX_TICKS = 32
-NKPR_PAD_MIN_TICKS = 4
-NKPR_PAD_CUTOFF_P = 0.78
-NKPR_PAD_EXPONENT = 2.00
+NKPR_PAD_MIN_TICKS = 2
+NKPR_PAD_CUTOFF_P = 0.87
+NKPR_PAD_EXPONENT = 1.20
+NKPR_WINDOW_CAP_BASE_TICKS = 75.0
+NKPR_WINDOW_CAP_QUEUE_TICKS = 32.0
+NKPR_WINDOW_CAP_P_SPAN_TICKS = 15.0
 NKPR_LEAD_MAX_TICKS = 12
 NKPR_WAVE_OVERLAP_SCALE_TICKS = 36
 NKPR_WAVE_OVERLAP_CAP_TICKS = 22
@@ -163,11 +166,22 @@ def burn_window_for_p(P: float) -> int:
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above causal serve_tick) as a smooth concave decay of P in [0, 1] (32 -> 26 -> 19 -> 13 -> 9 -> 5 -> 4s)."""
+    """Per-order deadline pad (seconds above causal serve_tick) as a smooth decay of P in [0, 1] (32 -> 22 -> 16 -> 12 -> 9 -> 7 -> 5 -> 4 -> 3 -> 2s across L1..L10)."""
     p = float(P)
     frac = min(1.0, max(0.0, p / NKPR_PAD_CUTOFF_P))
     rem = max(0.0, 1.0 - (frac ** NKPR_PAD_EXPONENT))
     return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * rem)))
+
+
+def window_cap_for_pr(P: float, R: float) -> int:
+    """Per-order arrival-to-deadline window ceiling (seconds) as a closed-form function of (P, R).
+
+    Tightens linearly with time pressure P while scaling with the 1/(1 - R) Little's Law
+    scarcity queue factor so L2..L10 stay bounded (114..155s) without starving L15..L20.
+    """
+    p = min(1.0, max(0.0, float(P)))
+    r = min(0.80, max(0.0, float(R)))
+    return int(round(NKPR_WINDOW_CAP_BASE_TICKS + NKPR_WINDOW_CAP_QUEUE_TICKS / max(0.20, 1.0 - r) - NKPR_WINDOW_CAP_P_SPAN_TICKS * p))
 
 
 def wave_overlap_for_p(P: float) -> int:

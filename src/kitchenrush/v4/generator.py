@@ -60,6 +60,7 @@ from .schema import (
     nkpr_wave_sizes,
     parse_level_number,
     wave_cadence_for_p,
+    window_cap_for_pr,
 )
 
 
@@ -492,6 +493,7 @@ def generate_nkpr_kitchen(
 
     burn_window = burn_window_for_p(P_f)
     pad_s = deadline_pad_for_p(P_f)
+    win_cap = window_cap_for_pr(P_f, R_f)
     lead_s = arrival_lead_for_p(P_f)
     dt_target = wave_cadence_for_p(P_f)
     cook_min, cook_max = NKPR_COOK_MIN_TICKS, NKPR_COOK_MAX_TICKS
@@ -503,7 +505,7 @@ def generate_nkpr_kitchen(
     r_tol = R_TOLERANCE + 0.06
 
     for cand_id in range(max_candidates):
-        rng = _deterministic_rng(seed, cand_id, config_version, salt=f"nkpr:{N}:{K}:{P_f:.6f}:{R_f:.6f}")
+        rng = _deterministic_rng(seed, cand_id, config_version, salt=f"nkpr:{K}")
         rules = generate_ingredient_rules(
             rng,
             cook_min=cook_min,
@@ -523,7 +525,7 @@ def generate_nkpr_kitchen(
         )
 
         peaks = compute_two_wave_peaks(draft_orders, menu, rules)
-        rng_alloc = _deterministic_rng(seed, cand_id, config_version, salt=f"nkpr:alloc:{N}:{K}:{R_f:.6f}")
+        rng_alloc = _deterministic_rng(seed, cand_id, config_version, salt=f"nkpr:alloc:{K}")
         caps, C, r_actual = allocate_capacities(peaks, R_f, rng_alloc)
         if C < min_c:
             rejections.append({"candidate_id": cand_id, "stage": "R_GATE", "reason": f"C={C} < min_c={min_c}"})
@@ -611,6 +613,14 @@ def generate_nkpr_kitchen(
                 )
                 for o in paced_orders_list
             )
+            max_ord_win = max(o.deadline_tick - o.arrival_tick for o in final_orders)
+            if max_ord_win > win_cap:
+                rejections.append({
+                    "candidate_id": cand_id,
+                    "stage": "WINDOW_CAP",
+                    "reason": f"max_window={max_ord_win} > window_cap={win_cap}",
+                })
+                continue
         horizon_tick = max(o.deadline_tick for o in final_orders)
         inst = replace(draft_inst, orders=final_orders, horizon_tick=horizon_tick)
 
@@ -676,6 +686,7 @@ def generate_nkpr_kitchen(
                 "burn_window": burn_window,
                 "cook_time_range": [cook_min, cook_max],
                 "deadline_pad": pad_s,
+                "window_cap": win_cap,
                 "arrival_lead": lead_s,
                 "max_wave_size": NKPR_MAX_WAVE_SIZE,
                 "wave_sizes": list(wave_sizes),
@@ -713,6 +724,7 @@ def generate_nkpr_kitchen(
                 "peak_inflight_orders": int(peak_inflight),
                 "avg_order_window_s": avg_window,
                 "max_order_window_s": int(max_window),
+                "window_cap": win_cap,
                 "burn_window": burn_window,
                 "cook_time_range": [cook_min, cook_max],
                 "deadline_pad": pad_s,
