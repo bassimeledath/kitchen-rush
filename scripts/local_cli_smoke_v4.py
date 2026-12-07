@@ -25,6 +25,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import re
@@ -261,7 +262,7 @@ class LocalCLITransport:
         self.cli_spec = cli_spec
         self.dry_run = dry_run
         self._runner_fn = runner_fn
-        self._turn_seq = 0
+        self._turn_seq = itertools.count(1)
 
     def resolve_binary(self) -> str:
         if self.cli_spec.binary:
@@ -598,7 +599,7 @@ class LocalCLITransport:
         return payload, usage, json.dumps(payload)
 
     def __call__(self, http_body: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
-        self._turn_seq += 1
+        turn_seq = next(self._turn_seq)
         system_prompt, user_prompt = render_http_body_to_cli_prompt(http_body)
 
         if self.dry_run:
@@ -625,7 +626,7 @@ class LocalCLITransport:
             except RuntimeError as exc:
                 raise OSError(str(exc)) from exc
 
-        tool_calls = _normalize_cli_tool_calls(parsed, self._turn_seq)
+        tool_calls = _normalize_cli_tool_calls(parsed, turn_seq)
         msg: dict[str, Any] = {
             "role": "assistant",
             "content": None if tool_calls else raw_preview,

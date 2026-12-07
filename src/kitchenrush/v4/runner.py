@@ -957,13 +957,16 @@ def resume_campaign(
                         flush=True,
                     )
 
-        # Policy adapters carry mutable state per episode; keep parallel workers for stateless LLM adapters only
-        has_policy_pending = any(isinstance(by_name[e["model_setup_id"]], PolicyAdapter) for e in pending_entries)
-        if eff_workers > 1 and not has_policy_pending and len(pending_entries) > 1:
+        # Policy adapters carry mutable state per episode; keep them sequential while running stateless LLM episodes in parallel
+        policy_entries = [e for e in pending_entries if isinstance(by_name[e["model_setup_id"]], PolicyAdapter)]
+        llm_entries = [e for e in pending_entries if not isinstance(by_name[e["model_setup_id"]], PolicyAdapter)]
+        for entry in policy_entries:
+            _run_one(entry)
+        if eff_workers > 1 and len(llm_entries) > 1:
             with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-                list(pool.map(_run_one, pending_entries))
+                list(pool.map(_run_one, llm_entries))
         else:
-            for entry in pending_entries:
+            for entry in llm_entries:
                 _run_one(entry)
 
     return {
