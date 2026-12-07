@@ -69,10 +69,12 @@ from .schema import (
     arrival_lead_for_p,
     burn_window_for_p,
     deadline_pad_for_p,
+    exogenous_wave_arrivals,
     file_sha256,
     frozen_physics_dict,
     max_actions_for_n,
     nkpr_for_level,
+    nkpr_wave_sizes,
     rules_text_for,
     semantic_sha256,
     state_at_tick_sha256,
@@ -244,15 +246,19 @@ def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, An
         else:
             pad_s = deadline_pad_for_p(instance.P)
             win_cap = window_cap_for_pr(instance.P, instance.R)
-            lead_s = arrival_lead_for_p(instance.P)
-            for o in instance.orders:
+            exp_wave_sizes = nkpr_wave_sizes(len(instance.orders))
+            exp_wave_arrivals = exogenous_wave_arrivals(exp_wave_sizes, instance.P)
+            exp_order_arrivals = [
+                arr for wsz, arr in zip(exp_wave_sizes, exp_wave_arrivals) for _ in range(wsz)
+            ]
+            for o, exp_arr in zip(instance.orders, exp_order_arrivals):
+                if o.arrival_tick != exp_arr:
+                    errs.append(f"NKPR order {o.order_id} arrival_tick={o.arrival_tick} != exogenous {exp_arr}")
                 ts = serve_ticks.get(o.order_id)
                 if type(ts) is not int or ts < o.arrival_tick:
                     errs.append(f"NKPR invalid serve_ticks_online[{o.order_id!r}]={ts!r}")
                     continue
                 if instance.P <= 1e-9:
-                    if o.arrival_tick != 0:
-                        errs.append(f"NKPR P=0 order {o.order_id} arrival_tick={o.arrival_tick} != 0")
                     sts = serial_ticks.get(o.order_id)
                     if type(sts) is not int or sts < 0:
                         errs.append(f"NKPR invalid serial_serve_ticks[{o.order_id!r}]={sts!r}")

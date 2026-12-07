@@ -2390,7 +2390,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         for a, b in zip(stats[3:5], stats[4:6]):
             self.assertLessEqual(b["sm"], a["sm"] + 0.03, f"SmartOnline increased L4..L6: {a} vs {b}")
         self.assertGreater(stats[3]["sm"], stats[5]["sm"], f"SmartOnline did not drop L4->L6: {stats[3]} vs {stats[5]}")
-        self.assertGreaterEqual(stats[3]["go"] + 0.06, stats[5]["go"], f"GreedyOverlap increased L4->L6: {stats[3]} vs {stats[5]}")
+        for row in stats[3:]:
+            self.assertLessEqual(row["go"], 0.30, f"GreedyOverlap not floored on {row['level']}: {row}")
         self.assertLess(stats[0]["pk_act"], stats[3]["pk_act"])
         self.assertLess(stats[0]["pk_act"], stats[4]["pk_act"])
         self.assertLess(stats[0]["pk_act"], stats[5]["pk_act"])
@@ -2586,6 +2587,44 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         bad_val = dict(val4, instance_id=bad_inst.instance_id, instance_full_sha256=bad_inst.full_sha256, diagnostics=bad_diag)
         errs = validate_certified_instance(bad_inst, bad_val)
         self.assertTrue(any("window_cap" in e for e in errs), f"Expected window_cap verifier error, got: {errs}")
+
+    def test_strategy_5_exogenous_wave_arrivals_and_verifier_enforcement(self) -> None:
+        """Verify Strategy 5 exogenous wave arrivals are strictly decoupled from the witness and enforced by verify.py."""
+        from dataclasses import replace
+        from kitchenrush.v4.generator import generate_level_kitchen
+        from kitchenrush.v4.schema import (
+            exogenous_wave_arrivals,
+            nkpr_for_level,
+            nkpr_wave_sizes,
+            wave_cadence_for_p,
+        )
+        from kitchenrush.v4.verify import validate_certified_instance
+
+        # Cadence strictly decreases with P across L1..L20
+        cadences = [wave_cadence_for_p(nkpr_for_level(lv)["P"]) for lv in range(1, 21)]
+        for a, b in zip(cadences, cadences[1:]):
+            self.assertGreater(a, b, f"wave_cadence_for_p must strictly decrease with P: {cadences}")
+
+        # Generated orders across L1, L4, L8, L10 match exact closed-form exogenous arrival ticks across distinct seeds
+        for lv in ("L1", "L4", "L8", "L10"):
+            spec = nkpr_for_level(lv)
+            ws = nkpr_wave_sizes(int(spec["N"]))
+            exp_waves = exogenous_wave_arrivals(ws, float(spec["P"]))
+            exp_per_order = [arr for wsz, arr in zip(ws, exp_waves) for _ in range(wsz)]
+            for sd in (50000, 50001):
+                inst, val = generate_level_kitchen(lv, sd)
+                self.assertEqual(validate_certified_instance(inst, val), [])
+                self.assertEqual([o.arrival_tick for o in inst.orders], exp_per_order)
+                self.assertEqual(val["requested"]["wave_arrival_ticks"], list(exp_waves))
+
+        # Verifier rejects any instance whose arrival_tick deviates from the exogenous schedule (e.g. witness-stretched arrivals)
+        inst8, val8 = generate_level_kitchen("L8", 50000)
+        stretched = list(inst8.orders)
+        stretched[-1] = replace(stretched[-1], arrival_tick=stretched[-1].arrival_tick + 10)
+        bad_inst = replace(inst8, orders=tuple(stretched))
+        bad_val = dict(val8, instance_id=bad_inst.instance_id, instance_full_sha256=bad_inst.full_sha256)
+        errs = validate_certified_instance(bad_inst, bad_val)
+        self.assertTrue(any("exogenous" in e for e in errs), f"Expected exogenous arrival error, got: {errs}")
 
 
 if __name__ == "__main__":

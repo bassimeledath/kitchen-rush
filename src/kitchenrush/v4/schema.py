@@ -70,6 +70,9 @@ NKPR_PAD_EXPONENT = 1.20
 NKPR_WINDOW_CAP_BASE_TICKS = 75.0
 NKPR_WINDOW_CAP_QUEUE_TICKS = 32.0
 NKPR_WINDOW_CAP_P_SPAN_TICKS = 15.0
+NKPR_CADENCE_MIN_TICKS = 54.0
+NKPR_CADENCE_SPAN_TICKS = 20.0
+NKPR_CADENCE_EXPONENT = 1.40
 NKPR_LEAD_MAX_TICKS = 12
 NKPR_WAVE_OVERLAP_SCALE_TICKS = 36
 NKPR_WAVE_OVERLAP_CAP_TICKS = 22
@@ -193,9 +196,22 @@ def wave_overlap_for_p(P: float) -> int:
 
 
 def wave_cadence_for_p(P: float) -> float:
-    """Target inter-burst arrival cadence (ticks) as a smooth strictly decreasing function of P."""
+    """Exogenous inter-wave arrival cadence (ticks) as a smooth strictly decreasing function of P (74s -> 54s)."""
+    p = min(1.0, max(0.0, float(P)))
+    return NKPR_CADENCE_MIN_TICKS + NKPR_CADENCE_SPAN_TICKS * ((1.0 - p) ** NKPR_CADENCE_EXPONENT)
+
+
+def exogenous_wave_arrivals(wave_sizes: tuple[int, ...], P: float) -> tuple[int, ...]:
+    """Closed-form exogenous wave arrival ticks decoupled from the witness solver.
+
+    When P == 0 (L1 warmup) or there is only one wave, all waves arrive at t=0.
+    Otherwise wave w arrives at w * round(wave_cadence_for_p(P)).
+    """
     p = float(P)
-    return 18.0 + 68.0 * (max(0.0, 1.0 - p) ** 1.40)
+    if p <= 1e-9 or len(wave_sizes) <= 1:
+        return tuple(0 for _ in wave_sizes)
+    dt_step = max(18, int(round(wave_cadence_for_p(p))))
+    return tuple(w * dt_step for w in range(len(wave_sizes)))
 
 
 def arrival_lead_for_p(P: float) -> int:

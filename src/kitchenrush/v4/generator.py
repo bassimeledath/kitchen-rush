@@ -54,6 +54,7 @@ from .schema import (
     burn_window_for_p,
     canonical_json,
     deadline_pad_for_p,
+    exogenous_wave_arrivals,
     frozen_physics_dict,
     max_actions_for_n,
     nkpr_for_level,
@@ -354,7 +355,7 @@ def _run_causal_online_witness(
     P_f: float,
     solver_seed: int = 42,
 ) -> dict[str, Any]:
-    """Run non-clairvoyant OnlineMPCPolicy with online wave pacing to produce a 100% causal witness."""
+    """Run non-clairvoyant OnlineMPCPolicy against fixed exogenous wave arrivals to produce a 100% causal witness."""
     from .env import KitchenEnv
 
     waves: list[list[Order]] = []
@@ -363,21 +364,12 @@ def _run_causal_online_witness(
         waves.append(list(draft_inst.orders[cursor : cursor + wsz]))
         cursor += wsz
 
-    all_t0 = P_f <= 1e-9 or len(waves) <= 1
-    if all_t0:
-        wave_arrivals = [0 for _ in waves]
-        next_unscheduled = len(waves)
-        init_orders = tuple(Order(o.order_id, o.recipe_id, 0, 100_000) for o in draft_inst.orders)
-    else:
-        t1 = max(20, int(round(dt_target * min(1.35, 1.00 + 0.35 * (len(waves[0]) - 2)))))
-        wave_arrivals = [0, t1]
-        next_unscheduled = 2
-        init_list: list[Order] = []
-        for wi, w in enumerate(waves):
-            arr = 0 if wi == 0 else (t1 if wi == 1 else 90_000)
-            for o in w:
-                init_list.append(Order(o.order_id, o.recipe_id, arr, 100_000))
-        init_orders = tuple(init_list)
+    wave_arrivals = list(exogenous_wave_arrivals(wave_sizes, P_f))
+    init_orders = tuple(
+        Order(o.order_id, o.recipe_id, wave_arrivals[wi], 100_000)
+        for wi, w in enumerate(waves)
+        for o in w
+    )
 
     env = KitchenEnv(
         replace(draft_inst, orders=init_orders, horizon_tick=100_000),
@@ -391,19 +383,8 @@ def _run_causal_online_witness(
 
     witness_actions_raw: list[tuple[int, int, ToolCall]] = []
     serve_ticks: dict[str, int] = {}
-    dt_step = max(18, int(round(dt_target)))
-    release_cap = min(NKPR_PEAK_CAP, 5)
 
     while not env.terminated:
-        if next_unscheduled < len(waves) and env.tick >= wave_arrivals[-1]:
-            active_cnt = sum(1 for os_ in env.orders.values() if os_.status == "ACTIVE")
-            if active_cnt + len(waves[next_unscheduled]) <= release_cap:
-                t_rel = max(env.tick + 1, wave_arrivals[-1] + dt_step)
-                wave_arrivals.append(t_rel)
-                for wo in waves[next_unscheduled]:
-                    env.orders[wo.order_id].order = replace(env.orders[wo.order_id].order, arrival_tick=t_rel)
-                next_unscheduled += 1
-
         batch = pol.choose(sctx, env.dynamic_state())
         out = env.step_batch(batch)
         for a in out.actions:
@@ -414,8 +395,6 @@ def _run_causal_online_witness(
             elif a.status == "invalid":
                 return {"ok": False, "reason": f"invalid_action:{a.name}:{a.reason_code}"}
 
-    if next_unscheduled < len(waves):
-        return {"ok": False, "reason": f"unscheduled_waves:{next_unscheduled}/{len(waves)}"}
     if len(serve_ticks) != len(draft_inst.orders):
         return {"ok": False, "reason": f"served={len(serve_ticks)}/{len(draft_inst.orders)}"}
     if env.burn_count > 0 or env.invalid_count > 0:
@@ -444,15 +423,10 @@ def _run_causal_online_witness(
     if pending_wait > 0:
         witness_actions.append(ToolCall("wait", {"seconds": pending_wait}))
 
-    paced_orders: list[Order] = []
-    for wi, w in enumerate(waves):
-        arr = wave_arrivals[wi]
-        for o in w:
-            paced_orders.append(Order(o.order_id, o.recipe_id, arr, 100_000))
     return {
         "ok": True,
         "wave_arrivals": wave_arrivals,
-        "paced_orders": paced_orders,
+        "paced_orders": list(init_orders),
         "serve_ticks": serve_ticks,
         "witness_actions": witness_actions,
     }
@@ -693,7 +667,7 @@ def generate_nkpr_kitchen(
                 "wave_arrival_ticks": list(wave_arrivals),
                 "wave_cadence_s": round(dt_target, 2),
                 "max_actions": act_cap,
-                "arrival_profile": "v4_nkpr_causal_online_mpc",
+                "arrival_profile": "v4_nkpr_exogenous_waves_causal_mpc",
                 "allow_speculative_preparation": allow_speculative_preparation,
             },
             "accepted_candidate_id": cand_id,
