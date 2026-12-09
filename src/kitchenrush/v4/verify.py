@@ -66,7 +66,6 @@ from .schema import (
     TOOL_SCHEMAS_SHA256,
     KitchenInstance,
     ToolCall,
-    arrival_lead_for_p,
     burn_window_for_p,
     deadline_pad_for_p,
     exogenous_wave_arrivals,

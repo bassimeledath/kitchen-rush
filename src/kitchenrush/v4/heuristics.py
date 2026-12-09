@@ -541,6 +541,11 @@ class NaiveGreedyPolicy(ReferencePolicy):
         cooking = [sl["ready_tick"] for sl in dyn["slots"] if sl["status"] == "COOKING" and sl["ready_tick"] > tick]
         if cooking:
             return [ToolCall("wait", {"seconds": min(MAX_WAIT_SECONDS, max(1, min(cooking) - tick))})]
+        if unp:
+            rec_ings = {it["ingredient"] for it in rec}
+            extra = next((h for h in unp if h["ingredient"] not in rec_ings), None)
+            if extra is not None:
+                return [ToolCall("discard", {"item": extra["ingredient"], "state": extra["state"]})]
         return [ToolCall("wait", {"seconds": 1})]
 
 

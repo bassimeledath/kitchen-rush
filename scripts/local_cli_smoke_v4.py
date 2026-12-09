@@ -8,7 +8,7 @@ calls. Intended strictly for local development & smoke testing (non-canonical
 compared to OpenRouter API campaigns).
 
 Examples:
-  # Dry-run all three CLI adapters offline (no external CLI calls):
+  # Dry-run all local CLI adapters offline (no external CLI calls):
   python scripts/local_cli_smoke_v4.py --dry-run
 
   # Live local CLI smoke run with Claude + Codex + Gemini on 1 certified L1 kitchen:
@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -187,7 +188,7 @@ def render_http_body_to_cli_prompt(http_body: dict[str, Any]) -> tuple[str, str]
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    """Extract a JSON object from raw CLI output, fenced code blocks, or trailing JSON."""
+    """Extract a JSON object from raw CLI output, fenced code blocks, or embedded JSON (preferring tool_calls)."""
     s = text.strip()
     if not s:
         return None
@@ -198,25 +199,34 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         pass
 
+    fallback: dict[str, Any] | None = None
     for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", s, flags=re.DOTALL):
         try:
             obj = json.loads(m.group(1))
             if isinstance(obj, dict):
-                return obj
+                if "tool_calls" in obj:
+                    return obj
+                if fallback is None:
+                    fallback = obj
         except json.JSONDecodeError:
             continue
+    if fallback is not None:
+        return fallback
 
-    # Fallback: try balanced-brace scan from last '{' backwards
+    # Fallback: raw_decode scan from last '{' backwards (handles unfenced trailing prose)
+    dec = json.JSONDecoder()
     starts = [i for i, ch in enumerate(s) if ch == "{"]
     for idx in reversed(starts):
-        candidate = s[idx:]
         try:
-            obj = json.loads(candidate)
+            obj, _ = dec.raw_decode(s, idx)
             if isinstance(obj, dict):
-                return obj
+                if "tool_calls" in obj:
+                    return obj
+                if fallback is None:
+                    fallback = obj
         except json.JSONDecodeError:
             continue
-    return None
+    return fallback
 
 
 def _normalize_cli_tool_calls(payload: dict[str, Any] | None, turn_seq: int) -> list[dict[str, Any]]:
@@ -285,6 +295,14 @@ class LocalCLITransport:
         env.pop("OPENROUTER_API_KEY", None)
         last_proc: subprocess.CompletedProcess[str] | None = None
         for attempt in range(3):
+            for cleanup_flag in ("--usage-output-file", "-o"):
+                if cleanup_flag in cmd:
+                    fidx = cmd.index(cleanup_flag) + 1
+                    if fidx < len(cmd):
+                        try:
+                            Path(cmd[fidx]).unlink(missing_ok=True)
+                        except OSError:
+                            pass
             if self._runner_fn is not None:
                 proc = self._runner_fn(cmd, stdin_text, timeout, cwd)
             else:
@@ -309,6 +327,11 @@ class LocalCLITransport:
                     "quota",
                     "upgrade to pro",
                     "login",
+                    "not logged in",
+                    "premium request",
+                    "rate limit",
+                    "invalid model",
+                    "not available",
                     "unknown option",
                     "unrecognized",
                     "invalid option",
@@ -520,12 +543,11 @@ class LocalCLITransport:
         report: dict[str, Any] = {}
         if usage_path.exists():
             try:
-                data = json.loads(usage_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(f"Invalid Copilot CLI usage JSON: {exc}") from exc
-            if not isinstance(data, dict):
-                raise RuntimeError("Copilot CLI usage report must be a JSON object")
-            report = data
+                data = json.loads(usage_path.read_text(encoding="utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+                if isinstance(data, dict):
+                    report = data
+            except (OSError, json.JSONDecodeError, ValueError):
+                report = {}
 
         models = report.get("modelMetrics")
         metrics = list(models.values()) if isinstance(models, dict) else []
@@ -540,6 +562,8 @@ class LocalCLITransport:
                 total += value
             return total if metrics else None
 
+        raw_nano_aiu = report.get("totalNanoAiu")
+        nano_aiu = raw_nano_aiu if (isinstance(raw_nano_aiu, (int, float)) and not isinstance(raw_nano_aiu, bool) and math.isfinite(raw_nano_aiu)) else None
         usage = {
             "prompt_tokens": token_total("inputTokens"),
             "completion_tokens": token_total("outputTokens"),
@@ -548,8 +572,8 @@ class LocalCLITransport:
                 "cache_write_tokens": token_total("cacheWriteTokens"),
             },
             "completion_tokens_details": {"reasoning_tokens": token_total("reasoningTokens")},
-            "copilot_ai_credits_status": report.get("aiCreditsStatus"),
-            "copilot_total_nano_aiu": report.get("totalNanoAiu"),
+            "copilot_ai_credits_status": report.get("aiCreditsStatus") if isinstance(report.get("aiCreditsStatus"), str) else None,
+            "copilot_total_nano_aiu": nano_aiu,
         }
         return _extract_json_object(proc.stdout), usage, proc.stdout[:1000]
 

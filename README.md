@@ -136,6 +136,6 @@ budget. The episode JSONL records Copilot's reported credit status and nano-AIU
 subtotal in `model_response.response.usage` (`10^9` nano-AIU = one AI credit).
 Missing or partial usage is not a complete spend total.
 
-> **Known v4 (`kpr-v1`) design bug to address in a follow-up (`kpr-v2`):** `plate(recipe_id)` currently requires holding *all* ingredients of a recipe simultaneously in the chef's 4 hands (`MAX_HANDS = 4`), which artificially caps every recipe at 4 ingredients and forces recipe complexity `K` to saturate at `4` from `L4` onward. This should be fixed in `kpr-v2` by supporting incremental counter plating (assembling ingredients onto a plate at the plating station) or scaling `max_hands` with `K`, then re-tuning the level ladder.
+> **v4.1 (`kpr-v1.1`) note:** The default 4-hand plating cap (`MAX_HANDS = 4`) has been removed (`MAX_HANDS = None`), eliminating the simultaneous-plating bottleneck while preserving `PLATE_EXTRA` and non-speculative supply caps. Recipe complexity `K` currently still caps at `4` pending future `K > 4` menu templates.
 
 Apache-2.0 · [License](LICENSE)

@@ -25,10 +25,8 @@ from .exact_solver import (
     peak_interval_concurrency,
     replay_verify_witness,
     schedule_to_actions,
-    solve_compact_wave_cpsat,
-    solve_sliding_wave_cpsat,
 )
-from .heuristics import OnlineMPCPolicy, SequentialPolicy, run_online_pipelined_witness
+from .heuristics import OnlineMPCPolicy, SequentialPolicy
 from .recipes import UnsupportedK, generate_ingredient_rules, generate_recipe_menu, recipe_diagnostics, recipe_targets
 from .schema import (
     APPLIANCES,
@@ -44,7 +42,6 @@ from .schema import (
     NKPR_COOK_MAX_TICKS,
     NKPR_COOK_MIN_TICKS,
     NKPR_MAX_WAVE_SIZE,
-    NKPR_PEAK_CAP,
     PROTOCOL,
     R_TOLERANCE,
     KitchenInstance,
@@ -349,7 +346,6 @@ def _run_serial_serve_ticks(draft_inst: KitchenInstance, act_cap: int) -> dict[s
 def _run_causal_online_witness(
     draft_inst: KitchenInstance,
     wave_sizes: tuple[int, ...],
-    dt_target: float,
     act_cap: int,
     *,
     P_f: float,
@@ -538,7 +534,6 @@ def generate_nkpr_kitchen(
         causal_res = _run_causal_online_witness(
             draft_inst,
             wave_sizes,
-            dt_target,
             act_cap,
             P_f=P_f,
             solver_seed=42,

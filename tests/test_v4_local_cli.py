@@ -174,6 +174,25 @@ class TestV4LocalCLISmoke(unittest.TestCase):
         self.assertIsNone(response["usage"]["prompt_tokens"])
         self.assertIsNone(response["usage"]["copilot_total_nano_aiu"])
 
+        # Unfenced JSON with trailing prose + corrupt usage file must degrade cleanly (never abort billed turn)
+        def trailing_and_corrupt_usage(
+            cmd: list[str], stdin: str, timeout: int, cwd: Path,
+        ) -> subprocess.CompletedProcess[str]:
+            usage_path = Path(cmd[cmd.index("--usage-output-file") + 1])
+            usage_path.write_text("{corrupt json", encoding="utf-8")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout='Here is my plan:\n{"tool_calls": [{"name": "wait", "arguments_json": "{\\"seconds\\":2}"}]}\nDone!',
+                stderr="",
+            )
+
+        _, response = cli_smoke.LocalCLITransport(spec, runner_fn=trailing_and_corrupt_usage)(request, 30)
+        calls = response["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "wait")
+        self.assertIsNone(response["usage"]["prompt_tokens"])
+
     def test_end_to_end_dry_run_campaign_verifies_and_reports(self) -> None:
         inst, val = generate_kitchen(2, 0.4, 0.5, seed=41000, max_candidates=40, time_limit_s=5.0)
         with tempfile.TemporaryDirectory() as td:
@@ -198,7 +217,7 @@ class TestV4LocalCLISmoke(unittest.TestCase):
             manifest = create_campaign(cdir, campaign_id="smoke_cli", instances=[inst], adapters=adapters, campaign_cap_usd=0.0, instances_root=inst_root)
             with self.assertRaises(ValueError):
                 resume_campaign(cdir, instances_root=inst_root, adapters=live_adapters, verbose=False)
-            resume_campaign(cdir, instances_root=inst_root, adapters=adapters, verbose=False)
+            resume_campaign(cdir, instances_root=inst_root, adapters=adapters, workers=3, verbose=False)
             ver = verify_campaign(cdir, instances_root=inst_root)
             self.assertEqual(ver["counts"]["planned"], 4)
             self.assertEqual(ver["counts"]["verified"], 4)

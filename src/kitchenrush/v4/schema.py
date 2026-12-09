@@ -12,9 +12,9 @@ from typing import Any
 # =============================================================================
 # Protocol & Schema Versions
 # =============================================================================
-PROTOCOL = "kitchen-rush-v4-kpr-1"
+PROTOCOL = "kitchen-rush-v4.1-kpr-1"
 LOG_SCHEMA = "kr-log-v4.2"
-CONFIG_VERSION = "kpr-v1"
+CONFIG_VERSION = "kpr-v1.1"
 REASON_CODE_VERSION = "rc-v4.2"
 
 # =============================================================================
@@ -205,13 +205,14 @@ def exogenous_wave_arrivals(wave_sizes: tuple[int, ...], P: float) -> tuple[int,
     """Closed-form exogenous wave arrival ticks decoupled from the witness solver.
 
     When P == 0 (L1 warmup) or there is only one wave, all waves arrive at t=0.
-    Otherwise wave w arrives at w * round(wave_cadence_for_p(P)).
+    Otherwise wave w arrives at round(w * max(18.0, wave_cadence_for_p(P))) so fractional
+    cadence tightening is preserved across high levels without integer step flatlining.
     """
     p = float(P)
     if p <= 1e-9 or len(wave_sizes) <= 1:
         return tuple(0 for _ in wave_sizes)
-    dt_step = max(18, int(round(wave_cadence_for_p(p))))
-    return tuple(w * dt_step for w in range(len(wave_sizes)))
+    cadence = max(18.0, float(wave_cadence_for_p(p)))
+    return tuple(int(round(w * cadence)) for w in range(len(wave_sizes)))
 
 
 def arrival_lead_for_p(P: float) -> int:

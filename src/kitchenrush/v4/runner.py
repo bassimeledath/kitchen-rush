@@ -56,6 +56,7 @@ class SpendLedger:
         self.settled_usd: float = 0.0
         self.reservations: dict[str, float] = {}
         self.reservation_req_ids: dict[str, str] = {}
+        self._pending_admissions: dict[str, float] = {}
         self.uncertain_usd: float = 0.0
         self._load()
 
@@ -132,7 +133,7 @@ class SpendLedger:
             os.fsync(f.fileno())
 
     def _committed_usd_unlocked(self) -> float:
-        return self.settled_usd + self.uncertain_usd + sum(self.reservations.values())
+        return self.settled_usd + self.uncertain_usd + sum(self.reservations.values()) + sum(self._pending_admissions.values())
 
     @property
     def committed_usd(self) -> float:
@@ -144,6 +145,21 @@ class SpendLedger:
         with self._lock:
             amt = max(0.0, float(min_reserve_usd))
             return self._committed_usd_unlocked() + amt <= self.cap_usd + 1e-9
+
+    def try_admit(self, episode_id: str, min_reserve_usd: float) -> bool:
+        """Atomically admit an episode under the spend cap so parallel workers never TOCTOU-wedge r0."""
+        with self._lock:
+            amt = max(0.0, float(min_reserve_usd))
+            existing = self._pending_admissions.get(episode_id, 0.0)
+            if self._committed_usd_unlocked() - existing + amt > self.cap_usd + 1e-9:
+                return False
+            self._pending_admissions[episode_id] = amt
+            return True
+
+    def release_admission(self, episode_id: str) -> None:
+        """Release any unconsumed pre-episode admission hold for episode_id."""
+        with self._lock:
+            self._pending_admissions.pop(episode_id, None)
 
     def reconcile_from_episodes(self, episodes_dir: Path) -> int:
         """Reconcile any stranded reservations against durable episode JSONL records (Codex H1 fix)."""
@@ -216,7 +232,9 @@ class SpendLedger:
             if not math.isfinite(raw_amt) or raw_amt < 0.0:
                 raise ValueError(f"Invalid non-finite or negative reservation amount: {amount_usd!r}")
             amt = round(raw_amt, 8)
-            committed = self._committed_usd_unlocked()
+            ep_prefix = request_id.split(":t", 1)[0] if isinstance(request_id, str) and ":t" in request_id else ""
+            own_admit = self._pending_admissions.get(ep_prefix, 0.0) if ep_prefix else 0.0
+            committed = self._committed_usd_unlocked() - own_admit
             if committed + amt > self.cap_usd + 1e-9:
                 return (
                     False,
@@ -232,6 +250,8 @@ class SpendLedger:
                 "amount_usd": amt,
                 "wall": round(time.time(), 6),
             })
+            if ep_prefix:
+                self._pending_admissions.pop(ep_prefix, None)
             self.reservations[rid] = amt
             self.reservation_req_ids[rid] = request_id
             return True, rid, "ok"
@@ -866,9 +886,10 @@ def resume_campaign(
                         print(f"  {ep_id}: INPUT_ERROR ({type(exc).__name__}: {exc})", flush=True)
                 return
 
-            # PR #4 H3 fix: check campaign budget BEFORE creating episode file so cap hit never wedges r0!
+            # PR #4 H3 + parallel admission fix: atomically admit under cap BEFORE creating episode file so cap hit never wedges r0!
+            admitted = False
             if isinstance(adapter, OpenRouterToolAdapter) and ledger.cap_usd > 0.0:
-                if not ledger.can_spend(adapter.min_turn_reserve_usd()):
+                if not ledger.try_admit(ep_id, adapter.min_turn_reserve_usd()):
                     with io_lock:
                         counts["skipped_cap"] += 1
                         if verbose:
@@ -877,6 +898,7 @@ def resume_campaign(
                                 flush=True,
                             )
                     return
+                admitted = True
 
             with io_lock:
                 _append_run_ledger(runs_jsonl, {"event": "started", "episode_id": ep_id, "attempt": entry["attempt"]})
@@ -913,6 +935,9 @@ def resume_campaign(
                     if verbose:
                         print(f"  {ep_id}: CRASHED ({type(exc).__name__}: {exc})", flush=True)
                 return
+            finally:
+                if admitted:
+                    ledger.release_admission(ep_id)
 
             with io_lock:
                 w_snap = dict(witness_cache)
@@ -957,17 +982,21 @@ def resume_campaign(
                         flush=True,
                     )
 
-        # Policy adapters carry mutable state per episode; keep them sequential while running stateless LLM episodes in parallel
-        policy_entries = [e for e in pending_entries if isinstance(by_name[e["model_setup_id"]], PolicyAdapter)]
-        llm_entries = [e for e in pending_entries if not isinstance(by_name[e["model_setup_id"]], PolicyAdapter)]
-        for entry in policy_entries:
-            _run_one(entry)
-        if eff_workers > 1 and len(llm_entries) > 1:
-            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-                list(pool.map(_run_one, llm_entries))
-        else:
-            for entry in llm_entries:
+        # When workers == 1, preserve exact manifest execution order; when workers > 1, keep mutable PolicyAdapters sequential while running stateless LLM episodes in parallel
+        if eff_workers <= 1:
+            for entry in pending_entries:
                 _run_one(entry)
+        else:
+            policy_entries = [e for e in pending_entries if isinstance(by_name[e["model_setup_id"]], PolicyAdapter)]
+            llm_entries = [e for e in pending_entries if not isinstance(by_name[e["model_setup_id"]], PolicyAdapter)]
+            for entry in policy_entries:
+                _run_one(entry)
+            if len(llm_entries) > 1:
+                with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    list(pool.map(_run_one, llm_entries))
+            else:
+                for entry in llm_entries:
+                    _run_one(entry)
 
     return {
         "campaign_id": manifest["campaign_id"],
