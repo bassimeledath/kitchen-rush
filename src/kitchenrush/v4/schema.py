@@ -62,16 +62,16 @@ NKPR_CAP_MAX = 3
 NKPR_PEAK_CAP = 6
 NKPR_MAX_WAVE_SIZE = 4
 NKPR_BURN_MAX_TICKS = 18
-NKPR_BURN_MIN_TICKS = 1
+NKPR_BURN_MIN_TICKS = 2
 NKPR_PAD_MAX_TICKS = 32
 NKPR_PAD_MIN_TICKS = 2
-NKPR_PAD_CUTOFF_P = 0.87
-NKPR_PAD_EXPONENT = 1.20
-NKPR_WINDOW_CAP_BASE_TICKS = 75.0
-NKPR_WINDOW_CAP_QUEUE_TICKS = 32.0
-NKPR_WINDOW_CAP_P_SPAN_TICKS = 15.0
-NKPR_CADENCE_MIN_TICKS = 54.0
-NKPR_CADENCE_SPAN_TICKS = 20.0
+NKPR_PAD_CUTOFF_P = 0.85
+NKPR_PAD_EXPONENT = 1.45
+NKPR_WINDOW_CAP_BASE_TICKS = 144.0
+NKPR_WINDOW_CAP_QUEUE_TICKS = 0.0
+NKPR_WINDOW_CAP_P_SPAN_TICKS = 10.0
+NKPR_CADENCE_MIN_TICKS = 52.0
+NKPR_CADENCE_SPAN_TICKS = 10.0
 NKPR_CADENCE_EXPONENT = 1.40
 NKPR_LEAD_MAX_TICKS = 12
 NKPR_WAVE_OVERLAP_SCALE_TICKS = 36
@@ -158,18 +158,18 @@ def arrival_window_for_n(n_orders: int) -> tuple[int, int]:
 
 
 def burn_window_for_p(P: float) -> int:
-    """Burn window (seconds) as a smooth decay of Time Pressure P in [0, 1] (18s -> 1s)."""
+    """Burn window (seconds) as a smooth decay of Time Pressure P in [0, 1] (18s -> 2s)."""
     p = float(P)
     if p <= 1e-9:
         return NKPR_BURN_MAX_TICKS
     return max(
         NKPR_BURN_MIN_TICKS,
-        int(round(float(NKPR_BURN_MAX_TICKS) * ((1.0 - p) ** 1.15))),
+        int(round(float(NKPR_BURN_MAX_TICKS) * ((1.0 - p) ** 1.45))),
     )
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above causal serve_tick) as a smooth decay of P in [0, 1] (32 -> 22 -> 16 -> 12 -> 9 -> 7 -> 5 -> 4 -> 3 -> 2s across L1..L10)."""
+    """Per-order deadline pad (seconds above causal serve_tick) as a smooth decay of P in [0, 1] (32 -> 24 -> 17 -> 13 -> 10 -> 7 -> 5 -> 4 -> 3 -> 2s across L1..L10)."""
     p = float(P)
     frac = min(1.0, max(0.0, p / NKPR_PAD_CUTOFF_P))
     rem = max(0.0, 1.0 - (frac ** NKPR_PAD_EXPONENT))
@@ -177,14 +177,10 @@ def deadline_pad_for_p(P: float) -> int:
 
 
 def window_cap_for_pr(P: float, R: float) -> int:
-    """Per-order arrival-to-deadline window ceiling (seconds) as a closed-form function of (P, R).
-
-    Tightens linearly with time pressure P while scaling with the 1/(1 - R) Little's Law
-    scarcity queue factor so L2..L10 stay bounded (114..155s) without starving L15..L20.
-    """
+    """Per-order arrival-to-deadline window ceiling (seconds), monotonically non-increasing in P (144s -> 134s)."""
     p = min(1.0, max(0.0, float(P)))
-    r = min(0.80, max(0.0, float(R)))
-    return int(round(NKPR_WINDOW_CAP_BASE_TICKS + NKPR_WINDOW_CAP_QUEUE_TICKS / max(0.20, 1.0 - r) - NKPR_WINDOW_CAP_P_SPAN_TICKS * p))
+    _ = float(R)
+    return int(round(NKPR_WINDOW_CAP_BASE_TICKS - NKPR_WINDOW_CAP_P_SPAN_TICKS * p))
 
 
 def wave_overlap_for_p(P: float) -> int:
@@ -196,7 +192,7 @@ def wave_overlap_for_p(P: float) -> int:
 
 
 def wave_cadence_for_p(P: float) -> float:
-    """Exogenous inter-wave arrival cadence (ticks) as a smooth strictly decreasing function of P (74s -> 54s)."""
+    """Exogenous inter-wave arrival cadence (ticks) as a smooth strictly decreasing function of P (62s -> 52s)."""
     p = min(1.0, max(0.0, float(P)))
     return NKPR_CADENCE_MIN_TICKS + NKPR_CADENCE_SPAN_TICKS * ((1.0 - p) ** NKPR_CADENCE_EXPONENT)
 
@@ -509,9 +505,9 @@ RULES_TEXT = (
     "- Inference pauses game time; only executed tool calls advance the clock.\n"
     "- Action durations (fixed transit + handling): collect=1s, cook=1s, collect_cooked=1s, serve=1s, "
     "discard=1s, chop=2s, plate=2s. Invalid actions cost 3s and cancel remaining calls in the batch.\n"
-    "- You may emit 1 to 8 sequential tool calls per turn. A batch interrupts (canceling remaining unexecuted calls) "
-    "ONLY on: invalid_action, order_arrived, burned, order_expired, or terminal. Normal cooking-ready events do NOT interrupt.\n"
-    "- `wait(seconds)` runs atomically for the full requested integer seconds (1..120).\n"
+    "- You may emit 1 to 8 sequential tool calls per turn. A batch interrupts between calls (never mid-`wait`), "
+    "canceling remaining unexecuted calls ONLY on: invalid_action, order_arrived, burned, order_expired, or terminal. Normal cooking-ready events do NOT interrupt.\n"
+    "- `wait(seconds)` runs atomically for the full requested integer seconds (1..120) — it NEVER stops early when an order arrives.\n"
     "- Hands have no fixed slot cap. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
     "prepared ingredients for that recipe with NO extra unplated items (already-plated dishes in hand are allowed).\n"
     "- Certified non-speculative mode: you may only collect, chop, cook, or plate for currently ACTIVE unmatched orders.\n"
