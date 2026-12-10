@@ -60,19 +60,19 @@ NKPR_ARRIVAL_MAX_TICKS = 48
 NKPR_SLACK_FLOW_CAP_TICKS = 60
 NKPR_CAP_MAX = 3
 NKPR_PEAK_CAP = 6
-NKPR_MAX_WAVE_SIZE = 4
+NKPR_MAX_WAVE_SIZE = 5
 NKPR_BURN_MAX_TICKS = 18
 NKPR_BURN_MIN_TICKS = 2
-NKPR_PAD_MAX_TICKS = 32
-NKPR_PAD_MIN_TICKS = 2
-NKPR_PAD_CUTOFF_P = 0.85
-NKPR_PAD_EXPONENT = 1.45
-NKPR_WINDOW_CAP_BASE_TICKS = 144.0
+NKPR_PAD_MAX_TICKS = 36
+NKPR_PAD_MIN_TICKS = 6
+NKPR_PAD_CUTOFF_P = 0.72
+NKPR_PAD_EXPONENT = 1.00
+NKPR_WINDOW_CAP_BASE_TICKS = 166.0
 NKPR_WINDOW_CAP_QUEUE_TICKS = 0.0
-NKPR_WINDOW_CAP_P_SPAN_TICKS = 10.0
-NKPR_CADENCE_MIN_TICKS = 19.5
-NKPR_CADENCE_SPAN_TICKS = 6.5
-NKPR_CADENCE_EXPONENT = 1.20
+NKPR_WINDOW_CAP_P_SPAN_TICKS = 20.0
+NKPR_CADENCE_MIN_TICKS = 18.0
+NKPR_CADENCE_SPAN_TICKS = 18.0
+NKPR_CADENCE_EXPONENT = 1.50
 NKPR_LEAD_MAX_TICKS = 12
 NKPR_WAVE_OVERLAP_SCALE_TICKS = 36
 NKPR_WAVE_OVERLAP_CAP_TICKS = 22
@@ -80,9 +80,9 @@ NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
-NKPR_R_ASYMPTOTE = 0.84
-NKPR_LEVEL_HALF_LIFE = 1.0
-NKPR_R_HALF_LIFE = 1.0
+NKPR_R_ASYMPTOTE = 0.96
+NKPR_LEVEL_HALF_LIFE = 5.0
+NKPR_R_HALF_LIFE = 5.0
 
 _NAMED_LEVEL_LABELS: dict[int, str] = {
     1: "Serial Warmup",
@@ -119,22 +119,23 @@ def max_actions_for_n(n_orders: int) -> int:
 
 
 def nkpr_wave_sizes(n_orders: int, *, max_wave_size: int = NKPR_MAX_WAVE_SIZE) -> tuple[int, ...]:
-    """Deterministic balanced wave partition of N orders with growing wave concurrency.
+    """Deterministic zero-sawtooth wave partition with strictly non-decreasing wave size across L1..L10+.
 
-    For N <= 6 (L1..L3): 2 balanced waves ((1,1), (2,2), (3,3)).
-    For N = 8..10 (L4..L5): balanced 3-4 order waves ((3,3,2), (4,3,3)).
-    For N >= 12 (L6+): full max_wave_size (4) balanced waves ((4,4,4), (4,4,4,4), (4,4,4,4,4), ...)
-    so tail waves stay full-strength instead of dropping to easy 2-order bursts.
+    L1(2):(1,1), L2(4):(2,2), L3(6):(2,2,2),
+    L4(8):(2,2,2,2), L5(10):(3,3,2,2), L6(12):(3,3,3,3),
+    L7(14):(4,4,3,3), L8(16):(4,4,4,4), L9(18):(5,5,4,4), L10(20):(5,5,5,5).
     """
     n = int(n_orders)
     m = max(1, int(max_wave_size))
     if n < 2:
         return (n,)
-    if n <= 6:
+    if n <= 4:
         a = n // 2
         return (n - a, a)
-    target = 3 if n <= 10 else min(m, 4)
-    k = max(2, math.ceil(n / target))
+    if n <= 6:
+        k = 3
+    else:
+        k = max(4, math.ceil(n / m))
     base, rem = divmod(n, k)
     return tuple(base + (1 if i < rem else 0) for i in range(k))
 
@@ -159,18 +160,19 @@ def arrival_window_for_n(n_orders: int) -> tuple[int, int]:
 
 
 def burn_window_for_p(P: float) -> int:
-    """Burn window (seconds) as a smooth decay of Time Pressure P in [0, 1] (18s -> 2s)."""
+    """Burn window (seconds) as a smooth strictly decreasing decay across L1..L10 (18s -> 2s)."""
     p = float(P)
     if p <= 1e-9:
         return NKPR_BURN_MAX_TICKS
+    frac = min(1.0, max(0.0, p / 0.66))
     return max(
         NKPR_BURN_MIN_TICKS,
-        int(round(float(NKPR_BURN_MAX_TICKS) * ((1.0 - p) ** 1.45))),
+        int(round(float(NKPR_BURN_MAX_TICKS) * ((1.0 - frac) ** 0.95))),
     )
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above causal serve_tick) as a smooth decay of P in [0, 1] (32 -> 24 -> 17 -> 13 -> 10 -> 7 -> 5 -> 4 -> 3 -> 2s across L1..L10)."""
+    """Per-order deadline pad (seconds above causal serve_tick) strictly decreasing across L1..L10 (36 -> 6s)."""
     p = float(P)
     frac = min(1.0, max(0.0, p / NKPR_PAD_CUTOFF_P))
     rem = max(0.0, 1.0 - (frac ** NKPR_PAD_EXPONENT))
@@ -178,7 +180,7 @@ def deadline_pad_for_p(P: float) -> int:
 
 
 def window_cap_for_pr(P: float, R: float) -> int:
-    """Per-order arrival-to-deadline window ceiling (seconds), monotonically non-increasing in P (144s -> 134s)."""
+    """Per-order arrival-to-deadline window ceiling (seconds), monotonically non-increasing in P (166s -> 146s)."""
     p = min(1.0, max(0.0, float(P)))
     _ = float(R)
     return int(round(NKPR_WINDOW_CAP_BASE_TICKS - NKPR_WINDOW_CAP_P_SPAN_TICKS * p))
@@ -193,7 +195,7 @@ def wave_overlap_for_p(P: float) -> int:
 
 
 def wave_cadence_for_p(P: float) -> float:
-    """Exogenous per-order wave spacing (ticks/order in prior wave) strictly decreasing in P (26.0s -> 19.5s)."""
+    """Exogenous per-order wave spacing (ticks/order in prior wave) strictly decreasing in P (36.0s -> 18.0s)."""
     p = min(1.0, max(0.0, float(P)))
     return NKPR_CADENCE_MIN_TICKS + NKPR_CADENCE_SPAN_TICKS * ((1.0 - p) ** NKPR_CADENCE_EXPONENT)
 
