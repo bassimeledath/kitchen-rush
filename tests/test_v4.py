@@ -2497,8 +2497,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
             self.assertIn("L1 (2, 1, 0.000, 0.00)", md)
-            self.assertIn("L4 (8, 4, 0.600, 0.48)", md)
-            self.assertIn("L10 (20, 4, 0.818, 0.65)", md)
+            self.assertIn("L4 (8, 4, 0.600, 0.50)", md)
+            self.assertIn("L10 (20, 4, 0.818, 0.69)", md)
 
             # Verify BoundedWIPOraclePolicy and OnlineMPCPolicy full campaign/verify/index/report roundtrip on L4
             cdir_wip = root / "camp_wip"

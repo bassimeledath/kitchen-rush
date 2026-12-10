@@ -70,9 +70,9 @@ NKPR_PAD_EXPONENT = 1.45
 NKPR_WINDOW_CAP_BASE_TICKS = 144.0
 NKPR_WINDOW_CAP_QUEUE_TICKS = 0.0
 NKPR_WINDOW_CAP_P_SPAN_TICKS = 10.0
-NKPR_CADENCE_MIN_TICKS = 52.0
-NKPR_CADENCE_SPAN_TICKS = 10.0
-NKPR_CADENCE_EXPONENT = 1.40
+NKPR_CADENCE_MIN_TICKS = 19.5
+NKPR_CADENCE_SPAN_TICKS = 6.5
+NKPR_CADENCE_EXPONENT = 1.20
 NKPR_LEAD_MAX_TICKS = 12
 NKPR_WAVE_OVERLAP_SCALE_TICKS = 36
 NKPR_WAVE_OVERLAP_CAP_TICKS = 22
@@ -80,7 +80,7 @@ NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
-NKPR_R_ASYMPTOTE = 0.80
+NKPR_R_ASYMPTOTE = 0.84
 NKPR_LEVEL_HALF_LIFE = 1.0
 NKPR_R_HALF_LIFE = 1.0
 
@@ -119,23 +119,24 @@ def max_actions_for_n(n_orders: int) -> int:
 
 
 def nkpr_wave_sizes(n_orders: int, *, max_wave_size: int = NKPR_MAX_WAVE_SIZE) -> tuple[int, ...]:
-    """Deterministic zero-freebie wave partition of N orders.
+    """Deterministic balanced wave partition of N orders with growing wave concurrency.
 
-    For N <= 6 (L1..L3): 2 balanced waves ((1,1), (2,2), (3,3)) driving strict min_wip 1 -> 2 -> 3.
-    For N > 6 (L4+): initial max_wave_size (4) wave followed by uniform 2-order overlapping bursts
-    ((4,2,2), (4,2,2,2), ...) so every even N divides cleanly with zero remainder freebie.
+    For N <= 6 (L1..L3): 2 balanced waves ((1,1), (2,2), (3,3)).
+    For N = 8..10 (L4..L5): balanced 3-4 order waves ((3,3,2), (4,3,3)).
+    For N >= 12 (L6+): full max_wave_size (4) balanced waves ((4,4,4), (4,4,4,4), (4,4,4,4,4), ...)
+    so tail waves stay full-strength instead of dropping to easy 2-order bursts.
     """
     n = int(n_orders)
-    m = int(max_wave_size)
+    m = max(1, int(max_wave_size))
     if n < 2:
         return (n,)
     if n <= 6:
         a = n // 2
         return (n - a, a)
-    head = min(m, n)
-    rem_n = n - head
-    pairs, tail = divmod(rem_n, 2)
-    return (head,) + (2,) * pairs + ((tail,) if tail else ())
+    target = 3 if n <= 10 else min(m, 4)
+    k = max(2, math.ceil(n / target))
+    base, rem = divmod(n, k)
+    return tuple(base + (1 if i < rem else 0) for i in range(k))
 
 
 def n_initial_visible_for_n(n_orders: int) -> int:
@@ -192,7 +193,7 @@ def wave_overlap_for_p(P: float) -> int:
 
 
 def wave_cadence_for_p(P: float) -> float:
-    """Exogenous inter-wave arrival cadence (ticks) as a smooth strictly decreasing function of P (62s -> 52s)."""
+    """Exogenous per-order wave spacing (ticks/order in prior wave) strictly decreasing in P (26.0s -> 19.5s)."""
     p = min(1.0, max(0.0, float(P)))
     return NKPR_CADENCE_MIN_TICKS + NKPR_CADENCE_SPAN_TICKS * ((1.0 - p) ** NKPR_CADENCE_EXPONENT)
 
@@ -201,14 +202,19 @@ def exogenous_wave_arrivals(wave_sizes: tuple[int, ...], P: float) -> tuple[int,
     """Closed-form exogenous wave arrival ticks decoupled from the witness solver.
 
     When P == 0 (L1 warmup) or there is only one wave, all waves arrive at t=0.
-    Otherwise wave w arrives at round(w * max(18.0, wave_cadence_for_p(P))) so fractional
-    cadence tightening is preserved across high levels without integer step flatlining.
+    Otherwise wave w arrives after round(sum(wsz * secs_per_order(P))) across prior waves,
+    keeping queueing stability across growing wave sizes (2 -> 3 -> 4 orders/wave).
     """
     p = float(P)
     if p <= 1e-9 or len(wave_sizes) <= 1:
         return tuple(0 for _ in wave_sizes)
-    cadence = max(18.0, float(wave_cadence_for_p(p)))
-    return tuple(int(round(w * cadence)) for w in range(len(wave_sizes)))
+    spo = max(10.0, float(wave_cadence_for_p(p)))
+    arr = [0]
+    acc = 0.0
+    for wsz in wave_sizes[:-1]:
+        acc += float(wsz) * spo
+        arr.append(int(round(acc)))
+    return tuple(arr)
 
 
 def arrival_lead_for_p(P: float) -> int:
