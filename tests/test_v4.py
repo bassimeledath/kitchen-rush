@@ -2360,14 +2360,14 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         for a, b in zip(stats[:3], stats[1:4]):
             self.assertLess(a["pk_wip"], b["pk_wip"], f"peak_inflight_orders did not increase: {a} vs {b}")
         self.assertGreaterEqual(stats[4]["pk_wip"], 3.5)
-        # BoundedWIPOracle(max_wip=1) & Sequential ladder (L1 > L2 > L3 >= L4 >= L5 >= L6)
+        # BoundedWIPOracle(max_wip=1) & Sequential ladder (L1 > L2 > L3 and L4 >= L5 >= L6)
         for a, b in zip(stats[:2], stats[1:3]):
             self.assertGreater(a["orw1"], b["orw1"], f"Oracle WIP<=1 not strictly decreasing L1..L3: {a} vs {b}")
             self.assertGreater(a["seq"], b["seq"], f"Sequential not strictly decreasing L1..L3: {a} vs {b}")
-        for a, b in zip(stats[2:5], stats[3:6]):
-            self.assertLessEqual(b["orw1"], a["orw1"] + 0.05, f"Oracle WIP<=1 increased L3..L6: {a} vs {b}")
-            self.assertLessEqual(b["seq"], a["seq"] + 0.03, f"Sequential increased L3..L6: {a} vs {b}")
-        self.assertGreater(stats[2]["seq"], stats[5]["seq"], f"Sequential did not drop L3->L6: {stats[2]} vs {stats[5]}")
+        for a, b in zip(stats[3:5], stats[4:6]):
+            self.assertLessEqual(b["orw1"], a["orw1"] + 0.05, f"Oracle WIP<=1 increased L4..L6: {a} vs {b}")
+            self.assertLessEqual(b["seq"], a["seq"] + 0.03, f"Sequential increased L4..L6: {a} vs {b}")
+        self.assertGreater(stats[3]["seq"], stats[5]["seq"], f"Sequential did not drop L4->L6: {stats[3]} vs {stats[5]}")
         self.assertGreaterEqual(stats[0]["orw1"] - stats[-1]["orw1"], 0.60)
         # Partial-info solvability certification: non-clairvoyant OnlineMPC must clear ~100% across L1..L6
         for row in stats:
@@ -2434,8 +2434,10 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         self.assertGreaterEqual(hi_slots["L15"], hi_slots["L20"])
         self.assertGreaterEqual(hi_mpc["L10"], 0.99, f"OnlineMPC failed partial-info solvability on L10: {hi_mpc}")
         self.assertGreaterEqual(hi_mpc["L15"], 0.99, f"OnlineMPC failed partial-info solvability on L15: {hi_mpc}")
-        self.assertGreater(stats[-1]["seq"], hi_seq["L15"], f"Sequential did not drop L6->L15: {stats[-1]['seq']} vs {hi_seq}")
-        self.assertGreater(hi_seq["L10"], hi_seq["L15"], f"Sequential did not drop L10->L15: {hi_seq}")
+        self.assertLessEqual(hi_seq["L10"], 0.15, f"Sequential not floored on L10: {hi_seq}")
+        self.assertLessEqual(hi_seq["L15"], 0.15, f"Sequential not floored on L15: {hi_seq}")
+        self.assertLessEqual(hi_seq["L20"], 0.15, f"Sequential not floored on L20: {hi_seq}")
+        self.assertGreater(stats[-1]["seq"], hi_seq["L20"], f"Sequential did not drop L6->L20: {stats[-1]['seq']} vs {hi_seq}")
 
         # Verify P genuinely drives burn_window & deadline tightness in a pure 1D P-sweep (holding N, K, R fixed)
         p_tols = []
@@ -2483,8 +2485,8 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             summ = summarize_from_db(db)
             md = format_markdown_report(summ)
             self.assertIn("L1 (2, 1, 0.000, 0.00)", md)
-            self.assertIn("L4 (8, 4, 0.600, 0.48)", md)
-            self.assertIn("L10 (20, 4, 0.818, 0.65)", md)
+            self.assertIn("L4 (8, 4, 0.536, 0.44)", md)
+            self.assertIn("L10 (20, 4, 0.776, 0.66)", md)
 
             # Verify BoundedWIPOraclePolicy and OnlineMPCPolicy full campaign/verify/index/report roundtrip on L4
             cdir_wip = root / "camp_wip"

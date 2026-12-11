@@ -62,11 +62,13 @@ NKPR_CAP_MAX = 3
 NKPR_PEAK_CAP = 6
 NKPR_MAX_WAVE_SIZE = 4
 NKPR_BURN_MAX_TICKS = 18
-NKPR_BURN_MIN_TICKS = 1
+NKPR_BURN_MIN_TICKS = 3
 NKPR_PAD_MAX_TICKS = 32
-NKPR_PAD_MIN_TICKS = 4
-NKPR_PAD_CUTOFF_P = 0.78
-NKPR_PAD_EXPONENT = 2.00
+NKPR_PAD_MIN_TICKS = 3
+NKPR_PAD_CUTOFF_P = 0.84
+NKPR_PAD_EXPONENT = 1.45
+NKPR_WINDOW_CAP_BASE_TICKS = 230.0
+NKPR_WINDOW_CAP_P_SPAN_TICKS = 18.0
 NKPR_LEAD_MAX_TICKS = 12
 NKPR_WAVE_OVERLAP_SCALE_TICKS = 36
 NKPR_WAVE_OVERLAP_CAP_TICKS = 22
@@ -74,9 +76,9 @@ NKPR_SLACK_MAX = 0.55
 NKPR_SLACK_MIN = 0.010
 NKPR_MIN_PAD_MAX = 14
 NKPR_MIN_PAD_MIN = 1
-NKPR_R_ASYMPTOTE = 0.80
-NKPR_LEVEL_HALF_LIFE = 1.0
-NKPR_R_HALF_LIFE = 1.0
+NKPR_R_ASYMPTOTE = 0.88
+NKPR_LEVEL_HALF_LIFE = 1.6
+NKPR_R_HALF_LIFE = 2.0
 
 _NAMED_LEVEL_LABELS: dict[int, str] = {
     1: "Serial Warmup",
@@ -113,23 +115,22 @@ def max_actions_for_n(n_orders: int) -> int:
 
 
 def nkpr_wave_sizes(n_orders: int, *, max_wave_size: int = NKPR_MAX_WAVE_SIZE) -> tuple[int, ...]:
-    """Deterministic zero-freebie wave partition of N orders.
+    """Deterministic zero-sawtooth wave partition capped at max_wave_size (4, matching MAX_HANDS=4).
 
-    For N <= 6 (L1..L3): 2 balanced waves ((1,1), (2,2), (3,3)) driving strict min_wip 1 -> 2 -> 3.
-    For N > 6 (L4+): initial max_wave_size (4) wave followed by uniform 2-order overlapping bursts
-    ((4,2,2), (4,2,2,2), ...) so every even N divides cleanly with zero remainder freebie.
+    L1(2):(1,1), L2(4):(2,2), L3(6):(3,3),
+    L4(8):(2,2,2,2), L5(10):(3,3,2,2), L6(12):(3,3,3,3),
+    L7(14):(4,4,3,3), L8(16):(4,4,4,4), L9(18):(4,4,4,3,3), L10(20):(4,4,4,4,4).
     """
     n = int(n_orders)
-    m = int(max_wave_size)
+    m = max(1, int(max_wave_size))
     if n < 2:
         return (n,)
     if n <= 6:
         a = n // 2
         return (n - a, a)
-    head = min(m, n)
-    rem_n = n - head
-    pairs, tail = divmod(rem_n, 2)
-    return (head,) + (2,) * pairs + ((tail,) if tail else ())
+    k = max(4, math.ceil(n / m))
+    base, rem = divmod(n, k)
+    return tuple(base + (1 if i < rem else 0) for i in range(k))
 
 
 def n_initial_visible_for_n(n_orders: int) -> int:
@@ -152,22 +153,30 @@ def arrival_window_for_n(n_orders: int) -> tuple[int, int]:
 
 
 def burn_window_for_p(P: float) -> int:
-    """Burn window (seconds) as a smooth decay of Time Pressure P in [0, 1] (18s -> 1s)."""
+    """Burn window (seconds) as a smooth decay of Time Pressure P in [0, 1] (18s -> 3s)."""
     p = float(P)
     if p <= 1e-9:
         return NKPR_BURN_MAX_TICKS
+    frac = min(1.0, max(0.0, p / 0.84))
     return max(
         NKPR_BURN_MIN_TICKS,
-        int(round(float(NKPR_BURN_MAX_TICKS) * ((1.0 - p) ** 1.15))),
+        int(round(float(NKPR_BURN_MAX_TICKS) * ((1.0 - frac) ** 1.05))),
     )
 
 
 def deadline_pad_for_p(P: float) -> int:
-    """Per-order deadline pad (seconds above causal serve_tick) as a smooth concave decay of P in [0, 1] (32 -> 26 -> 19 -> 13 -> 9 -> 5 -> 4s)."""
+    """Per-order deadline pad (seconds above causal serve_tick) strictly decreasing across L1..L10 (32 -> 3s)."""
     p = float(P)
     frac = min(1.0, max(0.0, p / NKPR_PAD_CUTOFF_P))
     rem = max(0.0, 1.0 - (frac ** NKPR_PAD_EXPONENT))
     return max(NKPR_PAD_MIN_TICKS, int(round(NKPR_PAD_MAX_TICKS * rem)))
+
+
+def window_cap_for_pr(P: float, R: float) -> int:
+    """Per-order arrival-to-deadline window ceiling (seconds), monotonically non-increasing in P (230s -> 212s)."""
+    p = min(1.0, max(0.0, float(P)))
+    _ = float(R)
+    return int(round(NKPR_WINDOW_CAP_BASE_TICKS - NKPR_WINDOW_CAP_P_SPAN_TICKS * p))
 
 
 def wave_overlap_for_p(P: float) -> int:
@@ -179,9 +188,33 @@ def wave_overlap_for_p(P: float) -> int:
 
 
 def wave_cadence_for_p(P: float) -> float:
-    """Target inter-burst arrival cadence (ticks) as a smooth strictly decreasing function of P."""
+    """Exogenous sublinear wave-spacing scale factor strictly decreasing in P (1.34 -> 0.88)."""
+    p = min(1.0, max(0.0, float(P)))
+    return 0.88 + 0.46 * ((1.0 - p) ** 1.25)
+
+
+def exogenous_wave_arrivals(wave_sizes: tuple[int, ...], P: float) -> tuple[int, ...]:
+    """Closed-form exogenous wave arrival ticks decoupled from the witness solver.
+
+    When P == 0 (L1 warmup) or there is only one wave, all waves arrive at t=0.
+    For L2..L10 (<= 5 waves), wave w arrives after sublinear spacing
+    sum((30 + 12 * wsz) * wave_cadence_for_p(P)), eliminating release_cap negative-feedback
+    stalls while keeping peak WIP strictly increasing. For unbounded high tiers (6+ waves,
+    N > 20) where R compresses slots to 8, a steady-state cadence floor (1.32) prevents
+    supercritical queue blowup across 8–10 consecutive waves.
+    """
     p = float(P)
-    return 18.0 + 68.0 * (max(0.0, 1.0 - p) ** 1.40)
+    if p <= 1e-9 or len(wave_sizes) <= 1:
+        return tuple(0 for _ in wave_sizes)
+    scale = float(wave_cadence_for_p(p))
+    if len(wave_sizes) > 5:
+        scale = max(1.32 + 0.04 * float(len(wave_sizes) - 6), scale)
+    arr = [0]
+    acc = 0.0
+    for wsz in wave_sizes[:-1]:
+        acc += (30.0 + 12.0 * float(wsz)) * scale
+        arr.append(int(round(acc)))
+    return tuple(arr)
 
 
 def arrival_lead_for_p(P: float) -> int:
@@ -477,9 +510,10 @@ RULES_TEXT = (
     "- Inference pauses game time; only executed tool calls advance the clock.\n"
     "- Action durations (fixed transit + handling): collect=1s, cook=1s, collect_cooked=1s, serve=1s, "
     "discard=1s, chop=2s, plate=2s. Invalid actions cost 3s and cancel remaining calls in the batch.\n"
-    "- You may emit 1 to 8 sequential tool calls per turn. A batch interrupts (canceling remaining unexecuted calls) "
+    "- You may emit 1 to 8 sequential tool calls per turn. A batch interrupts between calls (never mid-`wait`), canceling remaining unexecuted calls "
     "ONLY on: invalid_action, order_arrived, burned, order_expired, or terminal. Normal cooking-ready events do NOT interrupt.\n"
-    "- `wait(seconds)` runs atomically for the full requested integer seconds (1..120).\n"
+    "- `wait(seconds)` runs atomically for the full requested integer seconds (1..120) and NEVER stops early when an order arrives; "
+    "to wake promptly when a new order arrives, chain short waits (e.g. multiple `wait(5)` calls) in one batch instead of one long `wait`.\n"
     "- You have 4 hand slots. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
     "prepared ingredients for that recipe with NO extra unplated items (already-plated dishes in hand are allowed).\n"
     "- Certified non-speculative mode: you may only collect, chop, cook, or plate for currently ACTIVE unmatched orders.\n"

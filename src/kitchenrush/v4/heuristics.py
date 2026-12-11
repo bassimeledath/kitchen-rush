@@ -1106,7 +1106,7 @@ class OnlineMPCPolicy(ReferencePolicy):
             ord_plate_node[oi] = (s_pl, e_pl)
             ord_serve_node[oi] = (s_sv, e_sv)
 
-            model.Add(s_sv >= e_pl).OnlyEnforceIf(pres)
+            model.Add(s_sv == e_pl).OnlyEnforceIf(pres)
             model.Add(e_sv <= int(o["deadline_tick"])).OnlyEnforceIf(pres)
             dd = model.NewIntVar(DUR_SHORT, max(DUR_SHORT, horizon - T0), f"dd_{oi}")
             model.Add(dd == e_sv - e_pl).OnlyEnforceIf(pres)
