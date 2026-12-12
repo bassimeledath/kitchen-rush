@@ -89,23 +89,33 @@ All 257 calls are counted once. The interruptions may have affected caching.
 DeepSeek Pro's original route returned an unbilled HTTP 404 before any action.
 The same kitchen was then attempted on Alibaba with fallbacks disabled.
 
-### Eleven completed configurations excluding DeepSeek Pro
+Pro finished 9/16 in 64 turns at $0.77. Its first seven turns each exhausted
+16,384 output tokens without a tool call. All seven are included. Flash had
+one truncated turn and Nemotron two. This is material evidence of a tool-use
+and output-budget interaction. Disclose it alongside results. Dropping Pro
+would reduce the base estimate to $811, but selecting on the observed score
+would compromise the comparison. Freeze eligibility before funding.
 
-Provider receipts total $10.49 for these L2 shifts, versus $102.95 if the same
-input tokens had been charged at ordinary prompt rates. Providers reported 98.0%
-of input tokens as cache reads. The estimated net saving was 89.8% of the
+### All twelve configurations
+
+Provider receipts total $11.26 for these L2 shifts, versus $105.95 if the same
+input tokens had been charged at ordinary prompt rates. Providers reported 97.7%
+of input tokens as cache reads. The estimated net saving was 89.4% of the
 counterfactual bill, including the effect of writes. These numbers describe
-the token mix of this kitchen. They do not guarantee a future discount.
+the token mix of this kitchen. New charges were $11.22 excluding prior Luna. They do not guarantee a future discount.
 
 | Families | Episodes | Base USD | 25% more turns USD |
 |---:|---:|---:|---:|
-| 1 | 55 | 40.54 | 56.29 |
-| 3 | 165 | 121.61 | 168.88 |
-| 5 | 275 | 202.69 | 281.47 |
-| 10 | 550 | 405.37 | 562.93 |
-| 20 | 1,100 | 810.74 | 1,125.86 |
+| 1 | 60 | 43.57 | 60.36 |
+| 3 | 180 | 130.71 | 181.09 |
+| 5 | 300 | 217.85 | 301.81 |
+| 10 | 600 | 435.69 | 603.63 |
+| 20 | 1,200 | 871.39 | 1,207.26 |
 
 Use the actual price tier of each request and reported completion charge.
+For Alibaba, receipt rates varied between $0.5808 and $0.66 per million fresh
+prompt tokens during this pilot. Both fit under the pinned maximum. Use the
+corresponding per-request read and generation rates in the calculation.
 At constant tokens the uncached comparison replaces the full prompt charge
 with regular input pricing. For projections, let C be the observed L2 charge
 and R its cache-read component. Price a shift at (C − R)r + Rr². Repeated
@@ -113,7 +123,7 @@ history grows with both the number of turns and their length. The short ratios
 are r = 130.85/251 at L0 and 143.75/251 at L1, using mean reference actions.
 Use r = 1 at L2–L4. Luna uses its own five measured shifts instead. The stress
 column multiplies r by 1.25, including for each Luna shift. Another sensitivity
-test charges 1% of estimated cache reads at regular input rates, adding $66.89
+test charges 1% of estimated cache reads at regular input rates, adding $68.50
 over 20 families. Scenarios exclude tariff changes, retries and credit fees.
 One kitchen per configuration gives no statistical cost bound.
 
