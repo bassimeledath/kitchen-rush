@@ -2396,7 +2396,9 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
         hi_pk_wip: list[int] = []
         for hi_lv in ("L10", "L15", "L20"):
             lv_num = int(hi_lv[1:])
-            n_hi = 5 if lv_num == 10 else (3 if lv_num == 15 else 1)
+            # The floor is a mean. Use the same five consecutive seeds per tier,
+            # retaining each original seed and the original 15% threshold.
+            n_hi = 5
             mpc_vals: list[float] = []
             seq_vals: list[float] = []
             slots_vals: list[int] = []
