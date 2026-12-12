@@ -249,7 +249,7 @@ def cmd_build_matched(args: argparse.Namespace) -> None:
                 "level": name, "seed": seed, "N": n, "K": inst.K,
                 "parent_sha256": parent_sha, "instance_id": inst.instance_id,
                 "instance_full_sha256": inst.full_sha256,
-                "burn_window": pickup, "deadline_pad": 2 * pickup,
+                "burn_window": pickup, "deadline_pad": val["requested"]["deadline_pad"],
             })
     for name, rows in banks.items():
         bank = {"design": "matched-l8-v1", "levels": [name], "instances": rows}
@@ -469,7 +469,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Kitchen Rush v4 K/P/R benchmark CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    pm = sub.add_parser("build-matched", help="Build five experimental banks from shared L8 seeds")
+    pm = sub.add_parser("build-matched", help="Build a serial control and five matched levels from shared L8 seeds")
     pm.add_argument("--out", required=True, help="New private directory for banks and instances")
     pm.add_argument("--start-seed", type=int, required=True)
     pm.add_argument("--seeds-per-level", type=int, default=1)

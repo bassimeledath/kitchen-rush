@@ -124,12 +124,19 @@ def _validate_matched(instance: KitchenInstance, sidecar: dict[str, Any]) -> lis
             burn_window_ticks=3,
         ):
             return ["Invalid matched parent physics"]
-        if sidecar["requested"] != matched.requested(parent, level):
-            return ["Invalid matched setting metadata"]
         errors = validate_certified_instance(parent, cert)
         if errors:
             return [f"Matched parent: {err}" for err in errors]
-        if instance.full_sha256 != matched.derive(parent, level).full_sha256:
+        extension = 0
+        if level == "L0":
+            expected, plan, extension = matched.serial_control(matched.derive(parent, "L1"))
+            if sidecar["witness_actions"] != plan:
+                return ["Incorrect serial schedule"]
+        else:
+            expected = matched.derive(parent, level)
+        if sidecar["requested"] != matched.requested(parent, level, extension):
+            return ["Invalid matched setting metadata"]
+        if instance.full_sha256 != expected.full_sha256:
             return ["Matched kitchen differs from the expected transformation"]
         # The deadline reference must equal the actual parent delivery times.
         cap = max_actions_for_n(16)
@@ -143,7 +150,7 @@ def _validate_matched(instance: KitchenInstance, sidecar: dict[str, Any]) -> lis
         actions = sidecar["witness_actions"]
         if sidecar["witness_batches"] != [[a] for a in actions]:
             return ["Matched witness batches disagree with the schedule"]
-        if level != "L1" and actions != cert["witness_actions"]:
+        if level not in ("L0", "L1") and actions != cert["witness_actions"]:
             return ["Full shifts must use the original L8 schedule"]
         replay = replay_verify_witness(instance, [ToolCall(**a) for a in actions])
         if not replay["ok"] or replay != sidecar["witness_replay"]:
@@ -676,7 +683,7 @@ def _verify_parsed_records(
     harness = meta.get("harness_limits")
     inst_max_act = max_actions_for_n(len(instance.orders))
     exp_max_act = inst_max_act
-    if manifest is not None and isinstance(manifest.get("planned_episodes"), list):
+    if manifest is not None and manifest.get("limit_policy") != "per_instance" and isinstance(manifest.get("planned_episodes"), list):
         planned_ns = [
             int(e["N"])
             for e in manifest["planned_episodes"]
@@ -888,6 +895,8 @@ def _verify_parsed_records(
                         "allow_fallbacks": False,
                         "require_parameters": True,
                     }
+                    if model_meta.get("max_price") is not None:
+                        expected_params["provider"]["max_price"] = model_meta["max_price"]
                 if params != expected_params:
                     errors.append(f"request_intent {req_id} params mismatch with meta.model_meta")
 
@@ -1452,6 +1461,11 @@ def _verify_parsed_records(
         if ep_id in planned:
             p = planned[ep_id]
             precommitted_primary = p.get("primary") is True
+            if manifest.get("limit_policy") == "per_instance":
+                label = (validation_sidecar or {}).get("level")
+                expected_label = "L5" if label == "L8" else label
+                if p.get("matched_level") != expected_label or p.get("N") != len(instance.orders):
+                    errors.append("Incorrect matched level or order count in manifest")
             ep_setup = meta.get("model_setup_id")
             if (
                 p.get("instance_full_sha256") != instance.full_sha256

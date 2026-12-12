@@ -347,6 +347,7 @@ def create_campaign(
     source_hash: str = "dev",
     split: str = "dev",
     instances_root: Path | None = None,
+    matched_levels: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Create a new immutable campaign manifest & pricing snapshot; refuses accidental overwrite."""
     manifest_path = campaign_dir / "manifest.json"
@@ -392,6 +393,8 @@ def create_campaign(
                 "attempt": 0,
                 "primary": True,
             }
+            if matched_levels is not None:
+                entry_obj["matched_level"] = matched_levels[inst.instance_id]
             if val_shas.get(inst.instance_id) is not None:
                 entry_obj["validation_sha256"] = val_shas[inst.instance_id]
             planned_episodes.append(entry_obj)
@@ -428,6 +431,10 @@ def create_campaign(
         "model_setups": {a.name: dict(a.metadata) for a in adapters},
         "planned_episodes": planned_episodes,
     }
+    if matched_levels is not None:
+        # All six levels share the ledger. Older manifests retain their campaign maximum.
+        manifest["limit_policy"] = "per_instance"
+        manifest.pop("harness_limits")
     with manifest_path.open("x", encoding="utf-8") as f:
         f.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
@@ -881,6 +888,9 @@ def resume_campaign(
             with io_lock:
                 _append_run_ledger(runs_jsonl, {"event": "started", "episode_id": ep_id, "attempt": entry["attempt"]})
             limits = manifest.get("harness_limits") or {}
+            if manifest.get("limit_policy") == "per_instance":
+                limit = max_actions_for_n(len(inst.orders))
+                limits = {"max_actions": limit, "max_turns": limit}
             try:
                 res = run_episode(
                     episode_id=ep_id,

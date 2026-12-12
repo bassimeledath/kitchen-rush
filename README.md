@@ -17,8 +17,9 @@ with every charge retained in the $200 total. [V1 results are archived](README.v
 
 The [matched five-level study](docs/v4/MATCHED_LEVELS.md) asks how reliably an agent
 coordinates overlapping orders as the shift gets longer and timing margins shrink.
-It includes offline reproduction steps and pilot results. The first level already requires
-overlap on every sampled kitchen. Its accessibility to smaller models is an open question.
+The [evaluation plan and cost estimate](docs/v4/MATCHED_CAMPAIGN.md) include a separate
+L0 control that a serial policy can clear. The first scored level requires overlap on
+every sampled kitchen. Its accessibility to smaller models is an open question.
 
 ## Three ideas
 

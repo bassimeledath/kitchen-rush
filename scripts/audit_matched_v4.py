@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from kitchenrush.v4.env import KitchenEnv  # noqa: E402
 from kitchenrush.v4.generator import load_instance  # noqa: E402
 from kitchenrush.v4.heuristics import make_online_policy  # noqa: E402
-from kitchenrush.v4.matched import SETTINGS  # noqa: E402
+from kitchenrush.v4.matched import SCORED, SETTINGS  # noqa: E402
 from kitchenrush.v4.schema import max_actions_for_n  # noqa: E402
 from kitchenrush.v4.verify import validate_certified_instance  # noqa: E402
 
@@ -55,10 +55,10 @@ def main() -> None:
                 replay(args.instances_dir, row)
             scores[s][level] = [int(row[p]) / n for p in POLICIES]
     if set(scores) != set(range(112001, 112061)) or any(
-        set(v) != set(SETTINGS) for v in scores.values()
+        set(v) != set(SCORED) for v in scores.values()
     ):
         raise ValueError("Incomplete calibration panel")
-    for level in SETTINGS:
+    for level in SCORED:
         values = [v[level] for v in scores.values()]
         print(
             level,
@@ -69,7 +69,7 @@ def main() -> None:
             "clears",
             sum(r.count(1) for r in values),
         )
-    levels = list(SETTINGS)
+    levels = list(SCORED)
     for a, b in zip(levels[:-1], levels[1:], strict=True):
         # Average the three policies within each seed, then sample whole paired kitchens.
         drops = [100 * (mean(row[a]) - mean(row[b])) for row in scores.values()]

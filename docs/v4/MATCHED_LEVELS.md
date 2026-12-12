@@ -9,10 +9,11 @@ This is a calibration proposal. The standard v4 generator and its serial warmup 
 available through `build-bank`. The experimental `build-matched` command generates one
 accepted NKPR L8 per seed. A family shares recipes, appliances, cook durations, chef
 capacity and the arrival times of all retained orders. The parent releases four orders
-at each of seconds 0, 76, 151 and 227. L1 keeps only the first two groups.
+at each of seconds 0, 76, 151 and 227. L0 and L1 keep only the first two groups. See the [evaluation plan](MATCHED_CAMPAIGN.md) for scoring, sample size and costs.
 
 | Setting | Orders | Delivery margin | Pickup window | Interpretation |
 |---|---:|---:|---:|---|
+| L0 (separate) | 8 | 36 s + Δ | 18 s | Execute one order at a time |
 | L1 | 8 | 36 s | 18 s | Coordinate two waves |
 | L2 | 16 | 36 s | 18 s | Sustain coordination over twice as many orders |
 | L3 | 16 | 24 s | 12 s | Recover with less time |
@@ -21,13 +22,22 @@ at each of seconds 0, 76, 151 and 227. L1 keeps only the first two groups.
 
 ## What the numbers mean
 
-Let Sᵢ be the original online planner's delivery tick for order i. The deadline is
+Let Sᵢ be the original online planner's delivery tick for order i. For L1–L5 the deadline is
 Sᵢ + 2b, where b is the pickup window in seconds. This keeps the parent's 2 to 1
 ratio and the same priority ordering. Both margins scale together. The reference
 plan need not be optimal. This design measures execution with priority cues, since
 the deadlines reveal a service ordering. The parent also allocates hardware using
 the entire order stream. Neither priority discovery nor a count of tasks handled
 simultaneously can be inferred from the level number.
+
+L0 adds one constant Δ to all L1 deadlines and to the horizon. First run
+`SequentialPolicy` with nonbinding deadlines to obtain delivery ticks Tᵢ. For
+L1 deadlines Dᵢ, use Δ = 36 + max(0, maxᵢ(Tᵢ − Dᵢ)). This preserves priority
+order and gives that serial plan at least 36 seconds of delivery slack. Replaying
+with the actual deadlines must yield the same actions and delivery ticks, with
+empty hands and free appliances after each serve. Ingredients of one dish can
+cook together. L0 checks basic tool use and within-dish timing. It does not
+guarantee that an arbitrary serial strategy or language model will succeed.
 
 The L1 to L2 step changes shift length and the total action and turn budgets.
 The first eight recipes stay fixed. Later arrivals can compete for resources before
@@ -99,10 +109,10 @@ python scripts/run_v4.py build-matched --out runs/v4/matched-audit \
 python scripts/audit_matched_v4.py --instances-dir runs/v4/matched-audit/instances
 ```
 
-Each bank uses its own campaign. Keep them separate. The legacy runner takes
-the largest budget in a mixed campaign and the offline witness router can see
-identical initial states for L1 and L2. Independent banks give 240 actions and
-240 turns on L1 and 480 of each on L2–L5. The P and R fields describe the parent.
+Keep the legacy `run-baselines` witness campaigns separate. The witness router
+can see identical initial states for L1 and L2. The [matched campaign runner](MATCHED_CAMPAIGN.md)
+instead uses a single ledger for all levels with 240 actions and 240 turns on
+L0–L1 and 480 of each on L2–L5. The P and R fields describe the parent.
 Use bank labels and hashes to group results. The original L8 sidecar stays intact
 for L5. Derived levels require their own private sidecars, including the parent
 and its certificate. Validation reconstructs the derivative and checks the plan.
