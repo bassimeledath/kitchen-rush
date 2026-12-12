@@ -354,6 +354,7 @@ def _run_causal_online_witness(
     *,
     P_f: float,
     solver_seed: int = 42,
+    use_visible_deadlines: bool = False,
 ) -> dict[str, Any]:
     """Run non-clairvoyant OnlineMPCPolicy with online wave pacing to produce a 100% causal witness."""
     from .env import KitchenEnv
@@ -369,7 +370,8 @@ def _run_causal_online_witness(
     for wi, w in enumerate(waves):
         arr = wave_arrivals[wi]
         for o in w:
-            init_list.append(Order(o.order_id, o.recipe_id, arr, 100_000))
+            deadline = o.deadline_tick if use_visible_deadlines else 100_000
+            init_list.append(Order(o.order_id, o.recipe_id, arr, deadline))
     init_orders = tuple(init_list)
 
     env = KitchenEnv(

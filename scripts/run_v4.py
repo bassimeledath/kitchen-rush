@@ -34,11 +34,12 @@ from kitchenrush.v4.heuristics import (  # noqa: E402
     make_online_policy,
 )
 from kitchenrush.v4.index import build_index  # noqa: E402
+from kitchenrush.v4.matched import SETTINGS, generate_matched_family  # noqa: E402
 from kitchenrush.v4.metrics import format_markdown_report, summarize_from_db  # noqa: E402
 from kitchenrush.v4.replay import export_v4_replay  # noqa: E402
 from kitchenrush.v4.runner import create_campaign, resume_campaign  # noqa: E402
 from kitchenrush.v4.schema import ToolCall, burn_window_for_p, nkpr_for_level, parse_level_number  # noqa: E402
-from kitchenrush.v4.verify import verify_campaign  # noqa: E402
+from kitchenrush.v4.verify import validate_certified_instance, verify_campaign  # noqa: E402
 
 
 def _spec(key: str, model_id: str, tier: str, inp: float, out: float, effort: str) -> ModelSpec:
@@ -226,6 +227,34 @@ class _InstanceOracleWIPRouter(ReferencePolicy):
             pol.reset()
             self._inner = pol
         return self._inner.choose(static_ctx, dyn)
+
+
+def cmd_build_matched(args: argparse.Namespace) -> None:
+    """One bank per level keeps budgets local and avoids identical L1/L2 initial observations."""
+    if args.seeds_per_level < 1:
+        raise SystemExit("--seeds-per-level must be positive")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=False)
+    banks: dict[str, list[dict[str, Any]]] = {name: [] for name in SETTINGS}
+    for seed in range(args.start_seed, args.start_seed + args.seeds_per_level):
+        family = generate_matched_family(seed)
+        parent_sha = family["L5"][0].full_sha256
+        for name, (inst, val) in family.items():
+            errors = validate_certified_instance(inst, val)
+            if errors:
+                raise ValueError(f"{name} seed {seed}: {errors[0]}")
+            save_instance(out / "instances", inst, val)
+            n, pickup = SETTINGS[name]
+            banks[name].append({
+                "level": name, "seed": seed, "N": n, "K": inst.K,
+                "parent_sha256": parent_sha, "instance_id": inst.instance_id,
+                "instance_full_sha256": inst.full_sha256,
+                "burn_window": pickup, "deadline_pad": 2 * pickup,
+            })
+    for name, rows in banks.items():
+        bank = {"design": "matched-l8-v1", "levels": [name], "instances": rows}
+        _atomic_write_text(out / f"{name}.json", json.dumps(bank, indent=2) + "\n")
+    print(f"Saved {len(banks)} matched banks to {out}")
 
 
 def cmd_build_bank(args: argparse.Namespace) -> None:
@@ -439,6 +468,12 @@ def cmd_export_replay(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Kitchen Rush v4 K/P/R benchmark CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    pm = sub.add_parser("build-matched", help="Build five experimental banks from shared L8 seeds")
+    pm.add_argument("--out", required=True, help="New private directory for banks and instances")
+    pm.add_argument("--start-seed", type=int, required=True)
+    pm.add_argument("--seeds-per-level", type=int, default=1)
+    pm.set_defaults(func=cmd_build_matched)
 
     pb = sub.add_parser("build-bank")
     pb.add_argument("--instances-dir", default=str(ROOT / "runs/v4/instances"))

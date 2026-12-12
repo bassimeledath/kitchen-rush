@@ -13,10 +13,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install (core is stdlib-only)
+      - name: Install test dependencies including the v4 solver
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
+          pip install -e ".[v4]"
           pip install pytest
       - name: Run tests
         run: pytest -q

@@ -13,6 +13,13 @@ The 29-configuration checkpoint has started but paused after an OpenRouter fundi
 its unfinished runs are unranked. Earlier runs remain diagnostic,
 with every charge retained in the $200 total. [V1 results are archived](README.v1.md).
 
+### Experimental v4 calibration
+
+The [matched five-level study](docs/v4/MATCHED_LEVELS.md) asks how reliably an agent
+coordinates overlapping orders as the shift gets longer and timing margins shrink.
+It includes offline reproduction steps and pilot results. The first level already requires
+overlap on every sampled kitchen. Its accessibility to smaller models is an open question.
+
 ## Three ideas
 
 1. **Useful work.** Complete requested orders through valid actions. Wrong choices cost
