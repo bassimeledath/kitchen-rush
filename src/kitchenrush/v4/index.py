@@ -90,7 +90,12 @@ CREATE TABLE episodes (
     horizon_tick INTEGER NOT NULL,
     game_time_ticks INTEGER NOT NULL,
     wall_s REAL,
-    unresolved_reservations_usd REAL
+    unresolved_reservations_usd REAL,
+    design TEXT,
+    matched_level TEXT,
+    parent_sha256 TEXT,
+    burn_window INTEGER,
+    deadline_pad INTEGER
 );
 
 CREATE TABLE orders (
@@ -243,10 +248,12 @@ def build_index(
             seen_cdirs.add(resolved_cdir)
             manifest_path = cdir / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
+            plan = {}
             if isinstance(manifest, dict):
                 cid = str(manifest.get("campaign_id") or cdir.name)
                 for pe in manifest.get("planned_episodes", []):
                     if isinstance(pe, dict) and isinstance(pe.get("episode_id"), str):
+                        plan[pe["episode_id"]] = pe
                         conn.execute(
                             "INSERT OR REPLACE INTO planned_episodes VALUES (?,?,?,?,?)",
                             (
@@ -398,6 +405,7 @@ def build_index(
                     conn.execute(
                         """
                         INSERT INTO episodes VALUES (
+                            ?,?,?,?,?,
                             ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                         )
                         """,
@@ -444,6 +452,8 @@ def build_index(
                             int(final["tick"]) if final is not None else obs_last_tick,
                             wall_s,
                             float(unres_usd) if isinstance(unres_usd, (int, float)) else None,
+                            *(plan.get(ep_id, {}).get(field) for field in
+                              ("design", "matched_level", "parent_sha256", "burn_window", "deadline_pad")),
                         ),
                     )
 
@@ -482,6 +492,7 @@ def query_cell_summary(db_path: Path) -> list[dict[str, Any]]:
                 model_setup,
                 model_meta_sha256,
                 adapter_type,
+                design, matched_level, burn_window,
                 K,
                 P,
                 R,
@@ -507,8 +518,8 @@ def query_cell_summary(db_path: Path) -> list[dict[str, Any]]:
                 END AS usd_per_cleared_order
             FROM episodes
             WHERE verified = 1 AND scorable = 1
-            GROUP BY model_setup, model_meta_sha256, adapter_type, K, P, R, allow_speculative_preparation
-            ORDER BY allow_speculative_preparation, K, P, R, model_setup, model_meta_sha256
+            GROUP BY model_setup, model_meta_sha256, adapter_type, K, P, R, allow_speculative_preparation, design, matched_level, burn_window
+            ORDER BY allow_speculative_preparation, design, matched_level, K, P, R, model_setup, model_meta_sha256
             """
         ).fetchall()
         return [dict(r) for r in rows]

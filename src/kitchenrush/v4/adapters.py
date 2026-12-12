@@ -416,7 +416,7 @@ def _is_confirmed_pre_dispatch_error(err_obj: Any) -> bool:
 
 
 def build_initial_delta(static_ctx: dict[str, Any], dyn_state: dict[str, Any]) -> list[dict[str, Any]]:
-    rules_text, _ = rules_text_for(bool(static_ctx.get("allow_speculative_preparation", False)))
+    rules_text, _ = rules_text_for(bool(static_ctx.get("allow_speculative_preparation", False)), static_ctx.get("protocol", ""))
     sys_text = f"{rules_text}\n\nKITCHEN_SPEC_JSON:\n{canonical_json(static_ctx)}"
     user_text = f"STATE_JSON:\n{canonical_json(dyn_state)}"
     return [
@@ -633,7 +633,7 @@ class OpenRouterToolAdapter(AgentAdapter):
             self._api_key = load_openrouter_key()
         params = self.build_params()
         cand_messages = logical_messages + delta
-        logical_payload = build_logical_request_payload(cand_messages, params, TOOL_SCHEMAS)
+        logical_payload = build_logical_request_payload(cand_messages, params, getattr(recorder, "tool_schemas", TOOL_SCHEMAS))
         full_sha = semantic_sha256(logical_payload)
         http_body = build_wire_http_body(logical_payload, self.cache_policy)
         wire_sha = semantic_sha256(http_body)

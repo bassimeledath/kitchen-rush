@@ -29,6 +29,7 @@ from .generator import load_instance
 from .record import EpisodeRecorder, compute_episode_file_sha256
 from .schema import (
     CONFIG_VERSION,
+    WAKE_PROTOCOL,
     LOG_SCHEMA,
     MAX_ACTIONS,
     MAX_TURNS,
@@ -350,6 +351,8 @@ def create_campaign(
     matched_levels: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Create a new immutable campaign manifest & pricing snapshot; refuses accidental overwrite."""
+    if len({(k.protocol, k.config_version) for k in instances}) > 1:
+        raise ValueError("A campaign cannot mix protocols")
     manifest_path = campaign_dir / "manifest.json"
     if manifest_path.exists():
         raise FileExistsError(f"Refusing to overwrite existing campaign manifest {manifest_path}")
@@ -361,6 +364,24 @@ def create_campaign(
     seen_pairs: set[tuple[str, str]] = set()
     seen_ep_ids: set[str] = set()
     val_shas: dict[str, str | None] = {}
+    matched_meta = {}
+    if instances and instances[0].protocol == WAKE_PROTOCOL:
+        if instances_root is None:
+            raise ValueError("Matched evaluation requires the private certificates")
+        from .matched import CERT, SETTINGS
+
+        for inst in instances:
+            cert = json.loads((instances_root / inst.instance_id / "validation.json").read_text())
+            level = "L4" if cert["level"] == "L8" else cert["level"]
+            if matched_levels is not None and matched_levels.get(inst.instance_id) != level:
+                raise ValueError("Bank and certificate levels disagree")
+            matched_meta[inst.instance_id] = dict(
+                matched_level=level, design=CERT, burn_window=SETTINGS[level][1],
+                deadline_pad=cert["requested"]["deadline_pad"],
+                parent_sha256=cert.get("parent_validation", cert)["instance_full_sha256"],
+            )
+    elif matched_levels is not None:
+        raise ValueError("Matched campaigns require wake-protocol instances")
     if instances_root is not None:
         for inst in instances:
             if inst.instance_id not in val_shas:
@@ -393,8 +414,8 @@ def create_campaign(
                 "attempt": 0,
                 "primary": True,
             }
-            if matched_levels is not None:
-                entry_obj["matched_level"] = matched_levels[inst.instance_id]
+            if matched_meta:
+                entry_obj.update(matched_meta[inst.instance_id])
             if val_shas.get(inst.instance_id) is not None:
                 entry_obj["validation_sha256"] = val_shas[inst.instance_id]
             planned_episodes.append(entry_obj)
@@ -416,9 +437,9 @@ def create_campaign(
     camp_max_actions = max([MAX_ACTIONS] + [max_actions_for_n(len(inst.orders)) for inst in instances])
     manifest = {
         "campaign_id": campaign_id,
-        "protocol": PROTOCOL,
+        "protocol": instances[0].protocol if instances else PROTOCOL,
         "log_schema": LOG_SCHEMA,
-        "config_version": CONFIG_VERSION,
+        "config_version": instances[0].config_version if instances else CONFIG_VERSION,
         "source_hash": source_hash,
         "campaign_cap_usd": campaign_cap_usd,
         "pricing_sha256": semantic_sha256(pricing),
@@ -431,8 +452,8 @@ def create_campaign(
         "model_setups": {a.name: dict(a.metadata) for a in adapters},
         "planned_episodes": planned_episodes,
     }
-    if matched_levels is not None:
-        # All six levels share the ledger. Older manifests retain their campaign maximum.
+    if matched_meta:
+        # All levels share the ledger. Older manifests retain their campaign maximum.
         manifest["limit_policy"] = "per_instance"
         manifest.pop("harness_limits")
     with manifest_path.open("x", encoding="utf-8") as f:
@@ -513,6 +534,9 @@ def run_episode(
         rec.write_changes(env.t0_changes, do_fsync=True)
 
         if isinstance(adapter, PolicyAdapter):
+            # Only explicitly clairvoyant routers can receive a private instance hash.
+            if adapter.policy.clairvoyant and hasattr(adapter.policy, "bind_instance"):
+                adapter.policy.bind_instance(instance.full_sha256)
             while not env.terminated:
                 try:
                     turn_idx = env.turn_count + 1

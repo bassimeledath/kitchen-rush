@@ -5,7 +5,9 @@ import hashlib
 import json
 import math
 import os
+import random
 from collections import defaultdict
+from itertools import combinations, pairwise
 from pathlib import Path
 from statistics import mean
 
@@ -15,9 +17,15 @@ from kitchenrush.v4.adapters import OpenRouterToolAdapter, PolicyAdapter
 from kitchenrush.v4.env import KitchenEnv
 from kitchenrush.v4.generator import load_instance
 from kitchenrush.v4.heuristics import SequentialPolicy
-from kitchenrush.v4.matched import SCORED, SETTINGS
+from kitchenrush.v4.matched import SCORED, SETTINGS, online_plan
 from kitchenrush.v4.runner import SpendLedger, create_campaign, resume_campaign
-from kitchenrush.v4.schema import ToolCall, max_actions_for_n, semantic_sha256
+from kitchenrush.v4.schema import (
+    RC_BURNED_IN_TRANSIT,
+    WAKE_PROTOCOL,
+    ToolCall,
+    max_actions_for_n,
+    semantic_sha256,
+)
 from kitchenrush.v4.verify import validate_certified_instance, verify_campaign
 
 ROSTER = ROOT / "docs/v4/matched-roster.json"
@@ -45,7 +53,7 @@ def panel(bank: Path, count: int):
         raise ValueError("Bank too small")
     kitchens, labels, seeds = [], {}, set()
     for j in range(count):
-        anchor = by_level["L5"][j]
+        anchor = by_level["L4"][j]
         seed = anchor["seed"]
         if seed in seeds:
             raise ValueError("Duplicate family")
@@ -56,13 +64,14 @@ def panel(bank: Path, count: int):
             sha = anchor["instance_full_sha256"]
             if (
                 not v
+                or k.protocol != WAKE_PROTOCOL
                 or row["level"] != level
                 or k.seed != seed
                 or row["seed"] != seed
                 or row["parent_sha256"] != sha
                 or row["instance_full_sha256"] != k.full_sha256
-                or v["level"] != ("L8" if level == "L5" else level)
-                or (level != "L5" and v["parent_validation"]["instance_full_sha256"] != sha)
+                or v["level"] != ("L8" if level == "L4" else level)
+                or (level != "L4" and v["parent_validation"]["instance_full_sha256"] != sha)
                 or validate_certified_instance(k, v)
             ):
                 raise ValueError(f"Invalid matched family at position {j}, {level}")
@@ -72,6 +81,8 @@ def panel(bank: Path, count: int):
                 env.step_batch([ToolCall(**action) for action in batch])
             if not env.full_clear or env.burn_count or env.invalid_count:
                 raise ValueError(f"No clean replay at position {j}, {level}")
+            if level != "L0":
+                online_plan(k)
             kitchens.append(k)
             labels[k.instance_id] = level
     return kitchens, labels
@@ -204,6 +215,18 @@ def check_prices(prices):
                     raise ValueError(f"Price increase for {key} {field}")
 
 
+def paired_difference(a, b):
+    """Resample shared kitchen families, never individual orders or turns."""
+    shared = sorted(a.keys() & b.keys())
+    diffs = [a[key] - b[key] for key in shared]
+    result = dict(n=len(shared), delta=mean(diffs) if diffs else None, ci95=None)
+    if len(shared) >= 2:
+        rng = random.Random(20261212)
+        draws = sorted(sum(rng.choices(diffs, k=len(diffs))) / len(diffs) for _ in range(10000))
+        result["ci95"] = [draws[249], draws[9749]]
+    return result
+
+
 def report(args):
     out = args.out
     m = read(out / "manifest.json")
@@ -215,13 +238,17 @@ def report(args):
         "offline": read(out / "pricing.json").get("offline", False),
     }
     data = defaultdict(dict)
+    logs = defaultdict(list)
+    per_family = {}
     for row in m["planned_episodes"]:
         name = row["episode_id"]
         if name not in valid:
             continue
         with (out / "episodes" / (name + ".jsonl")).open() as f:
             final = next(row for row in map(json.loads, f) if row["type"] == "final")
-        data[row["model_setup_id"], row["matched_level"]][row["seed"]] = final["served"] / row["N"]
+        key = row["model_setup_id"], row["matched_level"]
+        data[key][row["parent_sha256"]] = final["served"] / row["N"]
+        logs[key].append(final)
     for model in m["model_setups"]:
         cells = {}
         for level in SETTINGS:
@@ -229,10 +256,37 @@ def report(args):
             cells[level] = dict(
                 n=len(values), mean=mean(values) if values else None, clears=values.count(1.0)
             )
-        expected = {r["seed"] for r in m["planned_episodes"] if r["model_setup_id"] == model}
-        complete = all(set(data[model, level]) == expected for level in SCORED)
-        cells["score"] = mean(cells[level]["mean"] for level in SCORED) if complete else None
+            records = logs[model, level]
+            cost = [r["cost_total"].get("reported_usd") for r in records]
+            served = sum(r["served"] for r in records)
+            calls = sum(r["tool_calls"] for r in records)
+            # A failed pickup in transit is already counted as a burn in the event log.
+            burns = sum(r["burns"] for r in records)
+            invalids = sum(r["invalids"] for r in records)
+            overlap = sum(r["reason_counts"].get(RC_BURNED_IN_TRANSIT, 0) for r in records)
+            errors = burns + max(0, invalids - overlap)
+            cells[level].update(
+                usd_per_served=sum(cost) / served if served and None not in cost else None,
+                burns=burns,
+                invalids=invalids,
+                burns_and_invalids_per_100=100 * errors / calls if calls else None,
+                truncated_turns=sum(r["truncated_turns"] for r in records),
+            )
+        expected = {
+            r["parent_sha256"] for r in m["planned_episodes"] if r["model_setup_id"] == model
+        }
+        shared = set.intersection(*(set(data[model, level]) for level in SCORED))
+        per_family[model] = {k: mean(data[model, level][k] for level in SCORED) for k in shared}
+        cells["score"] = mean(per_family[model].values()) if shared and shared == expected else None
+        cells["adjacent_drops"] = {
+            f"{a} minus {b}": paired_difference(data[model, a], data[model, b])
+            for a, b in pairwise(SCORED)
+        }
         result["models"][model] = cells
+    result["paired_models"] = {
+        f"{a} minus {b}": paired_difference(per_family[a], per_family[b])
+        for a, b in combinations(sorted(per_family), 2)
+    }
     ledger = SpendLedger(out / "spend.jsonl", m["campaign_cap_usd"])
     result.update(
         paid=ledger.settled_usd,

@@ -1,112 +1,128 @@
-# Proposed matched evaluation
+# Matched evaluation plan
 
-This is the pre-run plan for [PR #6](https://github.com/bassimeledath/kitchen-rush/pull/6).
-The [level definitions and pilot](MATCHED_LEVELS.md) explain why L1 changes workload
-and L2–L5 change only timing. The candidate roster and funding still need approval.
-The prepared preview has a **$0 cap**. No new model responses were collected.
+[PR #6](https://github.com/bassimeledath/kitchen-rush/pull/6) is a proposal.
+The private preview has a **$0 cap**. No evaluation kitchen has been sent to a
+provider. The [design](MATCHED_LEVELS.md) uses one serial diagnostic and four
+scored settings. It targets online execution under overlapping work and time
+pressure in the presence of visible deadline priorities.
 
-## What counts
+## Roster checked December 12, 2026
 
-- Use the same 20 unseen kitchen families for each of the [15 proposed configurations](matched-roster.json).
-  Run one fresh history per model, kitchen and setting. No carry-over or best-of retries.
-  This gives 1,500 scored shifts and 300 L0 diagnostics, 24,000 requested orders in total.
-  Each family contributes 72 scored orders plus eight control orders per configuration.
-- Hold the v4 prompt and native tool interface fixed. Use the recorded effort for each
-  model, up to eight tools per response and 16,384 output tokens per turn. Enforce
-  separate action and turn limits of 30 per order. Pause the clock during inference.
-  The comparison covers the model, effort and provider's tool behavior together.
-- Compute served / requested for every verified scorable shift. Average across
-  kitchens within a level and weight L1–L5 equally. Report L0 separately. Show
-  full clears, sample sizes, missingness, truncations, invalid actions, burns and
-  actual cost alongside the scores. Stalls count as gameplay. Provider failures
-  stay missing. Withhold a model's aggregate until every scored cell is available.
-  The CLI reports core scores and coverage. Use the episode logs for error analysis.
-- Compare models and adjacent levels on shared families. Report the number of
-  pairs and resample whole families together for 10,000 paired bootstrap draws
-  with 2.5th and 97.5th percentiles. Treat intervals as descriptive. With 20
-  families a single clear changes a level's clear rate by five points. One draw
-  per cell cannot isolate model randomness. Smaller panels are exploratory.
-  Avoid a strict ranking when differences are uncertain or coverage differs.
-- Freeze the order of families before observing model outputs. Any cost checkpoint
-  uses the same prefix for every model and counts toward the final run. Do not
-  retune the benchmark or replace difficult kitchens based on performance.
+The [route snapshot](matched-roster.json) records OpenRouter IDs, requested efforts,
+pinned providers, maximum context and rate tiers. Grok, Qwen Max and Gemini Carbon
+are excluded. The selection covers current models within the retained product lines.
+It does not cover every flagship. GPT-6.3 Astra and Claude Fable 5.2 occupy additional
+tiers. New releases, alias updates and routing changes require rechecking before use.
 
-## Offline verification on the frozen bank
+| Provider | Requested low | Requested medium | Requested high |
+|---|---|---|---|
+| [OpenAI](https://developers.openai.com/api/docs/models) | GPT-6 Luna | GPT-6.1 Terra, GPT-6.2 Sol | |
+| [Anthropic](https://platform.claude.com/docs/en/models/overview) | Haiku 5.5 | Sonnet 5.5, Opus 5.5 | |
+| [Google](https://aistudio.google.com/docs/models) | [Gemini 3.8 Flash](https://aistudio.google.com/docs/models/gemini-3.8-flash) | Gemini 4 Hydrogen, Gemini 4 Neon | |
+| [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing) | V4.1 Flash 1017 | | V4 Pro 0813 |
+| [NVIDIA](https://research.nvidia.com/labs/nemotron/Nemotron-3.5-Super-and-Lightning/) | [Nemotron 3.5 Super VL](https://openrouter.ai/nvidia/nemotron-3.5-super-vl) | | |
 
-The private ordered panel has SHA-256
-`4ab4ff0cb2425e0e539e11906a7cd6b03c9da2d142dd5d66098290fd53c36a98`.
-This is `semantic_sha256` of the list of 120 instance hashes in family order,
-L0 through L5 within each family, before model replication. The seeds are disjoint
-from the development panels. Keep the bank, solutions, manifests and raw histories private.
+DeepSeek [maps medium to high](https://api-docs.deepseek.com/api/create-response/).
+Request high explicitly for Pro and use the dated Flash release. The route can
+affect actual effort and tool handling. Effort labels are provider-specific.
+The estimand is performance of each configured system. Earlier Luna runs on
+the same L0 scored 4/8 at low and 8/8 at high. One pair suggests sensitivity
+to effort. It cannot estimate an effort effect. Retain the original low setting
+without selecting configurations on observed scores.
 
-- All 120 reference plans replayed to full completion under the episode limits
-  with zero burns and zero invalid actions. This proves existence for these specific
-  instances. It gives no guarantee of discovery by any model.
-- The serial policy cleared 20/20 L0 and 0/20 at each scored setting. At L1 the
-  sum of the longest required cook in each order was at least 397 s across all
-  kitchens. Even the longest horizon was 286 s. A strictly serial chef cannot clear L1.
-- All 60 adjacent timing checks passed using the delayed last serve described in
-  [the level study](MATCHED_LEVELS.md). The strict nesting argument concerns clean
-  schedules on L2–L5. The serial policy itself served 10.0% at L4 and 10.625% at L5.
-  Changing deadlines changes behavior, even for a deterministic policy.
-- A separate 90-episode fake transport test interrupted execution after 16 episodes.
-  Restart skipped those 16 and verified the remaining 74. A simulated budget stop
-  retained $0.005 across restart and sent no further calls. This tests local
-  accounting and recovery between episodes. Live routing, caching and actual
-  provider billing remain untested for this configuration.
+## Scoring and uncertainty
 
-## Expected API spend
+- Use one independent history per configuration, family and setting. Twenty
+  families × 12 configurations × 5 settings gives 1,200 episodes, including
+  240 controls. Each family requests 56 scored orders and eight control orders
+  per configuration. Keep 16,384 output tokens per response, up to eight native
+  tool calls and 30 actions and 30 turns per order (240 or 480 each).
+- Average served / requested by family within level. Weight L1–L4 equally.
+  Report L0 separately. Show full clears, sample sizes, missingness, cost per
+  served order, burns, invalids and truncations alongside the scores. Serving
+  only easy orders can improve partial credit. The prompt still asks for a full
+  clear. A cheap partial shift or a stall is distinguishable from a clean finish.
+- Count gameplay stalls under the fixed interface. Infrastructure failures and
+  budget stops are missing. Retain their bills in total spend. Withhold an
+  aggregate until every scored cell is present. No best-of retries. Report
+  paired differences on shared families with the actual number of pairs.
+- Resample whole paired families 10,000 times with seed 20261212. Use percentile
+  95% intervals for adjacent levels and differences between configurations.
+  These are descriptive. One draw per cell cannot separate model randomness
+  from family variation. A single clear moves a 20-family clear rate by five
+  percentage points. Treat smaller panels as exploratory.
+- Freeze the order and use the same prefix for all configurations at any spending
+  checkpoint. Keep those episodes in the final analysis. Do not replace difficult
+  families, drop failed attempts, retune levels or switch efforts based on scores.
 
-The [per-model calculation](matched-costs.csv) uses 38 verified D5 shifts from the
-[original 15-model pilot](https://github.com/bassimeledath/kitchen-rush/blob/9df77168fc98d92c81be800aa1ba323607716cea/docs/v3/PHASE1_PILOT_REPORT.md).
-Each configuration contributes only two or three episodes. We reprice per-turn
-usage at December 12, 2026 [route rates](matched-roster.json) from the OpenRouter
-model endpoints. Keep one pinned route per model with fallbacks disabled.
-See [OpenRouter provider routing](https://openrouter.ai/docs/guides/routing/provider-selection).
+## Offline verification
 
-| All 15 models | Episodes | Base USD | Stress USD |
-|---|---:|---:|---:|
-| 1 family | 90 | 89.47 | 163.58 |
-| 3 families | 270 | 268.41 | 490.74 |
-| 10 families | 900 | 894.70 | 1,635.79 |
-| 20 families | 1,800 | 1,789.39 | 3,271.58 |
+The ordered panel digest is
+`99a18b6a97d5cc5fbc249ee13e6b89779504479ccbcf3d1b008b2ff3c8862c73`.
+It hashes the 100 instance hashes in family order, L0–L4 within each family,
+before replication. The development kitchen lies outside this panel. We
+regenerated all 20 families under the wake rules without substituting seeds.
 
-L0 accounts for $173.45 of the full base estimate. Excluding L0 gives $1,615.94.
-The old pilot used up to 32,768 output tokens per turn. The new protocol halves
-that limit, but longer shifts can require more turns and repeatedly transmit history.
+- 100/100 clean witness replays, including 20 clean serial controls. The online
+  controller also cleared all 80 scored instances. All 40 strict timing checks
+  passed. The sequential policy cleared every control and zero scored shifts.
+- All 100 offline rehearsal logs verified and separated correctly in SQL and
+  Markdown. A 60-episode fake-provider campaign interrupted after 16 episodes
+  verified the remaining 44 on restart without replaying the 16. A simulated
+  spending stop retained its $0.005 charge after restart and sent no further calls.
+- The [offline audit](../../scripts/audit_wake_v4.py) reproduces the panel digest,
+  script results and separate pickup and delivery tests. Use
+  `python scripts/test_protocols.py` for CI. It runs three historical test modules
+  against the hash-checked v2 simulator in a temporary directory and the rest
+  against current source. A bare pytest invocation uses today's package to
+  verify old evidence, which fails the original protocol identity checks.
 
-For each setting, divide its mean reference action count (130.4 for L0, 125.3
-for L1, 247.15 for each long shift) by 97.6 for D5 to get r. Multiply new
-input tokens and output tokens by r and cache reads by r². Apply projected
-long-context pricing where applicable, Claude write pricing for fresh input
-and the lower DeepSeek Pro time-of-day rate. For Neon long shifts use the
-[observed](matched-pilots.csv) $11.445243 / 9 per shift. The stress case scales
-all inputs by r², prices fresh tokens at the higher of input and write rates,
-uses the highest listed rates for output and cache reads and extrapolates Neon
-like other models. These scenarios depend heavily on batching and cache behavior.
-Actual charges can exceed both. They exclude previous experiments, top-up fees and taxes.
+## Cost diagnostic
 
-## Rehearse without credentials
+The [per-configuration CSV](matched-costs.csv) uses one common 16-order development
+L2 kitchen. The simulator rules, tools and five development instance hashes match
+the current generator. The pilot used a separate development runner. Keep results
+out of the evaluation. Luna's existing low-effort run was reused. Sol reached a
+conservative spending reservation twice. Both continuations verified earlier
+request hashes and replayed prior responses locally before sending the next turn.
+All 257 calls are counted once. The interruptions may have affected caching.
+DeepSeek Pro's original route returned an unbilled HTTP 404 before any action.
+The same kitchen was then attempted on Alibaba with fallbacks disabled.
 
-Use the installation steps in [the level study](MATCHED_LEVELS.md). The following
-example uses a public development seed. It makes no network calls.
+### Eleven completed configurations excluding DeepSeek Pro
 
-```sh
-umask 077
-d=runs/v4/matched-check
-python scripts/run_v4.py build-matched --out "$d" --start-seed 113001 --seeds-per-level 1
-python scripts/matched_campaign.py prepare --bank "$d" --out "$d/dry" --count 1 --offline
-python scripts/matched_campaign.py resume --bank "$d" --out "$d/dry"
-python scripts/matched_campaign.py report --bank "$d" --out "$d/dry"
-python scripts/matched_campaign.py prepare --bank "$d" --out "$d/preview" --count 1
-```
+Provider receipts total $10.49 for these L2 shifts, versus $102.95 if the same
+input tokens had been charged at ordinary prompt rates. Providers reported 98.0%
+of input tokens as cache reads. The estimated net saving was 89.8% of the
+counterfactual bill, including the effect of writes. These numbers describe
+the token mix of this kitchen. They do not guarantee a future discount.
 
-The final command only builds a priced preview. Preparation checks family identity,
-hashes, sidecars and clean replay. A funded run requires a newly prepared manifest
-with an explicit positive `--budget` in USD and its exact digest supplied with
-`--approve-sha256` on resume. Use one directory for the entire funded run.
-The runner checks code and price hashes, refreshes route metadata before execution
-and reserves a conservative full-context amount before each request. The shared
-ledger counts settled costs, outstanding reservations and uncertain charges.
-A tight cap can leave episodes incomplete. Check provider receipts before resolving
-uncertain billing. Do not use a new directory to bypass a stop.
+| Families | Episodes | Base USD | 25% more turns USD |
+|---:|---:|---:|---:|
+| 1 | 55 | 40.54 | 56.29 |
+| 3 | 165 | 121.61 | 168.88 |
+| 5 | 275 | 202.69 | 281.47 |
+| 10 | 550 | 405.37 | 562.93 |
+| 20 | 1,100 | 810.74 | 1,125.86 |
+
+Use the actual price tier of each request and reported completion charge.
+At constant tokens the uncached comparison replaces the full prompt charge
+with regular input pricing. For projections, let C be the observed L2 charge
+and R its cache-read component. Price a shift at (C − R)r + Rr². Repeated
+history grows with both the number of turns and their length. The short ratios
+are r = 130.85/251 at L0 and 143.75/251 at L1, using mean reference actions.
+Use r = 1 at L2–L4. Luna uses its own five measured shifts instead. The stress
+column multiplies r by 1.25, including for each Luna shift. Another sensitivity
+test charges 1% of estimated cache reads at regular input rates, adding $66.89
+over 20 families. Scenarios exclude tariff changes, retries and credit fees.
+One kitchen per configuration gives no statistical cost bound.
+
+## Launch boundary
+
+The [runner](../../scripts/matched_campaign.py) requires a new explicitly funded
+manifest, matching source and price hashes, a positive cap and the exact manifest
+digest for live execution. It checks route metadata and reserves at maximum
+recorded rates. See [OpenRouter routing](https://openrouter.ai/docs/guides/routing/provider-selection).
+Reservations can stop execution before settled costs reach the cap. Use one
+ledger and reconcile outstanding provider charges before resuming. No full
+evaluation or credit purchase is authorized by these instructions.

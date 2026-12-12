@@ -647,21 +647,21 @@ class TestV4PersistenceVerificationAndSQLite(unittest.TestCase):
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_u1','c','i1','test_m','sha_a','llm',0,1,0.0,0.0,0,2,2,'p','l','c','full_clear',1,1,1,1,1,1,100,200,0,0,0.01,0.01,0,0,0,0,5,10,'h','p','s',100,50,1.0,0.0
+                    'ep_u1','c','i1','test_m','sha_a','llm',0,1,0.0,0.0,0,2,2,'p','l','c','full_clear',1,1,1,1,1,1,100,200,0,0,0.01,0.01,0,0,0,0,5,10,'h','p','s',100,50,1.0,0.0,NULL,NULL,NULL,NULL,NULL
                 )
                 """
             )
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_u2','c','i2','test_m','sha_a','llm',0,1,0.0,0.0,0,6,0,'p','l','c','partial',1,1,1,1,1,1,300,400,0,0,0.03,0.03,0,0,0,0,5,10,'h','p','s',100,50,1.0,0.0
+                    'ep_u2','c','i2','test_m','sha_a','llm',0,1,0.0,0.0,0,6,0,'p','l','c','partial',1,1,1,1,1,1,300,400,0,0,0.03,0.03,0,0,0,0,5,10,'h','p','s',100,50,1.0,0.0,NULL,NULL,NULL,NULL,NULL
                 )
                 """
             )
             conn.execute(
                 """
                 INSERT INTO episodes VALUES (
-                    'ep_mc','c','i1','missing_cost_m','sha_b','llm',0,1,0.0,0.0,0,4,4,'p','l','c','full_clear',1,1,1,1,1,0,100,200,0,0,NULL,0.01,0,0,0,0,5,10,'h','p','s',100,50,1.0,0.0
+                    'ep_mc','c','i1','missing_cost_m','sha_b','llm',0,1,0.0,0.0,0,4,4,'p','l','c','full_clear',1,1,1,1,1,0,100,200,0,0,NULL,0.01,0,0,0,0,5,10,'h','p','s',100,50,1.0,0.0,NULL,NULL,NULL,NULL,NULL
                 )
                 """
             )

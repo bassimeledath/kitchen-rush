@@ -1,276 +1,222 @@
 {
-  "as_of": "2026-12-12",
-  "units": "USD per million tokens, prompt / output / cache read / cache write",
   "models": {
-    "gpt-6-luna-low": {
-      "model_id": "openai/gpt-6-luna",
-      "effort": "low",
-      "route": "openai",
-      "context": 1050000,
-      "rates": [
-        0.1,
-        0.5,
-        0.01,
-        0.125
-      ],
-      "highest": [
-        0.2,
-        0.75,
-        0.02,
-        0.25
-      ]
-    },
     "claude-haiku-5.5-low": {
-      "model_id": "anthropic/claude-haiku-5.5",
-      "effort": "low",
-      "route": "anthropic",
       "context": 1000000,
-      "rates": [
-        0.1,
-        0.5,
-        0.01,
-        0.125
-      ],
+      "effort": "low",
       "highest": [
         0.5,
         2.5,
         0.05,
         0.625
-      ]
+      ],
+      "model_id": "anthropic/claude-haiku-5.5",
+      "rates": [
+        0.1,
+        0.5,
+        0.01,
+        0.125
+      ],
+      "route": "anthropic"
+    },
+    "claude-opus-5.5-medium": {
+      "context": 1000000,
+      "effort": "medium",
+      "highest": [
+        4.0,
+        20.0,
+        0.2,
+        5.0
+      ],
+      "model_id": "anthropic/claude-opus-5.5",
+      "rates": [
+        4.0,
+        20.0,
+        0.2,
+        5.0
+      ],
+      "route": "anthropic"
+    },
+    "claude-sonnet-5.5-medium": {
+      "context": 1000000,
+      "effort": "medium",
+      "highest": [
+        2.0,
+        10.0,
+        0.1,
+        2.5
+      ],
+      "model_id": "anthropic/claude-sonnet-5.5",
+      "rates": [
+        2.0,
+        10.0,
+        0.1,
+        2.5
+      ],
+      "route": "anthropic"
+    },
+    "deepseek-v4-pro-high": {
+      "context": 1000000,
+      "effort": "high",
+      "highest": [
+        1.122,
+        3.366,
+        0.1122,
+        0.0
+      ],
+      "model_id": "deepseek/deepseek-v4-pro-0813",
+      "rates": [
+        0.5808,
+        1.7424,
+        0.05808,
+        0.0
+      ],
+      "route": "alibaba"
+    },
+    "deepseek-v4.1-flash-1017-low": {
+      "context": 1048576,
+      "effort": "low",
+      "highest": [
+        0.098,
+        0.294,
+        0.00294,
+        0.0
+      ],
+      "model_id": "deepseek/deepseek-v4.1-flash-1017",
+      "rates": [
+        0.098,
+        0.294,
+        0.00294,
+        0.0
+      ],
+      "route": "deepinfra/fp8"
     },
     "gemini-3.8-flash-low": {
+      "context": 1048576,
+      "effort": "low",
+      "highest": [
+        0.75,
+        3.75,
+        0.075,
+        0.04166667
+      ],
       "model_id": "google/gemini-3.8-flash",
-      "effort": "low",
-      "route": "google-ai-studio",
-      "context": 1048576,
       "rates": [
         0.75,
         3.75,
         0.075,
         0.04166667
       ],
+      "route": "google-ai-studio"
+    },
+    "gemini-4-hydrogen-medium": {
+      "context": 1048576,
+      "effort": "medium",
       "highest": [
-        0.75,
-        3.75,
+        1.5,
+        7.5,
         0.075,
-        0.04166667
-      ]
-    },
-    "deepseek-v4.1-flash-low": {
-      "model_id": "deepseek/deepseek-v4.1-flash",
-      "effort": "low",
-      "route": "deepinfra/fp8",
-      "context": 1048576,
-      "rates": [
-        0.14,
-        0.42,
-        0.0042,
-        0.0
+        0.08333333
       ],
-      "highest": [
-        0.14,
-        0.42,
-        0.0042,
-        0.0
-      ]
-    },
-    "nemotron-3.5-super-vl-low": {
-      "model_id": "nvidia/nemotron-3.5-super-vl",
-      "effort": "low",
-      "route": "coreweave/nvfp4",
-      "context": 1048576,
+      "model_id": "google/gemini-4-hydrogen",
       "rates": [
-        0.15,
-        0.47,
-        0.02,
-        0.0
+        1.5,
+        7.5,
+        0.075,
+        0.08333333
       ],
+      "route": "google-ai-studio"
+    },
+    "gemini-4-neon-medium": {
+      "context": 1048576,
+      "effort": "medium",
       "highest": [
+        3.0,
+        15.0,
         0.15,
-        0.47,
+        0.08333333
+      ],
+      "model_id": "google/gemini-4-neon",
+      "rates": [
+        3.0,
+        15.0,
+        0.15,
+        0.08333333
+      ],
+      "route": "google-ai-studio"
+    },
+    "gpt-6-luna-low": {
+      "context": 1050000,
+      "effort": "low",
+      "highest": [
+        0.2,
+        0.75,
         0.02,
-        0.0
-      ]
+        0.25
+      ],
+      "model_id": "openai/gpt-6-luna",
+      "rates": [
+        0.1,
+        0.5,
+        0.01,
+        0.125
+      ],
+      "route": "openai"
     },
     "gpt-6.1-terra-medium": {
-      "model_id": "openai/gpt-6.1-terra",
-      "effort": "medium",
-      "route": "openai",
       "context": 1050000,
+      "effort": "medium",
+      "highest": [
+        2.0,
+        7.5,
+        0.1,
+        2.5
+      ],
+      "model_id": "openai/gpt-6.1-terra",
       "rates": [
         1.0,
         5.0,
         0.05,
         1.25
       ],
-      "highest": [
-        2.0,
-        7.5,
-        0.1,
-        2.5
-      ]
-    },
-    "claude-sonnet-5.5-medium": {
-      "model_id": "anthropic/claude-sonnet-5.5",
-      "effort": "medium",
-      "route": "anthropic",
-      "context": 1000000,
-      "rates": [
-        2.0,
-        10.0,
-        0.1,
-        2.5
-      ],
-      "highest": [
-        2.0,
-        10.0,
-        0.1,
-        2.5
-      ]
-    },
-    "gemini-4-hydrogen-medium": {
-      "model_id": "google/gemini-4-hydrogen",
-      "effort": "medium",
-      "route": "google-ai-studio",
-      "context": 1048576,
-      "rates": [
-        1.5,
-        7.5,
-        0.075,
-        0.08333333
-      ],
-      "highest": [
-        1.5,
-        7.5,
-        0.075,
-        0.08333333
-      ]
-    },
-    "deepseek-v4-pro-medium": {
-      "model_id": "deepseek/deepseek-v4-pro-0813",
-      "effort": "medium",
-      "route": "deepseek",
-      "context": 1048576,
-      "rates": [
-        0.66,
-        1.98,
-        0.022,
-        0.0
-      ],
-      "highest": [
-        1.32,
-        3.96,
-        0.044,
-        0.0
-      ]
-    },
-    "qwen4-max-medium": {
-      "model_id": "qwen/qwen4-max",
-      "effort": "medium",
-      "route": "alibaba",
-      "context": 1000000,
-      "rates": [
-        1.425,
-        4.275,
-        0.07125,
-        1.78125
-      ],
-      "highest": [
-        1.425,
-        4.275,
-        0.07125,
-        1.78125
-      ]
+      "route": "openai"
     },
     "gpt-6.2-sol-medium": {
-      "model_id": "openai/gpt-6.2-sol",
-      "effort": "medium",
-      "route": "openai",
       "context": 1050000,
+      "effort": "medium",
+      "highest": [
+        4.0,
+        15.0,
+        0.2,
+        5.0
+      ],
+      "model_id": "openai/gpt-6.2-sol",
       "rates": [
         2.0,
         10.0,
         0.1,
         2.5
       ],
-      "highest": [
-        4.0,
-        15.0,
-        0.2,
-        5.0
-      ]
+      "route": "openai"
     },
-    "claude-opus-5.5-medium": {
-      "model_id": "anthropic/claude-opus-5.5",
-      "effort": "medium",
-      "route": "anthropic",
-      "context": 1000000,
-      "rates": [
-        4.0,
-        20.0,
-        0.2,
-        5.0
-      ],
-      "highest": [
-        4.0,
-        20.0,
-        0.2,
-        5.0
-      ]
-    },
-    "gemini-4-carbon-medium": {
-      "model_id": "google/gemini-4-carbon",
-      "effort": "medium",
-      "route": "google-ai-studio",
+    "nemotron-3.5-super-vl-low": {
       "context": 1048576,
-      "rates": [
-        4.0,
-        20.0,
-        0.2,
-        0.375
-      ],
+      "effort": "low",
       "highest": [
-        4.0,
-        20.0,
-        0.2,
-        0.375
-      ]
-    },
-    "gemini-4-neon-medium": {
-      "model_id": "google/gemini-4-neon",
-      "effort": "medium",
-      "route": "google-ai-studio",
-      "context": 1048576,
-      "rates": [
-        3.0,
-        15.0,
         0.15,
-        0.08333333
-      ],
-      "highest": [
-        3.0,
-        15.0,
-        0.15,
-        0.08333333
-      ]
-    },
-    "grok-4.7-medium": {
-      "model_id": "x-ai/grok-4.7",
-      "effort": "medium",
-      "route": "xai",
-      "context": 500000,
-      "rates": [
-        2.0,
-        6.0,
-        0.5,
+        0.47,
+        0.02,
         0.0
       ],
-      "highest": [
-        4.0,
-        12.0,
-        1.0,
+      "model_id": "nvidia/nemotron-3.5-super-vl",
+      "rates": [
+        0.15,
+        0.47,
+        0.02,
         0.0
-      ]
+      ],
+      "route": "coreweave/nvfp4"
     }
-  }
+  },
+  "as_of": "2026-12-12",
+  "units": "USD per million tokens, prompt / output / cache read / cache write"
 }

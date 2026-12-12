@@ -14,10 +14,12 @@ sys.path.insert(0, str(ROOT / "src"))
 from kitchenrush.v4.env import KitchenEnv  # noqa: E402
 from kitchenrush.v4.generator import load_instance  # noqa: E402
 from kitchenrush.v4.heuristics import make_online_policy  # noqa: E402
-from kitchenrush.v4.matched import SCORED, SETTINGS  # noqa: E402
 from kitchenrush.v4.schema import max_actions_for_n  # noqa: E402
 from kitchenrush.v4.verify import validate_certified_instance  # noqa: E402
 
+# Historical five-level calibration CSV, predating the wake protocol.
+SETTINGS = {"L1": (8, 18), "L2": (16, 18), "L3": (16, 12), "L4": (16, 9), "L5": (16, 3)}
+SCORED = tuple(SETTINGS)
 POLICIES = ("smart_online", "edd", "smart_triage")
 
 

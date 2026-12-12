@@ -15,13 +15,16 @@ with every charge retained in the $200 total. [V1 results are archived](README.v
 
 ### Experimental v4 calibration
 
-The [matched five-level study](docs/v4/MATCHED_LEVELS.md) asks how reliably an agent
-coordinates overlapping orders as the shift gets longer and timing margins shrink.
-The [evaluation plan and cost estimate](docs/v4/MATCHED_CAMPAIGN.md) include a separate
-L0 control that a serial policy can clear. The first scored level requires overlap on
-every sampled kitchen. Its accessibility to smaller models is an open question.
+[Matched kitchens](docs/v4/MATCHED_LEVELS.md) measure how much work one chef
+finishes as orders overlap. First double the shift length. Then replay the same
+16 orders with tighter pickup and delivery windows. Report the share served
+across L1–L4, full clears and cost per order served. L0 separately checks a
+kitchen with a proven serial solution. The [evaluation plan](docs/v4/MATCHED_CAMPAIGN.md)
+covers the 12 configurations and pilot costs. The full evaluation has not started.
 
-## Three ideas
+## V2 benchmark
+
+### Three ideas
 
 1. **Useful work.** Complete requested orders through valid actions. Wrong choices cost
    game time and reduce quality. All models choose from the same candidates, including
