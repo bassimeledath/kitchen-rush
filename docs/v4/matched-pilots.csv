@@ -1,0 +1,16 @@
+model,provider,seed,level,requested,served,full_clear,terminal,burns,invalids,turns,empty,truncated,actions,waits,multi_call_turns,usd,instance_sha256
+google/gemini-4-neon,Google,113001,L2,16,15,False,partial,0,0,31,0,0,226,24,31,1.066738950,60c1c6dde532900e709270faaff1633d3536faf1b9a89f070c79a4fad8cddaa7
+google/gemini-4-neon,Google,113001,L5,16,14,False,partial,0,0,31,0,0,214,24,31,1.424241150,9b6a103bd1d87d078b993f8e25fb78db7f2d59b9de719710f692324e7f5a3903
+google/gemini-4-neon,Google,113001,L4,16,15,False,partial,0,0,31,0,0,223,20,31,1.376239950,b743d107d4faef87e66225a6dd80ab4b4bb5d236ed6ac038e518b198cb54ebc5
+google/gemini-4-neon,Google,113002,L2,16,16,True,full_clear,0,0,32,0,0,243,20,32,0.904674900,acb895165c3e22755bda3c28d4ada76dc53bb0164f397f12255db21e26d0dc23
+google/gemini-4-neon,Google,113002,L5,16,14,False,partial,0,0,31,0,0,223,28,30,1.356426000,881abf446f0107c56bcec2d0ec04ddeedc3ab22dc0061841a00ccdaa6812639f
+google/gemini-4-neon,Google,113002,L4,16,15,False,partial,0,0,33,0,0,250,26,33,1.877722650,1865079df72469e5d59aeeed06dd08701eb097b0a550f2865204ea84c244ea10
+google/gemini-4-neon,Google,113003,L2,16,16,True,full_clear,0,0,32,0,0,240,19,32,0.889956450,031585ba039eeb93bcc7ac0062bcc630e5e8531f036bdf5506f0de6c9a64b2c3
+google/gemini-4-neon,Google,113003,L5,16,14,False,partial,0,0,31,0,0,223,30,31,1.397378250,16f3af8796d1e8e378b1e65b99d9f3c10232388fe133d2228953ff778d076973
+google/gemini-4-neon,Google,113003,L4,16,15,False,partial,0,0,30,0,0,228,21,30,1.151864700,b1167842a7be378cd59d221928a74633b2f484b19b041e7871ea0ff78ac0dee2
+openai/gpt-oss-20b,DeepInfra,113001,L1,8,0,False,stalled,3,14,50,1,1,49,7,0,0.022174060,6af95061aff56d7f45769a7933a20e9ba3cf4374383d8f6d82c3bb67559eb0d5
+openai/gpt-oss-20b,DeepInfra,113001,L2,16,1,False,stalled,3,12,55,1,1,54,20,0,0.022809420,60c1c6dde532900e709270faaff1633d3536faf1b9a89f070c79a4fad8cddaa7
+openai/gpt-oss-20b,DeepInfra,113002,L1,8,0,False,early_stop_impossible,0,1,6,1,1,5,4,0,0.005884240,7de12e0aa5704585703eaad969a5f53508dd5e05d33bb46686c05bf16fbbdc44
+openai/gpt-oss-20b,DeepInfra,113002,L2,16,0,False,stalled,4,7,44,1,1,43,13,0,0.015913020,acb895165c3e22755bda3c28d4ada76dc53bb0164f397f12255db21e26d0dc23
+openai/gpt-oss-20b,DeepInfra,113003,L1,8,0,False,stalled,1,12,35,0,0,35,5,0,0.014134930,63d087b3cf9364e371b76c463da06d85cb1ec99faf5f824a3b8be30878d2285b
+openai/gpt-oss-20b,DeepInfra,113003,L2,16,0,False,partial,0,1,17,0,0,17,14,0,0.004534990,031585ba039eeb93bcc7ac0062bcc630e5e8531f036bdf5506f0de6c9a64b2c3

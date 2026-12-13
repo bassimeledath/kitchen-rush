@@ -15,6 +15,9 @@ from typing import Any
 PROTOCOL = "kitchen-rush-v4-kpr-1"
 LOG_SCHEMA = "kr-log-v4.2"
 CONFIG_VERSION = "kpr-v1"
+# The version also seeds the generator. Retain the development protocol for exact replay.
+WAKE_PROTOCOL = "kitchen-rush-v4-kpr-1-wake-pilot"
+WAKE_VERSION = "kpr-v1-wake-pilot"
 REASON_CODE_VERSION = "rc-v4.2"
 
 # =============================================================================
@@ -390,14 +393,15 @@ ALL_REASON_CODES = frozenset({
 
 def frozen_physics_dict(
     *,
+    config_version: str = CONFIG_VERSION,
     allow_speculative_preparation: bool = False,
     cook_min_ticks: int = COOK_MIN_TICKS,
     cook_max_ticks: int = COOK_MAX_TICKS,
     burn_window_ticks: int = BURN_WINDOW_TICKS,
 ) -> dict[str, Any]:
     return {
-        "protocol": PROTOCOL,
-        "config_version": CONFIG_VERSION,
+        "protocol": WAKE_PROTOCOL if config_version == WAKE_VERSION else PROTOCOL,
+        "config_version": config_version,
         "log_schema": LOG_SCHEMA,
         "reason_code_version": REASON_CODE_VERSION,
         "tick_seconds": TICK_SECONDS,
@@ -503,30 +507,47 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     ),
 ]
 
-RULES_TEXT = (
-    "You are the sole chef in a deterministic integer-second kitchen (1 tick = 1 second). "
-    "Your primary goal is to FULL-CLEAR the kitchen (serve every order on or before its deadline) "
-    "with zero invalid actions and zero burns while minimizing token usage.\n"
-    "- Inference pauses game time; only executed tool calls advance the clock.\n"
-    "- Action durations (fixed transit + handling): collect=1s, cook=1s, collect_cooked=1s, serve=1s, "
-    "discard=1s, chop=2s, plate=2s. Invalid actions cost 3s and cancel remaining calls in the batch.\n"
-    "- You may emit 1 to 8 sequential tool calls per turn. A batch interrupts between calls (never mid-`wait`), canceling remaining unexecuted calls "
-    "ONLY on: invalid_action, order_arrived, burned, order_expired, or terminal. Normal cooking-ready events do NOT interrupt.\n"
-    "- `wait(seconds)` runs atomically for the full requested integer seconds (1..120) and NEVER stops early when an order arrives; "
-    "to wake promptly when a new order arrives, chain short waits (e.g. multiple `wait(5)` calls) in one batch instead of one long `wait`.\n"
-    "- You have 4 hand slots. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
-    "prepared ingredients for that recipe with NO extra unplated items (already-plated dishes in hand are allowed).\n"
-    "- Certified non-speculative mode: you may only collect, chop, cook, or plate for currently ACTIVE unmatched orders.\n"
-    "- `collect_cooked` requires the item to be READY (ready_tick <= tick < burn_tick) when called; lifting frees the slot immediately. "
-    "Burned food disappears at burn_tick and frees its slot.\n"
-    "- Read this kitchen's `ingredient_rules` and 8-recipe `menu` carefully; cook times, burn windows, and `cookable_from` (RAW vs CHOPPED) "
-    "are freshly randomized per kitchen. Later orders are hidden until arrival.\n"
-    "- Order completion rate (`served / total`) is scored: if one or more orders expire or become unreachable, do NOT stop — "
-    "continue serving remaining and future orders as long as the episode is active (`more_orders_pending=true` means more orders will arrive).\n"
-    "- You MUST emit 1 to 8 tool calls on every turn until the episode terminates. If no active order can be worked on right now, "
-    "call `wait(seconds)` with a bounded duration (or several short waits in one batch, since `wait(seconds)` runs for its full "
-    "duration and `order_arrived` cancels any remaining calls after it in the batch)."
-)
+def _rules_text(wake: bool) -> str:
+    return (
+        "You are the sole chef in a deterministic integer-second kitchen (1 tick = 1 second). "
+        "Your primary goal is to FULL-CLEAR the kitchen (serve every order on or before its deadline) "
+        "with zero invalid actions and zero burns while minimizing token usage.\n"
+        "- Inference pauses game time; only executed tool calls advance the clock.\n"
+        "- Action durations (fixed transit + handling): collect=1s, cook=1s, collect_cooked=1s, serve=1s, "
+        "discard=1s, chop=2s, plate=2s. Invalid actions cost 3s and cancel remaining calls in the batch.\n"
+        + (
+            "- You may emit 1 to 8 sequential tool calls per turn. A batch interrupts between calls, canceling remaining unexecuted calls "
+            if wake else
+            "- You may emit 1 to 8 sequential tool calls per turn. A batch interrupts between calls (never mid-`wait`), canceling remaining unexecuted calls "
+        )
+        + "ONLY on: invalid_action, order_arrived, burned, order_expired, or terminal. Normal cooking-ready events do NOT interrupt.\n"
+        + (
+            "- `wait(seconds)` advances the clock by up to the requested integer seconds (1..120), waking early on a new order. "
+            "Waits do not stop for cooking-ready events. Successful waits count as progress.\n"
+            if wake else
+            "- `wait(seconds)` runs atomically for the full requested integer seconds (1..120) and NEVER stops early when an order arrives; "
+            "to wake promptly when a new order arrives, chain short waits (e.g. multiple `wait(5)` calls) in one batch instead of one long `wait`.\n"
+        )
+        + "- You have 4 hand slots. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
+        "prepared ingredients for that recipe with NO extra unplated items (already-plated dishes in hand are allowed).\n"
+        "- Certified non-speculative mode: you may only collect, chop, cook, or plate for currently ACTIVE unmatched orders.\n"
+        "- `collect_cooked` requires the item to be READY (ready_tick <= tick < burn_tick) when called; lifting frees the slot immediately. "
+        "Burned food disappears at burn_tick and frees its slot.\n"
+        "- Read this kitchen's `ingredient_rules` and 8-recipe `menu` carefully; cook times, burn windows, and `cookable_from` (RAW vs CHOPPED) "
+        "are freshly randomized per kitchen. Later orders are hidden until arrival.\n"
+        "- Order completion rate (`served / total`) is scored: if one or more orders expire or become unreachable, do NOT stop — "
+        "continue serving remaining and future orders as long as the episode is active (`more_orders_pending=true` means more orders will arrive).\n"
+        "- You MUST emit 1 to 8 tool calls on every turn until the episode terminates. If no active order can be worked on right now, "
+        + (
+            "call `wait(seconds)` with a bounded duration."
+            if wake else
+            "call `wait(seconds)` with a bounded duration (or several short waits in one batch, since `wait(seconds)` runs for its full "
+            "duration and `order_arrived` cancels any remaining calls after it in the batch)."
+        )
+    )
+
+RULES_TEXT = _rules_text(False)
+WAKE_RULES = _rules_text(True)
 
 RULES_TEXT_SPECULATIVE = RULES_TEXT.replace(
     "- You have 4 hand slots. `plate(recipe_id)` requires an unmatched ACTIVE order for `recipe_id` and holding the exact "
@@ -740,7 +761,20 @@ RULES_TEXT_SHA256 = semantic_sha256(RULES_TEXT)
 RULES_TEXT_SPECULATIVE_SHA256 = semantic_sha256(RULES_TEXT_SPECULATIVE)
 
 
-def rules_text_for(allow_speculative: bool) -> tuple[str, str]:
+def tools_for(protocol: str) -> list[dict[str, Any]]:
+    if protocol != WAKE_PROTOCOL:
+        return TOOL_SCHEMAS
+    return [
+        dict(t, function=dict(t["function"], description=(
+            f"Wait up to the given integer seconds (1 to {MAX_WAIT_SECONDS}), waking on a new order."
+        ))) if t["function"]["name"] == "wait" else t
+        for t in TOOL_SCHEMAS
+    ]
+
+
+def rules_text_for(allow_speculative: bool, protocol: str = PROTOCOL) -> tuple[str, str]:
+    if protocol == WAKE_PROTOCOL:
+        return WAKE_RULES, semantic_sha256(WAKE_RULES)
     if allow_speculative:
         return RULES_TEXT_SPECULATIVE, RULES_TEXT_SPECULATIVE_SHA256
     return RULES_TEXT, RULES_TEXT_SHA256

@@ -16,6 +16,7 @@ from .schema import (
     MAX_ACTIONS,
     MAX_BATCH_CALLS,
     MAX_HANDS,
+    WAKE_PROTOCOL,
     MAX_TURNS,
     MAX_WAIT_SECONDS,
     RC_BAD_ARGUMENTS,
@@ -737,7 +738,12 @@ class KitchenEnv:
             self.agent_call_note = f"waited {secs}s"
             self.agent_reason_code = None
             self._emit_diff(call_id, changes_out)
-            ints = self._advance_events_to(self.tick + secs, events_out, changes_out)
+            target = self.tick + secs
+            if self.instance.protocol == WAKE_PROTOCOL:
+                for order in self.orders.values():
+                    if order.status == "PENDING":
+                        target = min(target, order.order.arrival_tick)
+            ints = self._advance_events_to(target, events_out, changes_out)
             elapsed_s = self.tick - start_t
             self.agent_call_note = f"waited {elapsed_s}s"
             self.chef_activity = "idle"
@@ -1163,7 +1169,7 @@ class KitchenEnv:
 
                 outcome, ints = self._exec_one(idx, call, events_out, changes_out)
                 outcomes.append(outcome)
-                if outcome.status == "done" and call.name != "wait":
+                if outcome.status == "done" and (call.name != "wait" or self.instance.protocol == WAKE_PROTOCOL):
                     made_progress = True
 
                 # Check terminal after each action (defer episode:end diff until after turn:N:end: L4 fix)

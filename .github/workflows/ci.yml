@@ -6,6 +6,18 @@ on:
   pull_request:
 
 jobs:
+  matched:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check matched kitchens independently of archived campaigns
+        run: |
+          python -m pip install -e ".[v4]" pytest "ortools==9.15.6755"
+          python -m pytest -q tests/test_v4_matched.py
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -13,12 +25,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install (core is stdlib-only)
+      - name: Install test dependencies including the v4 solver
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
+          pip install -e ".[v4]"
           pip install pytest
       - name: Run tests
-        run: pytest -q
+        run: python scripts/test_protocols.py
       - name: Ruleset hash (visibility)
         run: python -c "from kitchenrush.version import versions; print(versions())"

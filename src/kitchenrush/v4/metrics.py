@@ -238,21 +238,24 @@ def summarize_from_db(db_path: Path, planned_total: int | None = None) -> dict[s
         e["reason_counts"] = rc_by_ep.get(e["episode_id"], {})
 
     digests_by_setup: dict[str, set[str]] = defaultdict(set)
-    by_cell: dict[tuple[str, str, int, int, float, float, int], list[dict[str, Any]]] = defaultdict(list)
+    by_cell: dict[tuple[str, str, int, int, float, float, int, str, str], list[dict[str, Any]]] = defaultdict(list)
     for e in ep_rows:
         spec_flag = int(e.get("allow_speculative_preparation", 0))
         digest = str(e.get("model_meta_sha256") or "")
         digests_by_setup[e["model_setup"]].add(digest)
-        by_cell[(e["model_setup"], digest, int(e["n_orders"]), int(e["K"]), float(e["P"]), float(e["R"]), spec_flag)].append(e)
+        by_cell[(e["model_setup"], digest, int(e["n_orders"]), int(e["K"]), float(e["P"]), float(e["R"]), spec_flag,
+                 e.get("design") or "", e.get("matched_level") or "")].append(e)
 
     cells = []
     cap_alerts: list[str] = []
-    for (model, digest, N, K, P, R, spec_flag), eps in sorted(
-        by_cell.items(), key=lambda kv: (kv[0][6], kv[0][2], kv[0][3], kv[0][4], kv[0][5], kv[0][0], kv[0][1])
+    for (model, digest, N, K, P, R, spec_flag, design, matched_level), eps in sorted(
+        by_cell.items(), key=lambda kv: (kv[0][6], kv[0][7], kv[0][8], kv[0][2], kv[0][3], kv[0][4], kv[0][5], kv[0][0], kv[0][1])
     ):
         m = compute_cell_metrics(eps)
         label = f"{model} [{digest[:8]}]" if (len(digests_by_setup[model]) > 1 and digest) else model
         cell_obj = {
+            "design": design,
+            "matched_level": matched_level,
             "model_setup": label,
             "model_setup_raw": model,
             "model_meta_sha256": digest,
@@ -305,12 +308,12 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         f"**Coverage:** planned={c['planned']} | attempted={c['attempted']} | complete={c['complete']} | "
         f"verified={c['verified']} | scorable={c['scorable']} | excluded={c['excluded']} | missing={c['missing']}",
         "",
-        "| (N, K, P, R) | Model / Policy | Clears (95% Wilson) | Ord Comp | Out Tok / Clr | USD / Clr | USD / Srv | Spend | Cache % | Avg Batch | Rel / 100 | Emp/Trn | Miss Cost |",
+        "| (N, K, P, R) | Model / Policy | Ord Comp | USD / Srv | Clears (95% Wilson) | Out Tok / Clr | USD / Clr | Spend | Cache % | Avg Batch | Rel / 100 | Emp/Trn | Miss Cost |",
         "| :---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :-: |",
     ]
     for cell in summary["cells"]:
         if cell.get("N") is not None:
-            lv_tag = _infer_level_tag(int(cell["N"]), int(cell["K"]), float(cell["P"]), float(cell["R"]))
+            lv_tag = cell.get("matched_level") or _infer_level_tag(int(cell["N"]), int(cell["K"]), float(cell["P"]), float(cell["R"]))
             kpr_core = f"({int(cell['N'])}, {cell['K']}, {cell['P']:.3f}, {cell['R']:.2f})"
         else:
             lv_tag = None
@@ -318,7 +321,7 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         kpr = (f"{lv_tag} {kpr_core}" if lv_tag else kpr_core) + (" [spec]" if cell.get("allow_speculative_preparation") else "")
         n = cell["scorable"]
         if n == 0:
-            lines.append(f"| {kpr} | `{cell['model_setup']}` | 0/0 | — | — | — | — | — | — | — | — | — | — |")
+            lines.append(f"| {kpr} | `{cell['model_setup']}` | — | — | 0/0 | — | — | — | — | — | — | — | — |")
             continue
         ci = cell.get("clear_rate_ci95")
         ci_s = f"[{100*ci[0]:.0f}%, {100*ci[1]:.0f}%]" if ci else "—"
@@ -352,7 +355,7 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         emp_trn_s = f"{int(cell.get('empty_turns') or 0)}/{int(cell.get('truncated_turns') or 0)}"
         miss_s = "—" if is_policy else str(cell["missing_cost_episodes"])
         lines.append(
-            f"| {kpr} | `{cell['model_setup']}` | {clr_s} | {comp_s} | {tok_s} | {usd_s} | {srv_s} | {spend_s} | {cache_s} | {batch_s} | {rel_s} | {emp_trn_s} | {miss_s} |"
+            f"| {kpr} | `{cell['model_setup']}` | {comp_s} | {srv_s} | {clr_s} | {tok_s} | {usd_s} | {spend_s} | {cache_s} | {batch_s} | {rel_s} | {emp_trn_s} | {miss_s} |"
         )
     alerts = summary.get("cap_alerts") or []
     if alerts:

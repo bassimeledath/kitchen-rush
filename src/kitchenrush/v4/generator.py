@@ -35,6 +35,8 @@ from .schema import (
     ARRIVAL_MAX_TICKS,
     ARRIVAL_MIN_TICKS,
     CONFIG_VERSION,
+    WAKE_PROTOCOL,
+    WAKE_VERSION,
     LEVEL_PRESETS,
     LOG_SCHEMA,
     MAX_ACTIONS,
@@ -354,6 +356,7 @@ def _run_causal_online_witness(
     *,
     P_f: float,
     solver_seed: int = 42,
+    use_visible_deadlines: bool = False,
 ) -> dict[str, Any]:
     """Run non-clairvoyant OnlineMPCPolicy with online wave pacing to produce a 100% causal witness."""
     from .env import KitchenEnv
@@ -369,7 +372,8 @@ def _run_causal_online_witness(
     for wi, w in enumerate(waves):
         arr = wave_arrivals[wi]
         for o in w:
-            init_list.append(Order(o.order_id, o.recipe_id, arr, 100_000))
+            deadline = o.deadline_tick if use_visible_deadlines else 100_000
+            init_list.append(Order(o.order_id, o.recipe_id, arr, deadline))
     init_orders = tuple(init_list)
 
     env = KitchenEnv(
@@ -459,7 +463,9 @@ def generate_nkpr_kitchen(
     - Deterministic balanced-wave CP-SAT scheduling guarantees monotonically increasing concurrency
       (min_wip: L1=1 -> L2=2 -> L3=3 -> L4=4 -> L5=5 -> ...) and tight non-bloated per-order windows.
     """
-    if config_version != CONFIG_VERSION:
+    if config_version == WAKE_VERSION and (level != "L8" or allow_speculative_preparation):
+        raise ValueError("Wake protocol requires a non-speculative L8 parent")
+    if config_version not in (CONFIG_VERSION, WAKE_VERSION):
         raise ValueError(f"Unsupported config_version {config_version!r}; expected {CONFIG_VERSION!r}")
     if type(N) is not int or N < 2:
         raise ValueError(f"N must be an integer >= 2, got {N!r}")
@@ -519,7 +525,7 @@ def generate_nkpr_kitchen(
             continue
 
         draft_inst = KitchenInstance(
-            protocol=PROTOCOL,
+            protocol=WAKE_PROTOCOL if config_version == WAKE_VERSION else PROTOCOL,
             config_version=config_version,
             seed=seed,
             K=K,
@@ -532,6 +538,7 @@ def generate_nkpr_kitchen(
             capacities=caps,
             horizon_tick=100_000,
             physics=frozen_physics_dict(
+                config_version=config_version,
                 allow_speculative_preparation=allow_speculative_preparation,
                 cook_min_ticks=cook_min,
                 cook_max_ticks=cook_max,
@@ -650,8 +657,8 @@ def generate_nkpr_kitchen(
 
         validation: dict[str, Any] = {
             "log_version": LOG_SCHEMA,
-            "protocol": PROTOCOL,
-            "config_version": CONFIG_VERSION,
+            "protocol": inst.protocol,
+            "config_version": inst.config_version,
             "instance_id": inst.instance_id,
             "instance_full_sha256": inst.full_sha256,
             "certification": "NKPR_CERTIFIED",

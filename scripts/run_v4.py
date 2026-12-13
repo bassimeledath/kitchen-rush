@@ -19,7 +19,6 @@ from kitchenrush.v4.adapters import (  # noqa: E402
     OpenRouterToolAdapter,
     PolicyAdapter,
 )
-from kitchenrush.v4.env import KitchenEnv  # noqa: E402
 from kitchenrush.v4.generator import (  # noqa: E402
     _atomic_write_text,
     generate_kitchen,
@@ -34,11 +33,12 @@ from kitchenrush.v4.heuristics import (  # noqa: E402
     make_online_policy,
 )
 from kitchenrush.v4.index import build_index  # noqa: E402
+from kitchenrush.v4.matched import SETTINGS, generate_matched_family  # noqa: E402
 from kitchenrush.v4.metrics import format_markdown_report, summarize_from_db  # noqa: E402
 from kitchenrush.v4.replay import export_v4_replay  # noqa: E402
 from kitchenrush.v4.runner import create_campaign, resume_campaign  # noqa: E402
 from kitchenrush.v4.schema import ToolCall, burn_window_for_p, nkpr_for_level, parse_level_number  # noqa: E402
-from kitchenrush.v4.verify import verify_campaign  # noqa: E402
+from kitchenrush.v4.verify import validate_certified_instance, verify_campaign  # noqa: E402
 
 
 def _spec(key: str, model_id: str, tier: str, inp: float, out: float, effort: str) -> ModelSpec:
@@ -63,6 +63,8 @@ MODELS: dict[str, ModelSpec] = {
     "gemini-3.5-flash-lite-low": _spec("gemini-3.5-flash-lite-low", "google/gemini-3.5-flash-lite", "small", 0.30, 2.50, "low"),
     "gemini-3.8-flash-low": _spec("gemini-3.8-flash-low", "google/gemini-3.8-flash", "small", 0.825, 4.125, "low"),
     "gemini-3.8-flash-medium": _spec("gemini-3.8-flash-medium", "google/gemini-3.8-flash", "medium", 0.825, 4.125, "medium"),
+    "deepseek-v4.1-flash-1017-low": _spec("deepseek-v4.1-flash-1017-low", "deepseek/deepseek-v4.1-flash-1017", "small", 0.098, 0.294, "low"),
+    "deepseek-v4-pro-high": _spec("deepseek-v4-pro-high", "deepseek/deepseek-v4-pro-0813", "medium", 1.32, 3.96, "high"),
     "deepseek-v4.1-flash-low": _spec("deepseek-v4.1-flash-low", "deepseek/deepseek-v4.1-flash", "small", 0.05, 0.20, "low"),
     "nemotron-3.5-super-vl-low": _spec("nemotron-3.5-super-vl-low", "nvidia/nemotron-3.5-super-vl", "small", 0.15, 0.47, "low"),
     # --- Mid / Workhorse ---
@@ -151,24 +153,6 @@ def _interleave_by_seed(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _witness_router_key(
-    menu_json: dict[str, Any],
-    capacities: dict[str, int],
-    ingredient_rules: dict[str, Any],
-    t0_orders: list[tuple[str, str, int]],
-) -> str:
-    return json.dumps(
-        {
-            "menu": menu_json,
-            "capacities": capacities,
-            "ingredient_rules": ingredient_rules,
-            "t0_orders": sorted(t0_orders),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-
-
 class _InstanceWitnessRouter(ReferencePolicy):
     """Per-instance clairvoyant witness wrapper for multi-instance offline baseline campaigns (M9 & H5 fixes)."""
 
@@ -182,16 +166,11 @@ class _InstanceWitnessRouter(ReferencePolicy):
     def reset(self) -> None:
         self._inner = None
 
+    def bind_instance(self, key: str) -> None:
+        self._inner = OfflineWitnessPolicy(self._by_sig[key])
+
     def choose(self, static_ctx: dict[str, Any], dyn: dict[str, Any]) -> list[ToolCall]:
-        if self._inner is None:
-            t0_orders = [(o["order_id"], o["recipe_id"], int(o["deadline_tick"])) for o in dyn.get("orders", [])]
-            key = _witness_router_key(
-                static_ctx["menu"],
-                static_ctx["appliance_slots"],
-                static_ctx["ingredient_rules"],
-                t0_orders,
-            )
-            self._inner = OfflineWitnessPolicy(self._by_sig[key])
+        assert self._inner is not None
         return self._inner.choose(static_ctx, dyn)
 
 
@@ -210,22 +189,43 @@ class _InstanceOracleWIPRouter(ReferencePolicy):
     def reset(self) -> None:
         self._inner = None
 
+    def bind_instance(self, key: str) -> None:
+        if key not in self._cache:
+            self._cache[key] = BoundedWIPOraclePolicy(self._by_sig[key], max_wip=self.max_wip)
+        self._inner = self._cache[key]
+        self._inner.reset()
+
     def choose(self, static_ctx: dict[str, Any], dyn: dict[str, Any]) -> list[ToolCall]:
-        if self._inner is None:
-            t0_orders = [(o["order_id"], o["recipe_id"], int(o["deadline_tick"])) for o in dyn.get("orders", [])]
-            key = _witness_router_key(
-                static_ctx["menu"],
-                static_ctx["appliance_slots"],
-                static_ctx["ingredient_rules"],
-                t0_orders,
-            )
-            pol = self._cache.get(key)
-            if pol is None:
-                pol = BoundedWIPOraclePolicy(self._by_sig[key], max_wip=self.max_wip)
-                self._cache[key] = pol
-            pol.reset()
-            self._inner = pol
+        assert self._inner is not None
         return self._inner.choose(static_ctx, dyn)
+
+
+def cmd_build_matched(args: argparse.Namespace) -> None:
+    """Write per-level views of the same certified families."""
+    if args.seeds_per_level < 1:
+        raise SystemExit("--seeds-per-level must be positive")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=False)
+    banks: dict[str, list[dict[str, Any]]] = {name: [] for name in SETTINGS}
+    for seed in range(args.start_seed, args.start_seed + args.seeds_per_level):
+        family = generate_matched_family(seed)
+        parent_sha = family["L4"][0].full_sha256
+        for name, (inst, val) in family.items():
+            errors = validate_certified_instance(inst, val)
+            if errors:
+                raise ValueError(f"{name} seed {seed}: {errors[0]}")
+            save_instance(out / "instances", inst, val)
+            n, pickup = SETTINGS[name]
+            banks[name].append({
+                "level": name, "seed": seed, "N": n, "K": inst.K,
+                "parent_sha256": parent_sha, "instance_id": inst.instance_id,
+                "instance_full_sha256": inst.full_sha256,
+                "burn_window": pickup, "deadline_pad": val["requested"]["deadline_pad"],
+            })
+    for name, rows in banks.items():
+        bank = {"design": "matched-l8-v2", "levels": [name], "instances": rows}
+        _atomic_write_text(out / f"{name}.json", json.dumps(bank, indent=2) + "\n")
+    print(f"Saved {len(banks)} matched banks to {out}")
 
 
 def cmd_build_bank(args: argparse.Namespace) -> None:
@@ -339,31 +339,14 @@ def cmd_run_baselines(args: argparse.Namespace) -> None:
 
     policy_names = [x.strip() for x in args.policies.split(",") if x.strip()]
     adapters: list[PolicyAdapter] = []
-    inst_by_sig: dict[str, Any] | None = None
-
-    def _get_inst_by_sig() -> dict[str, Any]:
-        nonlocal inst_by_sig
-        if inst_by_sig is None:
-            inst_by_sig = {}
-            for inst, _ in loaded:
-                ctx = KitchenEnv(inst).static_context()
-                t0_orders = [(o.order_id, o.recipe_id, o.deadline_tick) for o in inst.orders if o.arrival_tick == 0]
-                key = _witness_router_key(ctx["menu"], ctx["appliance_slots"], ctx["ingredient_rules"], t0_orders)
-                if key in inst_by_sig and inst_by_sig[key].full_sha256 != inst.full_sha256:
-                    raise ValueError(f"Oracle WIP router key collision for instance {inst.instance_id}")
-                inst_by_sig[key] = inst
-        return inst_by_sig
-
+    inst_by_sig = {inst.full_sha256: inst for inst in instances}
     for name in policy_names:
         norm = name.replace("policy:", "")
         if norm in ("offline_witness", "offline_witness_clairvoyant"):
             by_sig: dict[str, list[list[ToolCall]]] = {}
             for inst, val in loaded:
                 assert val is not None
-                # C3 fix: derive static_ctx directly from KitchenEnv(inst).static_context() so writer & reader keys match 100%
-                ctx = KitchenEnv(inst).static_context()
-                t0_orders = [(o.order_id, o.recipe_id, o.deadline_tick) for o in inst.orders if o.arrival_tick == 0]
-                key = _witness_router_key(ctx["menu"], ctx["appliance_slots"], ctx["ingredient_rules"], t0_orders)
+                key = inst.full_sha256
                 batches = [
                     [ToolCall(c["name"], dict(c["arguments"])) for c in b]
                     for b in val["witness_batches"]
@@ -374,7 +357,7 @@ def cmd_run_baselines(args: argparse.Namespace) -> None:
             adapters.append(PolicyAdapter(_InstanceWitnessRouter(by_sig)))
         elif norm.startswith("oracle_wip_") and norm[len("oracle_wip_") :].isdigit():
             max_wip = int(norm[len("oracle_wip_") :])
-            adapters.append(PolicyAdapter(_InstanceOracleWIPRouter(_get_inst_by_sig(), max_wip=max_wip)))
+            adapters.append(PolicyAdapter(_InstanceOracleWIPRouter(inst_by_sig, max_wip=max_wip)))
         else:
             adapters.append(PolicyAdapter(make_online_policy(name)))
 
@@ -439,6 +422,12 @@ def cmd_export_replay(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Kitchen Rush v4 K/P/R benchmark CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    pm = sub.add_parser("build-matched", help="Build a serial control and four matched levels from shared L8 seeds")
+    pm.add_argument("--out", required=True, help="New private directory for banks and instances")
+    pm.add_argument("--start-seed", type=int, required=True)
+    pm.add_argument("--seeds-per-level", type=int, default=1)
+    pm.set_defaults(func=cmd_build_matched)
 
     pb = sub.add_parser("build-bank")
     pb.add_argument("--instances-dir", default=str(ROOT / "runs/v4/instances"))

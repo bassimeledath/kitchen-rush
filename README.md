@@ -13,7 +13,18 @@ The 29-configuration checkpoint has started but paused after an OpenRouter fundi
 its unfinished runs are unranked. Earlier runs remain diagnostic,
 with every charge retained in the $200 total. [V1 results are archived](README.v1.md).
 
-## Three ideas
+### Experimental v4 calibration
+
+[Matched kitchens](docs/v4/MATCHED_LEVELS.md) measure how much work one chef
+finishes as orders overlap. First double the shift length. Then replay the same
+16 orders with tighter pickup and delivery windows. Report the share served
+across L1–L4, full clears and cost per order served. L0 separately checks a
+kitchen with a proven serial solution. The [evaluation plan](docs/v4/MATCHED_CAMPAIGN.md)
+covers the 12 configurations and pilot costs. The full evaluation has not started.
+
+## V2 benchmark
+
+### Three ideas
 
 1. **Useful work.** Complete requested orders through valid actions. Wrong choices cost
    game time and reduce quality. All models choose from the same candidates, including

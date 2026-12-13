@@ -13,7 +13,8 @@ from .schema import (
     LOG_SCHEMA,
     REASON_CODE_VERSION,
     TOOL_SCHEMAS,
-    TOOL_SCHEMAS_SHA256,
+    tools_for,
+    semantic_sha256,
     KitchenInstance,
     canonical_json,
     file_sha256,
@@ -70,6 +71,7 @@ class EpisodeRecorder:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.tool_schemas = TOOL_SCHEMAS
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Exclusive-create refuses overwriting any existing/incomplete episode file
         self._fp = self.path.open("x", encoding="utf-8", newline="\n")
@@ -107,7 +109,8 @@ class EpisodeRecorder:
         source_hash: str = "dev",
         pricing_ref: str | dict[str, Any] | None = None,
     ) -> None:
-        _, rules_sha = rules_text_for(instance.allow_speculative_preparation)
+        _, rules_sha = rules_text_for(instance.allow_speculative_preparation, instance.protocol)
+        self.tool_schemas = tools_for(instance.protocol)
         self._append({
             "type": "meta",
             "log_schema": LOG_SCHEMA,
@@ -123,8 +126,8 @@ class EpisodeRecorder:
             "adapter_type": adapter_type,
             "model_meta": model_meta,
             "physics": dict(instance.physics),
-            "tool_schemas": TOOL_SCHEMAS,
-            "tool_schemas_sha256": TOOL_SCHEMAS_SHA256,
+            "tool_schemas": self.tool_schemas,
+            "tool_schemas_sha256": semantic_sha256(self.tool_schemas),
             "rules_text_sha256": rules_sha,
             "harness_limits": harness_limits,
             "pricing_ref": pricing_ref or {},
@@ -181,7 +184,7 @@ class EpisodeRecorder:
                 "request": {
                     "delta": delta,
                     "params": params,
-                    "tool_schemas_sha256": TOOL_SCHEMAS_SHA256,
+                    "tool_schemas_sha256": semantic_sha256(self.tool_schemas),
                     "full_sha256": full_sha256,
                     "wire_sha256": wire_sha256,
                 },

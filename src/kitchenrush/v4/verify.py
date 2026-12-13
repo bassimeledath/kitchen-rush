@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from . import matched
 from .adapters import (
     MAX_PRE_SEND_RETRIES,
     _classify_error,
@@ -63,7 +64,9 @@ from .schema import (
     R_TOLERANCE,
     REASON_CODE_VERSION,
     STALL_TURNS,
-    TOOL_SCHEMAS_SHA256,
+    tools_for,
+    WAKE_PROTOCOL,
+    WAKE_VERSION,
     KitchenInstance,
     ToolCall,
     arrival_lead_for_p,
@@ -104,10 +107,73 @@ def _float_close(a: float | None, b: float | None, tol: float = 1e-6) -> bool:
     return abs(float(a) - float(b)) <= tol
 
 
+def _validate_matched(instance: KitchenInstance, sidecar: dict[str, Any]) -> list[str]:
+    """Rebuild each derivative from its certified parent before allowing different physics."""
+    try:
+        level = sidecar["level"]
+        parent = KitchenInstance.from_dict(sidecar["parent"])
+        cert = sidecar["parent_validation"]
+        if cert["certification"] != "NKPR_CERTIFIED" or cert["level"] != "L8":
+            return ["Matched kitchens require an original NKPR L8 parent"]
+        if parent.allow_speculative_preparation or level not in matched.SETTINGS or level == "L4":
+            return ["Invalid matched setting or speculative preparation"]
+        if parent.protocol != WAKE_PROTOCOL or parent.config_version != WAKE_VERSION:
+            return ["Invalid matched parent protocol or version"]
+        if parent.physics != frozen_physics_dict(
+            config_version=parent.config_version,
+            allow_speculative_preparation=False,
+            cook_min_ticks=NKPR_COOK_MIN_TICKS,
+            cook_max_ticks=NKPR_COOK_MAX_TICKS,
+            burn_window_ticks=3,
+        ):
+            return ["Invalid matched parent physics"]
+        errors = validate_certified_instance(parent, cert)
+        if errors:
+            return [f"Matched parent: {err}" for err in errors]
+        extension = 0
+        if level == "L0":
+            expected, plan, extension = matched.serial_control(matched.derive(parent, "L1"))
+            if sidecar["witness_actions"] != plan:
+                return ["Incorrect serial schedule"]
+        else:
+            expected = matched.derive(parent, level)
+        if sidecar["requested"] != matched.requested(parent, level, extension):
+            return ["Invalid matched setting metadata"]
+        if instance.full_sha256 != expected.full_sha256:
+            return ["Matched kitchen differs from the expected transformation"]
+        # The deadline reference must equal the actual parent delivery times.
+        cap = max_actions_for_n(16)
+        env = KitchenEnv(parent, max_actions=cap, max_turns=cap)
+        for action in cert["witness_actions"]:
+            env.step_batch([ToolCall(**action)])
+        if not env.full_clear or env.invalid_count or env.burn_count or any(
+            x.served_tick != x.order.deadline_tick - 6 for x in env.orders.values()
+        ):
+            return ["Invalid matched reference deliveries"]
+        actions = sidecar["witness_actions"]
+        if sidecar["witness_batches"] != [[a] for a in actions]:
+            return ["Matched witness batches disagree with the schedule"]
+        if level == "L1" and actions != matched.online_plan(instance):
+            return ["Short schedule differs from the online controller"]
+        if level not in ("L0", "L1") and actions != cert["witness_actions"]:
+            return ["Full shifts must use the original L8 schedule"]
+        replay = replay_verify_witness(instance, [ToolCall(**a) for a in actions])
+        if not replay["ok"] or replay != sidecar["witness_replay"]:
+            return ["Invalid matched schedule replay"]
+        if (sidecar["instance_id"] != instance.instance_id
+                or sidecar["instance_full_sha256"] != instance.full_sha256):
+            return ["Matched instance identity mismatch"]
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, RuntimeError) as exc:
+        return [f"Invalid matched certificate: {exc}"]
+    return []
+
+
 def validate_certified_instance(instance: KitchenInstance, sidecar: dict[str, Any]) -> list[str]:
-    """Validate KPR_CERTIFIED (exact 4-order CP-SAT) or NKPR_CERTIFIED (pure 4-knob N/K/P/R) instances."""
+    """Check an exact KPR, generated NKPR or matched L8 certificate."""
     errs: list[str] = []
     cert = sidecar.get("certification")
+    if cert == matched.CERT:
+        return _validate_matched(instance, sidecar)
     if cert not in ("KPR_CERTIFIED", "NKPR_CERTIFIED"):
         errs.append(f"Instance certification is {cert!r}, expected 'KPR_CERTIFIED' or 'NKPR_CERTIFIED'")
     if sidecar.get("instance_full_sha256") != instance.full_sha256 or sidecar.get("instance_id") != instance.instance_id:
@@ -521,10 +587,14 @@ def _verify_parsed_records(
 
     if meta.get("log_schema") != LOG_SCHEMA:
         errors.append(f"Unexpected log_schema {meta.get('log_schema')!r} != {LOG_SCHEMA!r}")
-    if meta.get("protocol") != PROTOCOL:
-        errors.append(f"Unexpected protocol {meta.get('protocol')!r} != {PROTOCOL!r}")
-    if meta.get("config_version") != CONFIG_VERSION:
-        errors.append(f"Unexpected config_version {meta.get('config_version')!r} != {CONFIG_VERSION!r}")
+    instance = KitchenInstance.from_dict(kref["kitchen"])
+    if (instance.protocol, instance.config_version) not in (
+        (PROTOCOL, CONFIG_VERSION), (WAKE_PROTOCOL, WAKE_VERSION)
+    ) or (instance.protocol == WAKE_PROTOCOL and instance.allow_speculative_preparation):
+        errors.append("Unknown v4 protocol/configuration")
+    if meta.get("protocol") != instance.protocol or meta.get("config_version") != instance.config_version:
+        errors.append("Episode and instance protocols disagree")
+    tools_sha = semantic_sha256(tools_for(instance.protocol))
     if meta.get("reason_code_version") != REASON_CODE_VERSION:
         errors.append(f"Unexpected reason_code_version {meta.get('reason_code_version')!r} != {REASON_CODE_VERSION!r}")
     adapter_type = meta.get("adapter_type")
@@ -535,39 +605,15 @@ def _verify_parsed_records(
     if (
         not isinstance(recorded_tool_schemas, list)
         or not recorded_tool_schemas
-        or meta.get("tool_schemas_sha256") != TOOL_SCHEMAS_SHA256
-        or semantic_sha256(recorded_tool_schemas) != TOOL_SCHEMAS_SHA256
+        or meta.get("tool_schemas_sha256") != tools_sha
+        or semantic_sha256(recorded_tool_schemas) != tools_sha
     ):
         errors.append("meta tool_schemas or tool_schemas_sha256 mismatch with canonical v4 TOOL_SCHEMAS")
 
     # 1. Instance identity & stored kitchen/validation check (C2, H4 & M4 fixes)
-    instance = KitchenInstance.from_dict(kref["kitchen"])
-    _, expected_rules_sha = rules_text_for(instance.allow_speculative_preparation)
+    _, expected_rules_sha = rules_text_for(instance.allow_speculative_preparation, instance.protocol)
     if meta.get("rules_text_sha256") != expected_rules_sha:
         errors.append("meta rules_text_sha256 mismatch with canonical v4 rules text")
-    if instance.protocol != PROTOCOL or instance.config_version != CONFIG_VERSION:
-        errors.append("instance protocol/config_version mismatch with frozen v4 constants")
-    frozen_phys_v4 = frozen_physics_dict(allow_speculative_preparation=instance.allow_speculative_preparation)
-    frozen_phys_nkpr = frozen_physics_dict(
-        allow_speculative_preparation=instance.allow_speculative_preparation,
-        cook_min_ticks=NKPR_COOK_MIN_TICKS,
-        cook_max_ticks=NKPR_COOK_MAX_TICKS,
-        burn_window_ticks=burn_window_for_p(instance.P),
-    )
-    cookable_rules = [r for r in instance.ingredient_rules.values() if r.appliance is not None]
-    rules_match_nkpr = bool(cookable_rules) and all(
-        NKPR_COOK_MIN_TICKS <= r.cook_time <= NKPR_COOK_MAX_TICKS and r.burn_window == burn_window_for_p(instance.P)
-        for r in cookable_rules
-    )
-    rules_match_v4 = bool(cookable_rules) and all(
-        COOK_MIN_TICKS <= r.cook_time <= COOK_MAX_TICKS and r.burn_window == BURN_WINDOW_TICKS
-        for r in cookable_rules
-    )
-    expected_phys = frozen_phys_nkpr if (rules_match_nkpr and not rules_match_v4) else frozen_phys_v4
-    if instance.physics != expected_phys:
-        errors.append("instance physics mismatch with frozen v4 physics")
-    if meta.get("physics") != expected_phys:
-        errors.append("meta physics mismatch with frozen v4 physics")
     if instance.full_sha256 != kref.get("instance_full_sha256") or instance.instance_id != kref.get("instance_id"):
         errors.append("Embedded kitchen_ref hash mismatch")
     if meta.get("instance_full_sha256") != instance.full_sha256 or meta.get("instance_id") != instance.instance_id:
@@ -593,6 +639,34 @@ def _verify_parsed_records(
                     cert_errors = validate_certified_instance(instance, validation_sidecar)
                     errors.extend(cert_errors)
 
+    # Matched derivatives need a verified private certificate. Without one, fail closed
+    # under the original rules instead of trusting the burn window embedded in a trace.
+    pickup = burn_window_for_p(instance.P)
+    if validation_sidecar and not cert_errors and validation_sidecar.get("certification") == matched.CERT:
+        pickup = matched.SETTINGS[validation_sidecar["level"]][1]
+    frozen_phys_v4 = frozen_physics_dict(allow_speculative_preparation=instance.allow_speculative_preparation)
+    frozen_phys_nkpr = frozen_physics_dict(
+        config_version=instance.config_version,
+        allow_speculative_preparation=instance.allow_speculative_preparation,
+        cook_min_ticks=NKPR_COOK_MIN_TICKS,
+        cook_max_ticks=NKPR_COOK_MAX_TICKS,
+        burn_window_ticks=pickup,
+    )
+    cookable_rules = [r for r in instance.ingredient_rules.values() if r.appliance is not None]
+    rules_match_nkpr = bool(cookable_rules) and all(
+        NKPR_COOK_MIN_TICKS <= r.cook_time <= NKPR_COOK_MAX_TICKS and r.burn_window == pickup
+        for r in cookable_rules
+    )
+    rules_match_v4 = bool(cookable_rules) and all(
+        COOK_MIN_TICKS <= r.cook_time <= COOK_MAX_TICKS and r.burn_window == BURN_WINDOW_TICKS
+        for r in cookable_rules
+    )
+    expected_phys = frozen_phys_nkpr if (rules_match_nkpr and not rules_match_v4) else frozen_phys_v4
+    if instance.physics != expected_phys:
+        errors.append("instance physics mismatch with frozen v4 physics")
+    if meta.get("physics") != expected_phys:
+        errors.append("meta physics mismatch with frozen v4 physics")
+
     checks["instance_identity"] = len(errors) == 0
 
     # 2. Witness replay check (memoized via witness_cache keyed by (full_sha256, instances_root): H3 & L1 fixes)
@@ -616,7 +690,7 @@ def _verify_parsed_records(
     harness = meta.get("harness_limits")
     inst_max_act = max_actions_for_n(len(instance.orders))
     exp_max_act = inst_max_act
-    if manifest is not None and isinstance(manifest.get("planned_episodes"), list):
+    if manifest is not None and manifest.get("limit_policy") != "per_instance" and isinstance(manifest.get("planned_episodes"), list):
         planned_ns = [
             int(e["N"])
             for e in manifest["planned_episodes"]
@@ -785,7 +859,7 @@ def _verify_parsed_records(
                 errors.append(f"request_intent {req_id} observation_sha256 mismatch")
 
             req_obj = rec["request"]
-            if req_obj.get("tool_schemas_sha256") != TOOL_SCHEMAS_SHA256:
+            if req_obj.get("tool_schemas_sha256") != tools_sha:
                 errors.append(f"request_intent {req_id} tool_schemas_sha256 mismatch")
 
             delta = list(req_obj.get("delta") or [])
@@ -828,6 +902,8 @@ def _verify_parsed_records(
                         "allow_fallbacks": False,
                         "require_parameters": True,
                     }
+                    if model_meta.get("max_price") is not None:
+                        expected_params["provider"]["max_price"] = model_meta["max_price"]
                 if params != expected_params:
                     errors.append(f"request_intent {req_id} params mismatch with meta.model_meta")
 
@@ -1392,6 +1468,23 @@ def _verify_parsed_records(
         if ep_id in planned:
             p = planned[ep_id]
             precommitted_primary = p.get("primary") is True
+            if manifest.get("limit_policy") == "per_instance":
+                label = (validation_sidecar or {}).get("level")
+                expected_label = "L4" if label == "L8" else label
+                if p.get("matched_level") != expected_label or p.get("N") != len(instance.orders):
+                    errors.append("Incorrect matched level or order count in manifest")
+                cert = validation_sidecar or {}
+                if (
+                    expected_label not in matched.SETTINGS
+                    or p.get("design") != matched.CERT
+                    or p.get("burn_window") != matched.SETTINGS[expected_label][1]
+                    or p.get("deadline_pad") != cert.get("requested", {}).get("deadline_pad")
+                    or p.get("parent_sha256") != cert.get("parent_validation", cert).get("instance_full_sha256")
+                    or p.get("seed") != instance.seed
+                    or manifest.get("protocol") != instance.protocol
+                    or manifest.get("config_version") != instance.config_version
+                ):
+                    errors.append("Incorrect matched family metadata")
             ep_setup = meta.get("model_setup_id")
             if (
                 p.get("instance_full_sha256") != instance.full_sha256
