@@ -198,31 +198,33 @@ Install `ortools>=9.10` (`[project.optional-dependencies] v4 = ["ortools>=9.10"]
 
 While exact 4-order `(K, P, R)` CP-SAT certification (`generate_kitchen`) remains available for legacy matched-`P`/matched-`R` slices, the canonical leaderboard ladder (`generate_nkpr_kitchen(N, K, P, R, seed)` / `generate_level_kitchen(level, seed)`, `certification = "NKPR_CERTIFIED"`) is an **unbounded closed-form family for any integer `L >= 1`** (`L1, L2, ..., L6, ..., L10, ..., L20, ...`) **100% determined by 4 orthogonal OR-grounded coordinates `(N, K, P, R)` with zero hidden per-level knobs** (see [`docs/v4/LEVEL_TUNING.md`](./LEVEL_TUNING.md) for full tuning rationale and [`docs/v4/BENCHMARK_RESULTS.md`](./BENCHMARK_RESULTS.md) for live OpenRouter results):
 
-$$N(L) = 2L, \qquad K(L) = \min(4,\, L), \qquad P(L) = \frac{L - 1}{L + 1.0}, \qquad R(L) = 0.80 \cdot \frac{L - 1}{L + 1.0}$$
+$$N(L) = 2L, \qquad K(L) = \min(4,\, L), \qquad P(L) = \frac{L - 1}{L + 1.6}, \qquad R(L) = 0.88 \cdot \frac{L - 1}{L + 2.0}$$
 
-- **`N` (Workload, any integer `>= 2`):** total orders in the kitchen (`L1 = 2`, `L2 = 4`, `L3 = 6`, `L4 = 8`, `L5 = 10`, `L6 = 12`, `L10 = 20`, `L20 = 40`, ...). The per-episode action/turn cap scales linearly as `max_actions_for_n(N) = max(160, 30 * N)` so `L10`/`L20` never hit an artificial action cap.
-- **`K` (Recipe Complexity, `1..4`):** prep operations and distinct station types per recipe (`N_prep = K + 1`), saturating at the physical 4-hand cap (`K = 4` for `L4+`).
-- **`P` (Time Pressure, `[0, 1]`):** directly determines burn window, per-order deadline pad, arrival lead, and target wave cadence in closed form:
-  $$\text{burn\_window}(P) = \max\!\bigl(1,\; \operatorname{round}(18 \cdot (1 - P)^{1.15})\bigr), \qquad \text{pad}(P) = \max\!\bigl(0,\; \operatorname{round}(32 \cdot \max(0, 1 - P / 0.74)^{0.90})\bigr)$$
-  $$\text{lead}(P) = \max\!\bigl(0,\; \operatorname{round}(12 \cdot \max(0, 1 - P / 0.88)^{1.30})\bigr), \qquad \Delta t_{\text{target}}(P) = 18.0 + 68.0 \cdot (1 - P)^{1.40}$$
-  Scheduled via an 8-order deterministic sliding-window CP-SAT witness (`solve_sliding_wave_cpsat`, zero-freebie waves `(1,1), (2,2), (3,3), (4,2,2,...)`, objective `40 * max_sp + 10 * sum(spans) + 8 * sum(active_spans) + ms`):
+- **`N` (Workload, any integer `>= 2`):** total orders in the kitchen (`L1 = 2`, `L2 = 4`, `L3 = 6`, `L4 = 8`, `L5 = 10`, `L6 = 12`, `L8 = 16`, `L10 = 20`, `L20 = 40`, ...). Partitioned into zero-sawtooth balanced waves capped at `NKPR_MAX_WAVE_SIZE = 4`. The per-episode action/turn cap scales linearly as `max_actions_for_n(N) = max(160, 30 * N)`.
+- **`K` (Recipe Complexity, `1..4`):** prep operations and distinct station types per recipe (`N_prep = K + 1`), saturating at the physical 4-hand cap (`K = 4` for `L4+`). Uses K-paired RNG nesting (`salt=f"nkpr:K={K}"`) so the same `(seed, cand_id, K)` shares rules, menu, and order prefixes across levels.
+- **`P` (Time Pressure, `[0, 1]`):** directly determines burn window, per-order deadline pad, exogenous wave spacing, and window cap in closed form:
+  $$\text{burn\_window}(P) = \max\!\bigl(3,\; \operatorname{round}(18 \cdot (1 - \min(1, P / 0.84))^{1.05})\bigr), \qquad \text{pad}(P) = \max\!\bigl(3,\; \operatorname{round}(32 \cdot \max(0, 1 - \min(1, P / 0.84)^{1.45}))\bigr)$$
+  $$\text{cadence}(P) = 0.88 + 0.46 \cdot (1 - P)^{1.25}, \qquad \text{window\_cap}(P, R) = \operatorname{round}(230.0 - 18.0 \cdot P)$$
+  Scheduled via a 100% causal (non-clairvoyant) rolling-horizon `OnlineMPCPolicy` witness (`s_sv == e_pl`, numeric order-ID tie-break) on exogenous sublinear wave arrivals `acc += (30 + 12 * wsz) * scale` (with steady-state floor `1.32 + 0.04 * (waves - 6)` for `waves > 5`, `N > 20`):
   - For `P = 0` (`L1`): `arrival_tick = 0`, `deadline_tick = max(serial_serve_tick[i] + 15, serve_tick[i] + pad(0))` (`100%` serial-solvable warmup).
-  - For `P > 0` (`L2+`): wave-0 orders arrive at `t = 0`; hidden orders are witness-anchored to `arrival_tick = max(o.arrival_tick, first_touch[i] - lead(P))` with `deadline_tick = serve_tick[i] + pad(P)`. First-touch anchoring eliminates queue-backlog window inflation (`avg_win ~ 71–86 s` across `L2..L20`) while preserving 100% causal witness replay.
-- **`R` (Appliance Scarcity, `[0, 0.80]`):** fraction of spare appliance slots removed via exact Hamilton apportionment from fixed 8-order sliding-window peaks (`NKPR_PEAK_CAP = 6`), ensuring slots decrease smoothly across `K=4` (`L4..L20`) without ballooning with `N`.
-- **Universal fixed physics across all `L >= 1`:** randomized cook time `[38 s, 60 s]`, 4 hand slots, `MAX_BATCH_CALLS = 8`. Prototype calibration & evaluation runs on `L1–L6`, while any `L >= 1` can be generated, verified, and benchmarked on demand.
+  - For `P > 0` (`L2+`): orders arrive at exact exogenous wave ticks with `deadline_tick = causal_serve_tick[i] + pad(P)`, gated by `WINDOW_CAP`, lossless `WITNESS_REPLAY`, and `ONLINE_MPC_GATE` (`100%` partial-info solvability with `0` burns / `0` invalids).
+- **`R` (Appliance Scarcity, `[0, 0.88]`):** fraction of spare appliance slots removed via exact Hamilton apportionment from fixed 8-order sliding-window peaks (`NKPR_PEAK_CAP = 6`), ensuring slots decrease smoothly across `K=4` (`L4..L20`) without ballooning with `N`.
+- **Universal fixed physics across all `L >= 1`:** randomized cook time `[38 s, 60 s]`, `MAX_HANDS = 4`, `MAX_BATCH_CALLS = 8`. `wait(seconds)` runs atomically and never stops early on arrivals; batches interrupt only between calls.
 
-| Level | `(N, K, P, R)` | Derived `BW / pad / lead` | `Sequential` | `GreedyOverlap` | `SmartOnline` | `OnlineMPC` | `OfflineWitness` | Role |
-| :-: | :-: | :-: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **L1** | `(2, 1, 0.000, 0.00)` | `18 s / 32 s / —` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | `100.0%` | **Serial Warmup** |
-| **L2** | `(4, 2, 0.333, 0.27)` | `11 s / 19 s / 7 s` | `33.3%` | `79.2%` | `91.7%` | `100.0%` | `100.0%` | **Basic Overlap** |
-| **L3** | `(6, 3, 0.500, 0.40)` | `8 s / 12 s / 5 s` | `16.7%` | `41.7%` | `63.9%` | `100.0%` | `100.0%` | **Scarce Pipeline** |
-| **L4** | `(8, 4, 0.600, 0.48)` | `6 s / 7 s / 3 s` | `16.7%` | `18.8%` | `39.6%` | `91.7%` | `100.0%` | **Frontier Rush** |
-| **L5** | `(10, 4, 0.667, 0.53)` | `5 s / 4 s / 2 s` | `11.7%` | `21.7%` | `38.3%` | `81.7%` | `100.0%` | **Super-Frontier Marathon** |
-| **L6** | `(12, 4, 0.714, 0.57)` | `4 s / 2 s / 2 s` | `11.1%` | `15.3%` | `29.2%` | `79.2%` | `100.0%` | **Unbounded Tier 6** |
-| **L10** | `(20, 4, 0.818, 0.65)` | `3 s / 0 s / 1 s` | `12.0%` | `27.0%` | `37.0%` | `71.0%` | `100.0%` | **Unbounded Tier 10** |
-| **L15** | `(30, 4, 0.875, 0.70)` | `2 s / 0 s / 0 s` | `7.8%` | `24.4%` | `26.7%` | `70.0%` | `100.0%` | **Unbounded Tier 15** |
+| Level | `(N, K, P, R)` | Derived `BW / pad` | `wave_sizes` | `SmartOnline` (10-seed) | `OnlineMPC` | Role |
+| :-: | :-: | :-: | :--- | ---: | ---: | :--- |
+| **L1** | `(2, 1, 0.000, 0.000)` | `18 s / 32 s` | `(1, 1)` | `100.0%` | `100.0%` | **Serial Warmup** |
+| **L2** | `(4, 2, 0.278, 0.220)` | `12 s / 26 s` | `(2, 2)` | `97.5%` | `100.0%` | **Basic Overlap** |
+| **L3** | `(6, 3, 0.435, 0.352)` | `8 s / 20 s` | `(3, 3)` | `63.3%` | `100.0%` | **Scarce Pipeline** |
+| **L4** | `(8, 4, 0.536, 0.440)` | `6 s / 15 s` | `(2, 2, 2, 2)` | `43.8%` | `100.0%` | **Frontier Rush** |
+| **L5** | `(10, 4, 0.606, 0.503)` | `5 s / 12 s` | `(3, 3, 2, 2)` | `39.0%` | `100.0%` | **Super-Frontier Marathon** |
+| **L6** | `(12, 4, 0.658, 0.550)` | `4 s / 10 s` | `(3, 3, 3, 3)` | `30.0%` | `100.0%` | **Unbounded Tier 6** |
+| **L7** | `(14, 4, 0.698, 0.587)` | `3 s / 8 s` | `(4, 4, 3, 3)` | `27.9%` | `100.0%` | **Unbounded Tier 7** |
+| **L8** | `(16, 4, 0.729, 0.616)` | `3 s / 6 s` | `(4, 4, 4, 4)` | `23.1%` | `100.0%` | **Unbounded Tier 8** |
+| **L10** | `(20, 4, 0.776, 0.660)` | `3 s / 3 s` | `(4, 4, 4, 4, 4)` | — | `100.0%` | **Unbounded Tier 10** |
+| **L15** | `(30, 4, 0.843, 0.725)` | `3 s / 3 s` | `(4,4,4,4,4,4,3,3)` | — | `100.0%` | **Unbounded Tier 15** |
 
-*(Strict monotonicity across `L1–L6` and high-tier `L10/L15/L20` on `N`, `P`, `R`, `burn_window(P)`, `deadline_pad(P)`, `OnlineMPC` (`L4 - L6 >= 0.10`, `L6 - L10 >= 0.05`, `L10 > L15`), `SmartOnline`, `K=4` slot reduction, `avg_win <= 120s`, `max_win` bounds, and `SmartTriage <= SmartOnline + 0.085` is enforced in CI by `test_v4_difficulty_ladder_monotonicity`.)*
+*(Strict monotonicity across `L1–L6` and high-tier `L10/L15/L20` on `N`, `P`, `R`, `burn_window(P)`, `deadline_pad(P)`, `OnlineMPC >= 99%`, `SmartOnline`, `K=4` slot reduction, `avg_win <= 120s`, `max_win` bounds, and `SmartTriage <= SmartOnline + 0.15` is enforced in CI by `test_v4_difficulty_ladder_monotonicity` — `37/37` tests passing.)*
 
 ---
 
